@@ -79,10 +79,8 @@ bazel build //...
 The Racket Bazel rules and version definitions live in [`endobson/minimal-racket`](https://github.com/endobson/minimal-racket), not in this repository. **Do not patch `@minimal_racket` inside `yaspl2`** (for example, via `http_archive(patches = ...)`). Instead:
 
 1. Make the Racket version or rule update in `endobson/minimal-racket` first (see `updating/updating.md` in that repository).
-2. In `yaspl2/MODULE.bazel`, update **both**:
-   - `http_archive(name = "minimal_racket", ...)` (`urls`, `strip_prefix`, and SRI `integrity` pointing to `https://github.com/endobson/minimal-racket/archive/<SHA>.tar.gz`).
-   - `http_file(name = "racket_minimal_x86_64_<VER>_linux", ...)` — required because `@minimal_racket` is loaded via `http_archive` rather than `bazel_dep`, so Bazel does not evaluate `minimal-racket/MODULE.bazel` in this workspace.
-3. To test an un-upstreamed `minimal-racket` commit before it lands in `endobson/minimal-racket`, download the archive from your fork as `<SHA>.tar.gz` into a temporary directory and run Bazel with `--distdir=<dir>`. This verifies the exact upstream `http_archive` URL, `strip_prefix`, and `integrity` without putting a fork URL or patch into `MODULE.bazel`.
+2. In `yaspl2/MODULE.bazel`, update `archive_override(module_name = "minimal_racket", ...)` (`urls`, `strip_prefix`, and SRI `integrity` pointing to `https://github.com/endobson/minimal-racket/archive/<SHA>.tar.gz`). Because `minimal_racket` is loaded via `bazel_dep`, `minimal-racket/MODULE.bazel` supplies the `http_file` entries and toolchain registrations automatically.
+3. To test an un-upstreamed `minimal-racket` commit before it lands in `endobson/minimal-racket`, either pass `--override_module=minimal_racket=/path/to/minimal-racket` (optionally with `--lockfile_mode=off` to leave `MODULE.bazel.lock` untouched), or download the archive from your fork as `<SHA>.tar.gz` into a temporary directory and run Bazel with `--distdir=<dir>` to verify the exact upstream `archive_override` URL, `strip_prefix`, and `integrity`.
 4. Verify the resolved Racket binary and full bootstrapped test suite:
    ```bash
    bazel run @minimal_racket//linux/v<VER>:bin/racket -- --version
