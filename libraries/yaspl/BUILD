@@ -1,5 +1,6 @@
 load(
     "//libraries:yaspl.bzl",
+    "node_sh_test",
     "yaspl_bootstrap_library",
     "yaspl_library",
     "yaspl_make_variables",
@@ -265,6 +266,13 @@ yaspl_library(
     ],
 )
 
+node_sh_test(
+    name = "wasm-execution-test",
+    data = [":intermediate-to-wasm-test"],
+    script = "wasm-execution-test.sh",
+    testonly = False,
+)
+
 yaspl_bootstrap_library(
     name = "x86-64-assembly",
     srcs = ["x86-64-assembly.yaspl"],
@@ -336,6 +344,8 @@ yaspl_bootstrap_library(
         "//libraries/data:tuples",
     ],
 )
+
+exports_files(["wasm-test-runner.mjs"])
 
 test_suite(
     name = "package_tests",
