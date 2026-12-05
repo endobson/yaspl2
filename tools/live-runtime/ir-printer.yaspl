@@ -1,0 +1,353 @@
+#:module (live-runtime ir-printer)
+#:import {
+  (bytes)
+  {(intermediate-expression)
+    {#:types
+      DefaultCaseClause
+      Expression
+      VariantCaseClause
+    }
+    {#:patterns
+      begin-expr
+      boolean-literal
+      bytes-case-clause
+      bytes-case-expr
+      bytes-length-expr
+      bytes-ref-expr
+      bytes-set!-expr
+      call-closure-expr
+      call-function-expr
+      create-closure-expr
+      default-case-clause
+      global-var-expr
+      halt-expr
+      if-expr
+      int-case-clause
+      int-case-expr
+      int-literal
+      join-expr
+      join-point-expr
+      let-expr
+      local-var-expr
+      make-variant-expr
+      no-op-cast-op
+      prim-comparison-bin-op
+      prim-logical-bin-op
+      prim-logical-unary-op
+      prim-numeric-bin-op
+      variant-case-clause
+      variant-case-expr
+      variant-field-ref-expr
+    }
+  }
+  {(intermediate-language)
+    {#:types
+      [ConstantDefinition i:ConstantDefinition]
+      [FunctionDefinition i:FunctionDefinition]
+      [Module i:Module]
+    }
+    {#:values
+      [module-constants i:module-constants]
+      [module-definitions i:module-definitions]
+      [module-name i:module-name]
+    }
+    {#:patterns
+      [bytes-constant i:bytes-constant]
+      [closure-constant i:closure-constant]
+      [function-definition i:function-definition]
+      [trivial-variant-constant i:trivial-variant-constant]
+      [variant-descriptor-constant i:variant-descriptor-constant]
+    }
+  }
+  (join-list)
+  (list)
+  (maybe)
+  (module-name)
+  (numbers)
+  (prim)
+  (top-level-name)
+  (types)
+  (variant-info)
+  (yaspl math-operations)
+  (yaspl var)
+}
+(export
+  (#:values format-ir join-bytes-jl))
+(types)
+
+(define (join-bytes-jl [parts : (List (JoinList Bytes))] [sep : Bytes]) : (JoinList Bytes)
+  (case parts
+    [(empty) (empty-jl)]
+    [(cons p (empty)) p]
+    [(cons p rest)
+     (append-jl p (cons-jl sep (join-bytes-jl rest sep)))]))
+
+(define (format-top-level-name [t : TopLevelName]) : Bytes
+  (match-define (top-level-name m l) t)
+  (bytes-append (varargs list (mod-name->bytes m) #":" l)))
+
+(define (format-var-list [vars : (List Var)]) : (JoinList Bytes)
+  (join-bytes-jl (map (lambda ([v : Var]) : (JoinList Bytes) (single-jl (var->bytes v))) vars) #" "))
+
+(define (format-expr-list [exprs : (List Expression)]) : (JoinList Bytes)
+  (join-bytes-jl (map format-expr exprs) #" "))
+
+(define (format-variant-clauses [clauses : (List VariantCaseClause)]) : (JoinList Bytes)
+  (join-bytes-jl
+    (map
+      (lambda ([c : VariantCaseClause]) : (JoinList Bytes)
+        (case c
+          [(variant-case-clause (variant-destruction-info tag _ _) fields body)
+           (varargs append-jl*
+             (single-jl #"[tag=")
+             (single-jl (integer->decimal-bytes (u8->s64 tag)))
+             (single-jl #" (")
+             (format-var-list fields)
+             (single-jl #") ")
+             (format-expr body)
+             (single-jl #"]"))]))
+      clauses)
+    #" "))
+
+(define (format-default-clause [def : (Maybe DefaultCaseClause)]) : (JoinList Bytes)
+  (case def
+    [(nothing) (empty-jl)]
+    [(just (default-case-clause body))
+     (varargs append-jl* (single-jl #" [_ ") (format-expr body) (single-jl #"]"))]))
+
+(define (format-expr [e : Expression]) : (JoinList Bytes)
+  (case e
+    [(int-literal v) (single-jl (integer->decimal-bytes v))]
+    [(boolean-literal v) (single-jl (if v #"#t" #"#f"))]
+    [(local-var-expr v) (single-jl (var->bytes v))]
+    [(global-var-expr v) (single-jl (format-top-level-name v))]
+    [(if-expr c t f)
+     (varargs append-jl*
+       (single-jl #"(if ")
+       (format-expr c)
+       (single-jl #" ")
+       (format-expr t)
+       (single-jl #" ")
+       (format-expr f)
+       (single-jl #")"))]
+    [(begin-expr exprs last)
+     (varargs append-jl*
+       (single-jl #"(begin ")
+       (format-expr-list exprs)
+       (case exprs [(empty) (empty-jl)] [_ (single-jl #" ")])
+       (format-expr last)
+       (single-jl #")"))]
+    [(create-closure-expr fun-name args)
+     (varargs append-jl*
+       (single-jl #"(create-closure ")
+       (single-jl (format-top-level-name fun-name))
+       (case args [(empty) (empty-jl)] [_ (cons-jl #" " (format-expr-list args))])
+       (single-jl #")"))]
+    [(call-closure-expr _ op args)
+     (varargs append-jl*
+       (single-jl #"(call-closure ")
+       (format-expr op)
+       (case args [(empty) (empty-jl)] [_ (cons-jl #" " (format-expr-list args))])
+       (single-jl #")"))]
+    [(call-function-expr _ fun-name args)
+     (varargs append-jl*
+       (single-jl #"(call ")
+       (single-jl (format-top-level-name fun-name))
+       (case args [(empty) (empty-jl)] [_ (cons-jl #" " (format-expr-list args))])
+       (single-jl #")"))]
+    [(let-expr name expr body)
+     (varargs append-jl*
+       (single-jl #"(let ([")
+       (single-jl (var->bytes name))
+       (single-jl #" ")
+       (format-expr expr)
+       (single-jl #"]) ")
+       (format-expr body)
+       (single-jl #")"))]
+    [(variant-case-expr expr clauses def)
+     (varargs append-jl*
+       (single-jl #"(variant-case ")
+       (format-expr expr)
+       (case clauses [(empty) (empty-jl)] [_ (cons-jl #" " (format-variant-clauses clauses))])
+       (format-default-clause def)
+       (single-jl #")"))]
+    [(int-case-expr expr (int-case-clause val body) (default-case-clause def))
+     (varargs append-jl*
+       (single-jl #"(int-case ")
+       (format-expr expr)
+       (single-jl #" [")
+       (single-jl (integer->decimal-bytes val))
+       (single-jl #" ")
+       (format-expr body)
+       (single-jl #"] [_ ")
+       (format-expr def)
+       (single-jl #"])"))]
+    [(bytes-case-expr expr (bytes-case-clause name body) (default-case-clause def))
+     (varargs append-jl*
+       (single-jl #"(bytes-case ")
+       (format-expr expr)
+       (single-jl #" [")
+       (single-jl (format-top-level-name name))
+       (single-jl #" ")
+       (format-expr body)
+       (single-jl #"] [_ ")
+       (format-expr def)
+       (single-jl #"])"))]
+    [(bytes-length-expr b)
+     (varargs append-jl* (single-jl #"(bytes-length ") (format-expr b) (single-jl #")"))]
+    [(bytes-ref-expr b off)
+     (varargs append-jl*
+       (single-jl #"(bytes-ref ")
+       (format-expr b)
+       (single-jl #" ")
+       (format-expr off)
+       (single-jl #")"))]
+    [(bytes-set!-expr b off val)
+     (varargs append-jl*
+       (single-jl #"(bytes-set! ")
+       (format-expr b)
+       (single-jl #" ")
+       (format-expr off)
+       (single-jl #" ")
+       (format-expr val)
+       (single-jl #")"))]
+    [(prim-numeric-bin-op op l r)
+     (varargs append-jl*
+       (single-jl #"(")
+       (single-jl (numeric-bin-op->bytes op))
+       (single-jl #" ")
+       (format-expr l)
+       (single-jl #" ")
+       (format-expr r)
+       (single-jl #")"))]
+    [(prim-comparison-bin-op op l r)
+     (varargs append-jl*
+       (single-jl #"(")
+       (single-jl (comparison-bin-op->bytes op))
+       (single-jl #" ")
+       (format-expr l)
+       (single-jl #" ")
+       (format-expr r)
+       (single-jl #")"))]
+    [(prim-logical-bin-op op l r)
+     (varargs append-jl*
+       (single-jl #"(")
+       (single-jl (logical-bin-op->bytes op))
+       (single-jl #" ")
+       (format-expr l)
+       (single-jl #" ")
+       (format-expr r)
+       (single-jl #")"))]
+    [(prim-logical-unary-op op expr)
+     (varargs append-jl*
+       (single-jl #"(")
+       (single-jl (logical-unary-op->bytes op))
+       (single-jl #" ")
+       (format-expr expr)
+       (single-jl #")"))]
+    [(make-variant-expr (variant-construction-info tag desc _) fields)
+     (varargs append-jl*
+       (single-jl #"(make-variant ")
+       (single-jl (format-top-level-name desc))
+       (single-jl #" tag=")
+       (single-jl (integer->decimal-bytes (u8->s64 tag)))
+       (case fields [(empty) (empty-jl)] [_ (cons-jl #" " (format-expr-list fields))])
+       (single-jl #")"))]
+    [(variant-field-ref-expr expr index _)
+     (varargs append-jl*
+       (single-jl #"(variant-field-ref ")
+       (format-expr expr)
+       (single-jl #" ")
+       (single-jl (integer->decimal-bytes index))
+       (single-jl #")"))]
+    [(no-op-cast-op _ dest-type v)
+     (varargs append-jl*
+       (single-jl #"(cast ")
+       (single-jl (print-type dest-type))
+       (single-jl #" ")
+       (format-expr v)
+       (single-jl #")"))]
+    [(halt-expr) (single-jl #"(halt)")]
+    [(join-point-expr jvar jexpr body)
+     (varargs append-jl*
+       (single-jl #"(join-point ")
+       (single-jl (var->bytes jvar))
+       (single-jl #" ")
+       (format-expr jexpr)
+       (single-jl #" ")
+       (format-expr body)
+       (single-jl #")"))]
+    [(join-expr jvar)
+     (varargs append-jl* (single-jl #"(join ") (single-jl (var->bytes jvar)) (single-jl #")"))]))
+
+(define (format-constant [c : i:ConstantDefinition]) : (JoinList Bytes)
+  (case c
+    [(i:closure-constant name fun-name)
+     (varargs append-jl*
+       (single-jl #"const closure ")
+       (single-jl (format-top-level-name name))
+       (single-jl #" -> ")
+       (single-jl (format-top-level-name fun-name)))]
+    [(i:bytes-constant name val)
+     (varargs append-jl*
+       (single-jl #"const bytes ")
+       (single-jl (format-top-level-name name))
+       (single-jl #" (len=")
+       (single-jl (integer->decimal-bytes (bytes-length val)))
+       (single-jl #")"))]
+    [(i:variant-descriptor-constant name vname star-cnt i64-cnt)
+     (varargs append-jl*
+       (single-jl #"const variant-desc ")
+       (single-jl (format-top-level-name name))
+       (single-jl #" ")
+       (single-jl (format-top-level-name vname))
+       (single-jl #" (stars=")
+       (single-jl (integer->decimal-bytes star-cnt))
+       (single-jl #", i64s=")
+       (single-jl (integer->decimal-bytes i64-cnt))
+       (single-jl #")"))]
+    [(i:trivial-variant-constant name desc-name tag)
+     (varargs append-jl*
+       (single-jl #"const trivial-variant ")
+       (single-jl (format-top-level-name name))
+       (single-jl #" ")
+       (single-jl (format-top-level-name desc-name))
+       (single-jl #" tag=")
+       (single-jl (integer->decimal-bytes (u8->s64 tag))))]))
+
+(define (format-function-def [f : i:FunctionDefinition]) : (JoinList Bytes)
+  (case f
+    [(i:function-definition name ftype args free-vars _ body)
+     (varargs append-jl*
+       (single-jl #"define ")
+       (single-jl (format-top-level-name name))
+       (single-jl #" : ")
+       (single-jl (print-type ftype))
+       (single-jl #"\n  args: (")
+       (format-var-list args)
+       (single-jl #")\n")
+       (case free-vars
+         [(empty) (empty-jl)]
+         [_
+          (varargs append-jl*
+            (single-jl #"  free-vars: (")
+            (format-var-list free-vars)
+            (single-jl #")\n"))])
+       (single-jl #"  ")
+       (format-expr body)
+       (single-jl #"\n"))]))
+
+(define (format-ir [imod : i:Module]) : Bytes
+  (bytes-append
+    (jl->list
+      (varargs append-jl*
+        (single-jl #"module ")
+        (single-jl (mod-name->bytes (i:module-name imod)))
+        (single-jl #"\n\n")
+        (case (i:module-constants imod)
+          [(empty) (empty-jl)]
+          [consts
+           (varargs append-jl*
+             (join-bytes-jl (map format-constant consts) #"\n")
+             (single-jl #"\n\n"))])
+        (join-bytes-jl (map format-function-def (i:module-definitions imod)) #"\n")))))
