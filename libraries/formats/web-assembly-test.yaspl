@@ -1,0 +1,307 @@
+#:module (formats web-assembly-test)
+#:import {
+  (bytes)
+  (data lifted-primitives)
+  (formats web-assembly)
+  (join-list)
+  (list)
+  (maybe)
+  (prim)
+  (yunit)
+}
+(export
+  (#:values main))
+(types)
+
+(define (uleb [v : Int]) : Bytes
+  (bytes-append (jl->list (unsigned-leb128 v))))
+
+(define (sleb [v : Int]) : Bytes
+  (bytes-append (jl->list (signed-leb128 v))))
+
+(define (check-uleb [v : Int] [expected : Bytes]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (expect-equal/bytes (uleb v) expected)))
+
+(define (check-sleb [v : Int] [expected : Bytes]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (expect-equal/bytes (sleb v) expected)))
+
+(define (single-inst-bytes [inst : Instruction]) : Bytes
+  (module->binary-bytes
+    (module
+      (varargs list (function-type (empty) (empty)))
+      (empty)
+      (varargs list (function 0 (empty) (varargs list inst)))
+      (empty)
+      (empty)
+      (empty)
+      (empty)
+      (no-start)
+      (empty)
+      (empty))))
+
+(define (check-inst [inst : Instruction] [expected-inst-bytes : Bytes]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (let ([code-body (bytes-append (varargs list #"\x00" expected-inst-bytes #"\x0B"))])
+      (let ([code-sec-len (uleb (+ 1 (+ (bytes-length (uleb (bytes-length code-body))) (bytes-length code-body))))])
+        (let ([expected
+               (bytes-append
+                 (varargs list
+                   #"\x00asm\x01\x00\x00\x00"
+                   #"\x01\x04\x01\x60\x00\x00"
+                   #"\x03\x02\x01\x00"
+                   #"\x0A" code-sec-len #"\x01" (uleb (bytes-length code-body)) code-body))])
+          (expect-equal/bytes (single-inst-bytes inst) expected))))))
+
+(define (test-empty-module) : (Maybe FailedAssertion)
+  (let ([m (module (empty) (empty) (empty) (empty) (empty) (empty) (empty) (no-start) (empty) (empty))])
+    (expect-equal/bytes
+      (module->binary-bytes m)
+      #"\x00asm\x01\x00\x00\x00")))
+
+(define (test-all-sections) : (Maybe FailedAssertion)
+  (let ([m (module
+             (varargs list (function-type (varargs list (i32)) (varargs list (i64))))
+             (varargs list (import #"m" #"f" (function-import 0)))
+             (varargs list (function 0 (varargs list (f32) (f64)) (varargs list (const-i64-inst 0))))
+             (varargs list (table (funcref-reftype) (limits-min-max 1 2)))
+             (varargs list (memory (limits-min 1)))
+             (varargs list (global (global-type #t (i32)) (varargs list (const-i32-inst 7))))
+             (varargs list (export #"e" (function-export 1)))
+             (just (lifted-int 1))
+             (varargs list (active-element 0 (varargs list (const-i32-inst 0)) (varargs list (lifted-int 1))))
+             (varargs list (active-data 0 (varargs list (const-i32-inst 0)) #"hi")))])
+    (let ([expected
+           (bytes-append
+             (varargs list
+               #"\x00asm\x01\x00\x00\x00"
+               ;; Section 1: Type (1: () -> (), actually (i32) -> (i64))
+               #"\x01\x06\x01\x60\x01\x7F\x01\x7E"
+               ;; Section 2: Import ("m" "f" func 0)
+               #"\x02\x07\x01\x01m\x01f\x00\x00"
+               ;; Section 3: Function (1 func of type 0)
+               #"\x03\x02\x01\x00"
+               ;; Section 4: Table (funcref min=1 max=2)
+               #"\x04\x05\x01\x70\x01\x01\x02"
+               ;; Section 5: Memory (min=1)
+               #"\x05\x03\x01\x00\x01"
+               ;; Section 6: Global (i32 mut=1, i32.const 7 end)
+               #"\x06\x06\x01\x7F\x01\x41\x07\x0B"
+               ;; Section 7: Export ("e" func 1)
+               #"\x07\x05\x01\x01e\x00\x01"
+               ;; Section 8: Start (func 1)
+               #"\x08\x01\x01"
+               ;; Section 9: Element (table 0, offset i32.const 0 end, [1])
+               #"\x09\x07\x01\x00\x41\x00\x0B\x01\x01"
+               ;; Section 10: Code (locals: [1 f32, 1 f64], body: i64.const 0 end)
+               #"\x0A\x0A\x01\x08\x02\x01\x7D\x01\x7C\x42\x00\x0B"
+               ;; Section 11: Data (mem 0, offset i32.const 0 end, "hi")
+               #"\x0B\x08\x01\x00\x41\x00\x0B\x02hi"))])
+      (expect-equal/bytes (module->binary-bytes m) expected))))
+
+(define (test-imports-and-exports) : (Maybe FailedAssertion)
+  (let ([m (module
+             (varargs list (function-type (empty) (empty)))
+             (varargs list
+               (import #"m" #"f" (function-import 0))
+               (import #"m" #"t" (table-import (funcref-reftype) (limits-min 1)))
+               (import #"m" #"mem" (memory-import (limits-min-max 1 4)))
+               (import #"m" #"g" (global-import (global-type #f (funcref)))))
+             (empty)
+             (empty)
+             (empty)
+             (empty)
+             (varargs list
+               (export #"ef" (function-export 0))
+               (export #"et" (table-export 0))
+               (export #"em" (memory-export 0))
+               (export #"eg" (global-export 0)))
+             (no-start)
+             (empty)
+             (empty))])
+    (let ([expected
+           (bytes-append
+             (varargs list
+               #"\x00asm\x01\x00\x00\x00"
+               ;; Section 1: Type
+               #"\x01\x04\x01\x60\x00\x00"
+               ;; Section 2: Import (4 imports)
+               #"\x02\x20\x04"
+               #"\x01m\x01f\x00\x00"
+               #"\x01m\x01t\x01\x70\x00\x01"
+               #"\x01m\x03mem\x02\x01\x01\x04"
+               #"\x01m\x01g\x03\x70\x00"
+               ;; Section 7: Export (4 exports)
+               #"\x07\x15\x04"
+               #"\x02ef\x00\x00"
+               #"\x02et\x01\x00"
+               #"\x02em\x02\x00"
+               #"\x02eg\x03\x00"))])
+      (expect-equal/bytes (module->binary-bytes m) expected))))
+
+(define (test-rle-locals) : (Maybe FailedAssertion)
+  (let ([m (module
+             (varargs list (function-type (empty) (empty)))
+             (empty)
+             (varargs list
+               (function 0 (varargs list (i64) (i64) (i32) (i64)) (varargs list (nop-inst))))
+             (empty)
+             (empty)
+             (empty)
+             (empty)
+             (no-start)
+             (empty)
+             (empty))])
+    (let ([expected
+           (bytes-append
+             (varargs list
+               #"\x00asm\x01\x00\x00\x00"
+               #"\x01\x04\x01\x60\x00\x00"
+               #"\x03\x02\x01\x00"
+               ;; Section 10: 1 body of 9 bytes: 3 runs (2 i64, 1 i32, 1 i64), nop, end
+               #"\x0A\x0B\x01\x09\x03\x02\x7E\x01\x7F\x01\x7E\x01\x0B"))])
+      (expect-equal/bytes (module->binary-bytes m) expected))))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (yunit/main stderr
+    (varargs list
+      ;; unsigned LEB128
+      (test-case #"uleb 0" (check-uleb 0 #"\x00"))
+      (test-case #"uleb 127" (check-uleb 127 #"\x7F"))
+      (test-case #"uleb 128" (check-uleb 128 #"\x80\x01"))
+      (test-case #"uleb 129" (check-uleb 129 #"\x81\x01"))
+      (test-case #"uleb 16383" (check-uleb 16383 #"\xFF\x7F"))
+      (test-case #"uleb 16384" (check-uleb 16384 #"\x80\x80\x01"))
+      (test-case #"uleb 624485" (check-uleb 624485 #"\xE5\x8E\x26"))
+      ;; signed LEB128
+      (test-case #"sleb 0" (check-sleb 0 #"\x00"))
+      (test-case #"sleb 63" (check-sleb 63 #"\x3F"))
+      (test-case #"sleb 64" (check-sleb 64 #"\xC0\x00"))
+      (test-case #"sleb 127" (check-sleb 127 #"\xFF\x00"))
+      (test-case #"sleb 128" (check-sleb 128 #"\x80\x01"))
+      (test-case #"sleb -1" (check-sleb (- 0 1) #"\x7F"))
+      (test-case #"sleb -64" (check-sleb (- 0 64) #"\x40"))
+      (test-case #"sleb -65" (check-sleb (- 0 65) #"\xBF\x7F"))
+      (test-case #"sleb -128" (check-sleb (- 0 128) #"\x80\x7F"))
+      (test-case #"sleb -129" (check-sleb (- 0 129) #"\xFF\x7E"))
+      (test-case #"sleb -123456" (check-sleb (- 0 123456) #"\xC0\xBB\x78"))
+      (test-case #"sleb -624485" (check-sleb (- 0 624485) #"\x9B\xF1\x59"))
+      (test-case #"sleb INT64_MIN"
+        (check-sleb (logical-shift-left 1 63)
+                    #"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x7F"))
+      (test-case #"sleb INT64_MAX"
+        (check-sleb (- (logical-shift-left 1 63) 1)
+                    #"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x00"))
+      ;; module sections
+      (test-case #"empty module" test-empty-module)
+      (test-case #"all sections 1..11" test-all-sections)
+      (test-case #"imports and exports" test-imports-and-exports)
+      (test-case #"run-length encoded locals" test-rle-locals)
+      ;; constants
+      (test-case #"const-i32-inst" (check-inst (const-i32-inst (- 0 65)) #"\x41\xBF\x7F"))
+      (test-case #"const-i32-inst INT32_MIN"
+        (check-inst (const-i32-inst (- 0 2147483648)) #"\x41\x80\x80\x80\x80\x78"))
+      (test-case #"const-i32-inst INT32_MAX"
+        (check-inst (const-i32-inst 2147483647) #"\x41\xFF\xFF\xFF\xFF\x07"))
+      (test-case #"const-i64-inst" (check-inst (const-i64-inst (- 0 129)) #"\x42\xFF\x7E"))
+      ;; i32 comparisons
+      (test-case #"eqz-i32-inst" (check-inst (eqz-i32-inst) #"\x45"))
+      (test-case #"eq-i32-inst" (check-inst (eq-i32-inst) #"\x46"))
+      (test-case #"ne-i32-inst" (check-inst (ne-i32-inst) #"\x47"))
+      (test-case #"lt-s-i32-inst" (check-inst (lt-s-i32-inst) #"\x48"))
+      (test-case #"lt-u-i32-inst" (check-inst (lt-u-i32-inst) #"\x49"))
+      (test-case #"gt-s-i32-inst" (check-inst (gt-s-i32-inst) #"\x4A"))
+      (test-case #"gt-u-i32-inst" (check-inst (gt-u-i32-inst) #"\x4B"))
+      (test-case #"le-s-i32-inst" (check-inst (le-s-i32-inst) #"\x4C"))
+      (test-case #"le-u-i32-inst" (check-inst (le-u-i32-inst) #"\x4D"))
+      (test-case #"ge-s-i32-inst" (check-inst (ge-s-i32-inst) #"\x4E"))
+      (test-case #"ge-u-i32-inst" (check-inst (ge-u-i32-inst) #"\x4F"))
+      ;; i64 comparisons
+      (test-case #"eqz-i64-inst" (check-inst (eqz-i64-inst) #"\x50"))
+      (test-case #"eq-i64-inst" (check-inst (eq-i64-inst) #"\x51"))
+      (test-case #"ne-i64-inst" (check-inst (ne-i64-inst) #"\x52"))
+      (test-case #"lt-s-i64-inst" (check-inst (lt-s-i64-inst) #"\x53"))
+      (test-case #"lt-u-i64-inst" (check-inst (lt-u-i64-inst) #"\x54"))
+      (test-case #"gt-s-i64-inst" (check-inst (gt-s-i64-inst) #"\x55"))
+      (test-case #"gt-u-i64-inst" (check-inst (gt-u-i64-inst) #"\x56"))
+      (test-case #"le-s-i64-inst" (check-inst (le-s-i64-inst) #"\x57"))
+      (test-case #"le-u-i64-inst" (check-inst (le-u-i64-inst) #"\x58"))
+      (test-case #"ge-s-i64-inst" (check-inst (ge-s-i64-inst) #"\x59"))
+      (test-case #"ge-u-i64-inst" (check-inst (ge-u-i64-inst) #"\x5A"))
+      ;; i32 arithmetic & bitwise
+      (test-case #"add-i32-inst" (check-inst (add-i32-inst) #"\x6A"))
+      (test-case #"sub-i32-inst" (check-inst (sub-i32-inst) #"\x6B"))
+      (test-case #"mul-i32-inst" (check-inst (mul-i32-inst) #"\x6C"))
+      (test-case #"div-s-i32-inst" (check-inst (div-s-i32-inst) #"\x6D"))
+      (test-case #"div-u-i32-inst" (check-inst (div-u-i32-inst) #"\x6E"))
+      (test-case #"rem-s-i32-inst" (check-inst (rem-s-i32-inst) #"\x6F"))
+      (test-case #"rem-u-i32-inst" (check-inst (rem-u-i32-inst) #"\x70"))
+      (test-case #"and-i32-inst" (check-inst (and-i32-inst) #"\x71"))
+      (test-case #"or-i32-inst" (check-inst (or-i32-inst) #"\x72"))
+      (test-case #"xor-i32-inst" (check-inst (xor-i32-inst) #"\x73"))
+      (test-case #"shl-i32-inst" (check-inst (shl-i32-inst) #"\x74"))
+      (test-case #"shr-s-i32-inst" (check-inst (shr-s-i32-inst) #"\x75"))
+      (test-case #"shr-u-i32-inst" (check-inst (shr-u-i32-inst) #"\x76"))
+      ;; i64 arithmetic & bitwise
+      (test-case #"add-i64-inst" (check-inst (add-i64-inst) #"\x7C"))
+      (test-case #"sub-i64-inst" (check-inst (sub-i64-inst) #"\x7D"))
+      (test-case #"mul-i64-inst" (check-inst (mul-i64-inst) #"\x7E"))
+      (test-case #"div-s-i64-inst" (check-inst (div-s-i64-inst) #"\x7F"))
+      (test-case #"div-u-i64-inst" (check-inst (div-u-i64-inst) #"\x80"))
+      (test-case #"rem-s-i64-inst" (check-inst (rem-s-i64-inst) #"\x81"))
+      (test-case #"rem-u-i64-inst" (check-inst (rem-u-i64-inst) #"\x82"))
+      (test-case #"and-i64-inst" (check-inst (and-i64-inst) #"\x83"))
+      (test-case #"or-i64-inst" (check-inst (or-i64-inst) #"\x84"))
+      (test-case #"xor-i64-inst" (check-inst (xor-i64-inst) #"\x85"))
+      (test-case #"shl-i64-inst" (check-inst (shl-i64-inst) #"\x86"))
+      (test-case #"shr-s-i64-inst" (check-inst (shr-s-i64-inst) #"\x87"))
+      (test-case #"shr-u-i64-inst" (check-inst (shr-u-i64-inst) #"\x88"))
+      ;; conversions
+      (test-case #"wrap-i64-i32-inst" (check-inst (wrap-i64-i32-inst) #"\xA7"))
+      (test-case #"extend-i32-s-i64-inst" (check-inst (extend-i32-s-i64-inst) #"\xAC"))
+      (test-case #"extend-i32-u-i64-inst" (check-inst (extend-i32-u-i64-inst) #"\xAD"))
+      ;; memory ops
+      (test-case #"load-i32-inst" (check-inst (load-i32-inst 2 16) #"\x28\x02\x10"))
+      (test-case #"load-i64-inst" (check-inst (load-i64-inst 3 128) #"\x29\x03\x80\x01"))
+      (test-case #"load8-u-i32-inst" (check-inst (load8-u-i32-inst 0 0) #"\x2D\x00\x00"))
+      (test-case #"load8-s-i64-inst" (check-inst (load8-s-i64-inst 0 1) #"\x30\x00\x01"))
+      (test-case #"load8-u-i64-inst" (check-inst (load8-u-i64-inst 0 2) #"\x31\x00\x02"))
+      (test-case #"load32-s-i64-inst" (check-inst (load32-s-i64-inst 2 4) #"\x34\x02\x04"))
+      (test-case #"load32-u-i64-inst" (check-inst (load32-u-i64-inst 2 8) #"\x35\x02\x08"))
+      (test-case #"store-i32-inst" (check-inst (store-i32-inst 2 0) #"\x36\x02\x00"))
+      (test-case #"store-i64-inst" (check-inst (store-i64-inst 3 8) #"\x37\x03\x08"))
+      (test-case #"store8-i32-inst" (check-inst (store8-i32-inst 0 3) #"\x3A\x00\x03"))
+      (test-case #"store8-i64-inst" (check-inst (store8-i64-inst 0 4) #"\x3C\x00\x04"))
+      (test-case #"store32-i64-inst" (check-inst (store32-i64-inst 2 12) #"\x3E\x02\x0C"))
+      (test-case #"memory-size-inst" (check-inst (memory-size-inst) #"\x3F\x00"))
+      (test-case #"memory-grow-inst" (check-inst (memory-grow-inst) #"\x40\x00"))
+      ;; locals & globals
+      (test-case #"local-get-inst" (check-inst (local-get-inst 128) #"\x20\x80\x01"))
+      (test-case #"local-set-inst" (check-inst (local-set-inst 1) #"\x21\x01"))
+      (test-case #"local-tee-inst" (check-inst (local-tee-inst 2) #"\x22\x02"))
+      (test-case #"global-get-inst" (check-inst (global-get-inst 3) #"\x23\x03"))
+      (test-case #"global-set-inst" (check-inst (global-set-inst 4) #"\x24\x04"))
+      ;; control flow
+      (test-case #"unreachable-inst" (check-inst (unreachable-inst) #"\x00"))
+      (test-case #"nop-inst" (check-inst (nop-inst) #"\x01"))
+      (test-case #"block-inst"
+        (check-inst (block-inst (empty-block-type) (varargs list (nop-inst))) #"\x02\x40\x01\x0B"))
+      (test-case #"loop-inst"
+        (check-inst (loop-inst (value-block-type (i32)) (varargs list (const-i32-inst 1))) #"\x03\x7F\x41\x01\x0B"))
+      (test-case #"if-inst no else"
+        (check-inst (if-inst (type-index-block-type 0) (varargs list (nop-inst)) (empty)) #"\x04\x00\x01\x0B"))
+      (test-case #"if-inst with else"
+        (check-inst (if-inst (empty-block-type) (varargs list (nop-inst)) (varargs list (unreachable-inst)))
+                    #"\x04\x40\x01\x05\x00\x0B"))
+      (test-case #"br-inst" (check-inst (br-inst 0) #"\x0C\x00"))
+      (test-case #"br-if-inst" (check-inst (br-if-inst 1) #"\x0D\x01"))
+      (test-case #"br-table-inst"
+        (check-inst (br-table-inst (varargs list (lifted-int 0) (lifted-int 1)) 2) #"\x0E\x02\x00\x01\x02"))
+      (test-case #"return-inst" (check-inst (return-inst) #"\x0F"))
+      (test-case #"call-inst" (check-inst (call-inst 5) #"\x10\x05"))
+      (test-case #"call-indirect-inst" (check-inst (call-indirect-inst 1 0) #"\x11\x01\x00"))
+      (test-case #"return-call-inst" (check-inst (return-call-inst 2) #"\x12\x02"))
+      (test-case #"return-call-indirect-inst" (check-inst (return-call-indirect-inst 3 0) #"\x13\x03\x00"))
+      (test-case #"drop-inst" (check-inst (drop-inst) #"\x1A"))
+      (test-case #"select-inst" (check-inst (select-inst) #"\x1B")))))
