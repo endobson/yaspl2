@@ -96,6 +96,15 @@ yaspl_library(
     srcs = ["modules/mod-poly-closure-lib.yaspl"],
 )
 
+yaspl_library(
+    name = "bst-lib_lib",
+    srcs = ["apps/bst-lib.yaspl"],
+    deps = [
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+    ],
+)
+
 # Consolidated core language feature tests
 yaspl_wasm_test(
     name = "features-arith",
@@ -405,6 +414,230 @@ yaspl_wasm_test(
         ":mod-poly-closure-lib_lib",
         "//libraries:io",
         "//libraries/data:lifted-primitives",
+        "//libraries/data:numbers",
+    ],
+)
+
+# Application and combination tests
+yaspl_wasm_test(
+    name = "apps-tailrec-bytes-io",
+    size = "small",
+    srcs = ["apps/tailrec-bytes-io.yaspl"],
+    expected_stderr = "",
+    expected_stdout = "0123456789\n",
+    deps = [
+        "//libraries:io",
+    ],
+)
+
+yaspl_wasm_test(
+    name = "apps-hof-case-match",
+    size = "small",
+    srcs = ["apps/hof-case-match.yaspl"],
+    expected_stderr = "",
+    expected_stdout = "30\n",
+    deps = [
+        "//libraries:io",
+        "//libraries/data:either",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:numbers",
+    ],
+)
+
+yaspl_wasm_test(
+    name = "apps-mutual-rec-adt",
+    size = "small",
+    srcs = ["apps/mutual-rec-adt.yaspl"],
+    expected_stderr = "",
+    expected_stdout = "15\n",
+    deps = [
+        "//libraries:io",
+        "//libraries/data:numbers",
+    ],
+)
+
+yaspl_wasm_test(
+    name = "apps-stdin-split-fold",
+    size = "small",
+    srcs = ["apps/stdin-split-fold.yaspl"],
+    expected_stderr = "",
+    expected_stdout = "60\n",
+    stdin = "10,20,30",
+    deps = [
+        "//libraries:io",
+        "//libraries/data:bytes",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:numbers",
+    ],
+)
+
+yaspl_wasm_test(
+    name = "apps-cli-transform",
+    size = "small",
+    srcs = ["apps/cli-transform.yaspl"],
+    expected_stderr = "",
+    expected_stdout = "HELLO YASPL2!",
+    stdin = "hello Yaspl2!",
+    wasm_args = ["-u", "-n"],
+    deps = [
+        "//libraries:io",
+        "//libraries/data:bytes",
+        "//libraries/data:list",
+    ],
+)
+
+yaspl_wasm_test(
+    name = "apps-rle",
+    size = "small",
+    srcs = ["apps/rle.yaspl"],
+    expected_stderr = "",
+    expected_stdout = "3a3b3c1a\n",
+    stdin = "aaabbbccca",
+    deps = [
+        "//libraries:io",
+        "//libraries/data:numbers",
+    ],
+)
+
+yaspl_wasm_test(
+    name = "apps-calc",
+    size = "small",
+    srcs = ["apps/calc.yaspl"],
+    expected_stderr = "",
+    expected_stdout = "20\n",
+    stdin = "+ * 3 4 - 10 2",
+    deps = [
+        "//libraries:io",
+        "//libraries/data:bytes",
+        "//libraries/data:either",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:numbers",
+    ],
+)
+
+yaspl_wasm_test(
+    name = "apps-bst-sort",
+    size = "small",
+    srcs = ["apps/bst-main.yaspl"],
+    expected_stderr = "",
+    expected_stdout = "1\n3\n4\n5\n8\n9\n",
+    deps = [
+        ":bst-lib_lib",
+        "//libraries:io",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:numbers",
+    ],
+)
+
+yaspl_wasm_test(
+    name = "apps-wc",
+    size = "small",
+    srcs = ["apps/wc-app.yaspl"],
+    expected_stderr = "",
+    expected_stdout = "2 5 24\n",
+    stdin = "hello world\nfoo bar baz\n",
+    deps = [
+        "//libraries:io",
+        "//libraries/data:numbers",
+    ],
+)
+
+# Adversarial and scale regression tests
+yaspl_wasm_test(
+    name = "adv-scale-leb128-memgrow",
+    size = "small",
+    srcs = ["adversarial/scale-leb128-memgrow.yaspl"],
+    expected_stderr = "",
+    expected_stdout = "91\n240\n200000\n65\n255\n66425\n",
+    deps = [
+        "//libraries:io",
+        "//libraries/data:numbers",
+    ],
+)
+
+yaspl_wasm_test(
+    name = "adv-nested-join-case",
+    size = "small",
+    srcs = ["adversarial/nested-join-case.yaspl"],
+    expected_stderr = "",
+    expected_stdout = "1\n2\n3\n4\n5\n107\n207\n99\n10\n11\n12\n7\n",
+    deps = [
+        "//libraries:io",
+        "//libraries/data:either",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:numbers",
+    ],
+)
+
+yaspl_wasm_test(
+    name = "adv-mixed-variant-indirect-tail",
+    size = "small",
+    srcs = ["adversarial/mixed-variant-indirect-tail.yaspl"],
+    expected_stderr = "",
+    expected_stdout = "true\nalpha\n250\n-42\nomega\nlp2\n5\nhello\n5\n200000\n136\n",
+    stdin = "hello",
+    deps = [
+        "//libraries:io",
+        "//libraries/data:numbers",
+    ],
+)
+
+yaspl_wasm_test(
+    name = "adv-le-bytes-shifts-divrem",
+    size = "small",
+    srcs = ["adversarial/le-bytes-shifts-divrem.yaspl"],
+    expected_stderr = "",
+    expected_stdout = "3\n2\n-3\n2\n9223372036854775807\n1\n205\n171\n254\n255\n120\n86\n52\n18\n0\n255\n255\n255\n",
+    deps = [
+        "//libraries:io",
+        "//libraries/data:numbers",
+    ],
+)
+
+yaspl_wasm_test(
+    name = "adv-heap-multipage-grow",
+    size = "small",
+    srcs = ["adversarial/heap-multipage-grow.yaspl"],
+    expected_stderr = "",
+    expected_stdout = "0\n141\n66\n498598\n",
+    deps = [
+        "//libraries:io",
+        "//libraries/data:numbers",
+    ],
+)
+
+yaspl_wasm_test(
+    name = "adv-io-read-write-slices",
+    size = "small",
+    srcs = ["adversarial/io-read-write-slices.yaspl"],
+    expected_stderr = "",
+    expected_stdout = ".HELLO.W\n0\n5\n5\n0\n8\n....HELLO.WORLD.\n",
+    stdin = "HELLOWORLD",
+    deps = [
+        "//libraries:io",
+        "//libraries/data:bytes",
+        "//libraries/data:numbers",
+    ],
+)
+
+yaspl_wasm_test(
+    name = "adv-args-special-chars",
+    size = "small",
+    srcs = ["adversarial/args-special-chars.yaspl"],
+    expected_stderr = "",
+    expected_stdout = "5\n0:0:\n1:11:hello world\n2:5:a\tb\nc\n3:7:λ-utf8\n4:8:\"quoted\"\n",
+    wasm_args = ["", "hello world", "a\tb\nc", "λ-utf8", "\"quoted\""],
+    deps = [
+        "//libraries:io",
+        "//libraries/data:bytes",
+        "//libraries/data:list",
         "//libraries/data:numbers",
     ],
 )

@@ -31,6 +31,7 @@ ALL_PACKAGES = [
     "//tools/shell",
     "//tools/web-calculator",
     "//web-assembly",
+    "//web-assembly/e2e",
 ]
 
 test_suite(
