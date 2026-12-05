@@ -220,6 +220,40 @@
           (jl (bytes-append (varargs list #"yprim_" name #"_panic")))
           (ret))]))))
 
+(define (prim-syscall/no-panic
+          [name : Bytes]
+          [osx-syscall-number : Int]
+          [linux-syscall-number : Int]
+          [abi : SyscallAbi]
+          [body : (JoinList Instruction)])
+ : PrimAssemblyFunction
+ (match-define entry-label (bytes-append (varargs list #"yprim_" name #"_0")))
+ (match-define error-label (bytes-append (varargs list #"yprim_" name #"_error")))
+ (case abi
+   [(osx-syscall-abi)
+    (prim-assembly-function/blocks name
+      (varargs append-jl*
+        (named-block entry-label
+          (append-jl
+            body
+            (varargs join-list
+              (movq (imm64/s32 (+ #x2000000 osx-syscall-number)) (r64m-reg (rax)))
+              (syscall)
+              (jb error-label)
+              (ret))))
+        (named-block error-label
+          (varargs join-list
+            (negq (rax))
+            (ret)))))]
+   [(linux-syscall-abi)
+    (prim-assembly-function name
+      (append-jl
+        body
+        (varargs join-list
+          (movq (imm64/s32 linux-syscall-number) (r64m-reg (rax)))
+          (syscall)
+          (ret))))]))
+
 ;; write-bytes
 (define (write-bytes-impl [abi : SyscallAbi]) : PrimAssemblyFunction
   (prim-syscall #"write_bytes" #x04 #x01 abi
@@ -239,6 +273,24 @@
 ;; read-bytes
 (define (read-bytes-impl [abi : SyscallAbi]) : PrimAssemblyFunction
   (prim-syscall #"read_bytes" #x03 #x00 abi
+    (varargs join-list
+      ;; Swap %rdi and %rsi
+      (movq (r64mi-reg (rdi)) (r64m-reg (rax)))
+      (movq (r64mi-reg (rsi)) (r64m-reg (rdi)))
+      (movq (r64mi-reg (rax)) (r64m-reg (rsi)))
+
+      ;; %rdi is the file descriptor
+      ;; Make %rsi the start of the buffer
+      (leaq (scaled (rsi) (scale-1) (rdx) 16) (rsi))
+      ;; Make %rdx the length to read
+      (subq (r64mi-reg (rdx)) (rcx))
+      (movq (r64mi-reg (rcx)) (r64m-reg (rdx))))))
+
+;; try-read-bytes: (Bytes InputPort Int Int -> Int)
+;; Reads up to (end - start) bytes into bytes[start..end] and returns bytes read (>= 0)
+;; or negative errno on error without panicking.
+(define (try-read-bytes-impl [abi : SyscallAbi]) : PrimAssemblyFunction
+  (prim-syscall/no-panic #"try_read_bytes" #x03 #x00 abi
     (varargs join-list
       ;; Swap %rdi and %rsi
       (movq (r64mi-reg (rdi)) (r64m-reg (rax)))
@@ -337,6 +389,33 @@
       (addq (imm64/s32 16) (r64m-reg (rsi)))
       (addq (imm64/s32 16) (r64m-reg (r8)))
       (movq (r64mi-reg (rcx)) (r64m-reg (r10))))))
+
+;; socket-send-bytes: (Bytes Socket Int Int -> Int)
+;; Sends bytes[start..end] on a connected socket using sendto with MSG_NOSIGNAL
+;; on Linux and returns bytes sent (>= 0) or negative errno on error without panicking.
+(define (socket-send-bytes-impl [abi : SyscallAbi]) : PrimAssemblyFunction
+  (prim-syscall/no-panic #"socket_send_bytes" #x85 #x2c abi
+    (varargs join-list
+      ;; Swap %rdi and %rsi
+      (movq (r64mi-reg (rdi)) (r64m-reg (rax)))
+      (movq (r64mi-reg (rsi)) (r64m-reg (rdi)))
+      (movq (r64mi-reg (rax)) (r64m-reg (rsi)))
+
+      ;; %rdi is now the socket fd
+      ;; Make %rsi the start of the buffer
+      (leaq (scaled (rsi) (scale-1) (rdx) 16) (rsi))
+      ;; Make %rdx the length to write
+      (subq (r64mi-reg (rdx)) (rcx))
+      (movq (r64mi-reg (rcx)) (r64m-reg (rdx)))
+      ;; %r10 = flags (MSG_NOSIGNAL = #x4000 on Linux, 0 on OSX)
+      (case abi
+        [(osx-syscall-abi)
+         (movq (imm64/s32 0) (r64m-reg (r10)))]
+        [(linux-syscall-abi)
+         (movq (imm64/s32 #x4000) (r64m-reg (r10)))])
+      ;; %r8 = dest_addr (NULL), %r9 = addrlen (0)
+      (movq (imm64/s32 0) (r64m-reg (r8)))
+      (movq (imm64/s32 0) (r64m-reg (r9))))))
 
 ;; recvfrom
 (define (recvfrom-impl [abi : SyscallAbi]) : PrimAssemblyFunction
@@ -755,6 +834,7 @@
   (varargs list
     (write-bytes-impl abi)
     (read-bytes-impl abi)
+    (try-read-bytes-impl abi)
     (open-input-file-impl abi)
     (open-output-file-impl abi)
     (close-port-impl abi)
@@ -764,6 +844,7 @@
     (socket-impl abi)
     (bind-impl abi)
     (sendto-impl abi)
+    (socket-send-bytes-impl abi)
     (recvfrom-impl abi)
     (connect-impl abi)
     (shutdown-impl abi)
