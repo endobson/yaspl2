@@ -1146,6 +1146,11 @@ yaspl_binary(
     ],
 )
 
+exports_files([
+    "io.yaspl",
+    "panic.yaspl",
+])
+
 test_suite(
     name = "package_tests",
     testonly = 0,
