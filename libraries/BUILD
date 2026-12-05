@@ -228,7 +228,6 @@ yaspl_library(
     srcs = ["http-server.yaspl"],
     deps = [
         ":buffered-port",
-        ":io",
         ":tcp",
         "//libraries/data:lifted-primitives",
         "//libraries/data:list",

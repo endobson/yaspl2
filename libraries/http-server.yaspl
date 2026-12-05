@@ -2,7 +2,6 @@
 #:import {
   (buffered-port)
   (data lifted-primitives)
-  (io)
   (list)
   (maybe)
   (numbers)
@@ -50,7 +49,7 @@
 ;; This mostly works but should be tightend up
 (define (request-header-regexp) : Regexp
   (seq-regexp
-    (group-regexp (non-greedy-rep-regexp (any-regexp)))
+    (group-regexp (seq-regexp (any-regexp) (non-greedy-rep-regexp (any-regexp))))
     (seq-regexp
       (bytes-regexp #":")
       (group-regexp (rep-regexp (any-regexp))))))
@@ -62,22 +61,44 @@
      (just (http-request-header header-name header-value))]
     [(just _) (panic #"Bad header regexp return")]))
 
-(define (write-http-response [response : HttpResponse] [out : OutputPort]) : Void
+(define (try-write-all-bytes [bytes : Bytes] [sock : Socket]) : Boolean
+  (try-write-all-bytes/loop bytes sock 0 (bytes-length bytes)))
+
+(define (try-write-all-bytes/loop [bytes : Bytes] [sock : Socket] [pos : Int] [len : Int]) : Boolean
+  (if (= pos len)
+      #t
+      (let ([written (socket-send-bytes bytes sock pos len)])
+        (if (<= written 0)
+            #f
+            (try-write-all-bytes/loop bytes sock (+ pos written) len)))))
+
+(define (write-http-response [response : HttpResponse] [sock : Socket]) : Void
   (case response
     [(http-response status-code status-text content-type body)
-     (begin
-       (write-all-bytes #"HTTP/1.1 " out)
-       (write-all-bytes (integer->decimal-bytes status-code) out)
-       (write-all-bytes #" " out)
-       (write-all-bytes status-text out)
-       (write-all-bytes #"\r\n" out)
-       (write-all-bytes #"Content-Type: " out)
-       (write-all-bytes content-type out)
-       (write-all-bytes #"\r\n" out)
-       (write-all-bytes #"Connection: close" out)
-       (write-all-bytes #"\r\n" out)
-       (write-all-bytes #"\r\n" out)
-       (write-all-bytes body out))]))
+     (if (and (try-write-all-bytes #"HTTP/1.1 " sock)
+              (and (try-write-all-bytes (integer->decimal-bytes status-code) sock)
+                   (and (try-write-all-bytes #" " sock)
+                        (and (try-write-all-bytes status-text sock)
+                             (and (try-write-all-bytes #"\r\n" sock)
+                                  (and (try-write-all-bytes #"Content-Type: " sock)
+                                       (and (try-write-all-bytes content-type sock)
+                                            (and (try-write-all-bytes #"\r\n" sock)
+                                                 (and (try-write-all-bytes #"Connection: close" sock)
+                                                      (and (try-write-all-bytes #"\r\n" sock)
+                                                           (and (try-write-all-bytes #"\r\n" sock)
+                                                                (try-write-all-bytes body sock))))))))))))
+         (void)
+         (void))]))
+
+(define (parse-request-headers
+          [header-lines : (List Bytes)]
+          [acc : (List HttpRequestHeader)]) : (Maybe (List HttpRequestHeader))
+  (case header-lines
+    [(empty) (just (reverse acc))]
+    [(cons line rest)
+     (case (parse-request-header line)
+       [(nothing) (nothing)]
+       [(just header) (parse-request-headers rest (cons header acc))])]))
 
 (define [s] (read-loop/state
               [buffered-port : BufferedPort] [lines : (List Bytes)] [sock : Socket]
@@ -85,35 +106,58 @@
               [state : s]) : s
   (match-define (line-result bytes buffered-port) (read-crlf-line buffered-port))
   (if (= (bytes-length bytes) 0)
-      (case (reverse lines)
-        [(empty)
+      (case buffered-port
+        [(nothing)
+         (case lines
+           [(empty)
+            (begin
+              (close-output-port sock)
+              state)]
+           [(cons _ _)
+            (begin
+              (write-http-response
+                (http-response 400 #"Bad Request" #"text/plain" #"")
+                sock)
+              (close-output-port sock)
+              state)])]
+        [(just _)
+         (case (reverse lines)
+           [(empty)
+            (begin
+              (close-output-port sock)
+              state)]
+           [(cons request-line header-lines)
+            (case (parse-request-line request-line)
+              [(nothing)
+               (begin
+                 (write-http-response
+                   (http-response 400 #"Bad Request" #"text/plain" #"")
+                   sock)
+                 (close-output-port sock)
+                 state)]
+              [(just resource)
+               (case (parse-request-headers header-lines (empty))
+                 [(nothing)
+                  (begin
+                    (write-http-response
+                      (http-response 400 #"Bad Request" #"text/plain" #"")
+                      sock)
+                    (close-output-port sock)
+                    state)]
+                 [(just headers)
+                  (let ([request (http-request resource headers)])
+                    (match-define (tuple2 response state) (request-handler request state))
+                    (begin
+                      (write-http-response response sock)
+                      (close-output-port sock)
+                      state))])])])])
+      (case buffered-port
+        [(nothing)
          (begin
            (close-output-port sock)
            state)]
-        [(cons request-line header-lines)
-         (let ([request
-                (http-request
-                  (case (parse-request-line request-line)
-                    [(just resource) resource]
-                    [(nothing) (panic #"Unparseable resource")])
-                  (map
-                    (lambda ([header-line : Bytes]) : HttpRequestHeader
-                      (case (parse-request-header header-line)
-                        [(just request-header) request-header]
-                        [(nothing) (panic #"Unparseable header")]))
-                    header-lines))])
-           (match-define (tuple2 response state) (request-handler request state))
-           (begin
-             (write-http-response response sock)
-             (close-output-port sock)
-             state))])
-          (case buffered-port
-            [(nothing)
-             (begin
-               (close-output-port sock)
-               state)]
-            [(just buffered-port)
-             (read-loop/state buffered-port (cons bytes lines) sock request-handler state)])))
+        [(just buffered-port)
+         (read-loop/state buffered-port (cons bytes lines) sock request-handler state)])))
 
 (define [s] (accept-loop/state
               [sock : Socket]
