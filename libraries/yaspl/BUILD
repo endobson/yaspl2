@@ -5,6 +5,7 @@ load(
     "yaspl_make_variables",
     "yaspl_test",
     "yaspl_toolchain",
+    "yaspl_wasm_toolchain",
 )
 
 package(
@@ -16,6 +17,7 @@ toolchain_type(name = "yaspl_toolchain")
 yaspl_toolchain(
     name = "osx_yaspl_toolchain_impl",
     platform = "osx",
+    runtime_objects = "//libraries/yaspl/runtime:runtime",
 )
 
 toolchain(
@@ -31,6 +33,7 @@ toolchain(
 yaspl_toolchain(
     name = "linux_yaspl_toolchain_impl",
     platform = "linux",
+    runtime_objects = "//libraries/yaspl/runtime:runtime",
 )
 
 toolchain(
@@ -55,6 +58,20 @@ toolchain(
         "@platforms//cpu:x86_64",
     ],
     toolchain = ":yasplos_yaspl_toolchain_impl",
+    toolchain_type = ":yaspl_toolchain",
+)
+
+yaspl_wasm_toolchain(
+    name = "wasm_yaspl_toolchain_impl",
+)
+
+toolchain(
+    name = "wasm_yaspl_toolchain",
+    target_compatible_with = [
+        "@platforms//os:wasi",
+        "@platforms//cpu:wasm32",
+    ],
+    toolchain = ":wasm_yaspl_toolchain_impl",
     toolchain_type = ":yaspl_toolchain",
 )
 
@@ -382,6 +399,8 @@ yaspl_bootstrap_library(
         "//libraries/data:tuples",
     ],
 )
+
+exports_files(["wasi-runner.mjs"])
 
 test_suite(
     name = "package_tests",
