@@ -352,6 +352,7 @@ yaspl_bootstrap_library(
         ":assembler",
         ":io",
         ":module-signature-serialization",
+        ":panic",
         ":system-abi",
         "//libraries/data:maybe",
         "//libraries/formats:elf-writer",
