@@ -32,7 +32,7 @@ yaspl_exported_values = aspect(
        default=Label("//tools:aspect-exported-values"),
        executable=True,
        allow_files=True,
-       cfg="host",
+       cfg="exec",
     ),
   },
 )

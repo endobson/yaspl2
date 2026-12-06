@@ -63,6 +63,7 @@ oci_image(
         "/source_files.list",
     ],
     os = "linux",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     tars = ["doc-server-layer"],
 )
 
@@ -70,12 +71,14 @@ oci_push(
     name = "doc-server-push",
     image = ":doc-server-image",
     repository = "gcr.io/crucial-bloom-404/doc-server",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 oci_load(
     name = "doc-server-load",
     image = ":doc-server-image",
     repo_tags = ":doc-server-repo-tags.txt",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 test_suite(

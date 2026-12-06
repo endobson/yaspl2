@@ -84,6 +84,7 @@ oci_image(
         "8080",
     ],
     os = "linux",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     tars = [
         ":web-calculator-layer",
     ],
@@ -93,6 +94,7 @@ oci_push(
     name = "web-calculator-push",
     image = ":web-calculator-image",
     repository = "gcr.io/crucial-bloom-404/web-calculator",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 test_suite(

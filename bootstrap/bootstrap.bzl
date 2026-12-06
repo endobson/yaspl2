@@ -22,5 +22,6 @@ def bootstrap_binary(name, source_files):
           source_files,
           source_file_list,
       ],
+      target_compatible_with = ["@platforms//cpu:x86_64"],
       tools = [bootstrapper],
   )

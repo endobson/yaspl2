@@ -48,7 +48,7 @@ yaspl_clean_up_imports = aspect(
        default=Label("//tools:aspect-clean-up-imports"),
        executable=True,
        allow_files=True,
-       cfg="host",
+       cfg="exec",
     ),
   }
 )

@@ -39,7 +39,7 @@ yaspl_module_dependency_graph = aspect(
        default=Label("//tools:aspect-module-dependency-graph"),
        executable=True,
        allow_files=True,
-       cfg="host",
+       cfg="exec",
     ),
   }
 )

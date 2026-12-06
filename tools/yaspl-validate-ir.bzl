@@ -36,7 +36,7 @@ yaspl_validate_ir = aspect(
     "_ir_validator": attr.label(
        default=Label("//tools:aspect-ir-validator"),
        executable=True,
-       cfg="host",
+       cfg="exec",
     )
   }
 )

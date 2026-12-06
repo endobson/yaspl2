@@ -30,7 +30,7 @@ yaspl_print_intermediate_html = aspect(
     "_intermediate_html_printer": attr.label(
        default=Label("//tools:intermediate-html-printer"),
        executable=True,
-       cfg="host",
+       cfg="exec",
     )
   }
 )

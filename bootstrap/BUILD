@@ -8,11 +8,13 @@ package(
 racket_library(
     name = "parser-structs",
     srcs = ["parser-structs.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 racket_library(
     name = "parser",
     srcs = ["parser.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":parser-structs",
         ":utils",
@@ -22,16 +24,19 @@ racket_library(
 racket_library(
     name = "machine-structs",
     srcs = ["machine-structs.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 racket_library(
     name = "signature-structs",
     srcs = ["signature-structs.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 racket_library(
     name = "primitives",
     srcs = ["primitives.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":machine-structs",
         ":parser-structs",
@@ -43,6 +48,7 @@ racket_library(
 racket_library(
     name = "validator",
     srcs = ["validator.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":parser-structs",
         ":signature-structs",
@@ -54,6 +60,7 @@ racket_library(
 racket_library(
     name = "libraries",
     srcs = ["libraries.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":parser",
         ":parser-structs",
@@ -66,6 +73,7 @@ racket_library(
 racket_library(
     name = "compiler",
     srcs = ["compiler.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":machine-structs",
         ":parser-structs",
@@ -84,6 +92,7 @@ racket_library(
         "//libraries/yaspl/runtime:runtime-sources",
         "//libraries/yaspl/runtime:runtime-sources.list",
     ],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":compiler",
         ":libraries",
@@ -93,6 +102,7 @@ racket_library(
 racket_library(
     name = "bootstrapper-main",
     srcs = ["bootstrapper-main.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":bootstrap-compiler",
     ],
@@ -101,6 +111,7 @@ racket_library(
 racket_binary(
     name = "bootstrapper",
     main_module = "bootstrapper-main.rkt",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":bootstrapper-main",
     ],
@@ -109,6 +120,7 @@ racket_binary(
 racket_library(
     name = "topo-sort",
     srcs = ["topo-sort.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":parser-structs",
     ],
@@ -117,11 +129,13 @@ racket_library(
 racket_library(
     name = "utils",
     srcs = ["utils.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 racket_library(
     name = "type-structs",
     srcs = ["type-structs.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 bootstrap_binary(
@@ -152,6 +166,7 @@ bootstrap_binary(
 racket_library(
     name = "topo-sort-test",
     srcs = ["topo-sort-test.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":parser-structs",
         ":topo-sort",
@@ -162,6 +177,7 @@ racket_test(
     name = "topo-sort-test_test",
     testonly = 0,
     main_module = "topo-sort-test.rkt",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":topo-sort-test",
     ],

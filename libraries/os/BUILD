@@ -9,6 +9,7 @@ package(
 racket_library(
     name = "util",
     srcs = ["util.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
     ],
 )
@@ -16,6 +17,7 @@ racket_library(
 racket_library(
     name = "fat32",
     srcs = ["fat32.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":util",
     ],
@@ -24,6 +26,7 @@ racket_library(
 racket_library(
     name = "gpt",
     srcs = ["gpt.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":fat32",
         ":util",
@@ -33,6 +36,7 @@ racket_library(
 racket_library(
     name = "make-gpt-main",
     srcs = ["make-gpt-main.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":fat32",
         ":gpt",
@@ -43,6 +47,7 @@ racket_library(
 racket_binary(
     name = "make-gpt",
     main_module = "make-gpt-main.rkt",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":make-gpt-main",
     ],
@@ -51,6 +56,7 @@ racket_binary(
 racket_library(
     name = "make-uefi-vars-main",
     srcs = ["make-uefi-vars-main.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":fat32",
         ":gpt",
@@ -61,6 +67,7 @@ racket_library(
 racket_binary(
     name = "make-uefi-vars",
     main_module = "make-uefi-vars-main.rkt",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":make-uefi-vars-main",
     ],
@@ -69,6 +76,7 @@ racket_binary(
 racket_library(
     name = "make-exe-main",
     srcs = ["make-exe-main.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":util",
     ],
@@ -77,6 +85,7 @@ racket_library(
 racket_binary(
     name = "make-exe",
     main_module = "make-exe-main.rkt",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":make-exe-main",
     ],
@@ -85,6 +94,7 @@ racket_binary(
 racket_library(
     name = "inflate",
     srcs = ["inflate.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":util",
     ],
@@ -93,6 +103,7 @@ racket_library(
 racket_library(
     name = "compress-disk-main",
     srcs = ["compress-disk-main.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":util",
     ],
@@ -101,6 +112,7 @@ racket_library(
 racket_binary(
     name = "compress-disk",
     main_module = "compress-disk-main.rkt",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":compress-disk-main",
     ],
@@ -109,6 +121,7 @@ racket_binary(
 racket_library(
     name = "compression-test",
     srcs = ["compression-test.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":inflate",
     ],
@@ -229,6 +242,7 @@ genrule(
     ],
     cmd = "$(location :gen-msabi) $(YASPL_PLATFORM) " +
           "$(location :msabi-runtime.o) $(location :msabi-runtime.sig)",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     toolchains = ["//libraries/yaspl:make_variables"],
     tools = [":gen-msabi"],
 )
@@ -239,6 +253,7 @@ yaspl_link(
         ":msabi-runtime.o",
     ],
     output = "kernel.efi",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":examples",
     ],

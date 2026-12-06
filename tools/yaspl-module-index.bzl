@@ -37,7 +37,7 @@ yaspl_module_index_rule = rule(
        default=Label("//prebuilt:module-index-validator"),
        executable=True,
        allow_files=True,
-       cfg="host",
+       cfg="exec",
     ),
   },
   outputs = {

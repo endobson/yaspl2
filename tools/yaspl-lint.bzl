@@ -35,7 +35,7 @@ yaspl_lint = aspect(
     "_linter": attr.label(
        default=Label("//tools:aspect-linter"),
        executable=True,
-       cfg="host",
+       cfg="exec",
     )
   }
 )
