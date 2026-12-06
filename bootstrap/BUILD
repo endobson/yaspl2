@@ -1,4 +1,4 @@
-load("@minimal_racket//:racket.bzl", "racket_binary", "racket_library")
+load("@minimal_racket//:racket.bzl", "racket_binary", "racket_library", "racket_test")
 load(":bootstrap.bzl", "bootstrap_binary")
 
 package(
@@ -78,16 +78,50 @@ racket_library(
 )
 
 racket_library(
-    name = "bootstrap-compiler",
-    srcs = ["bootstrap-compiler.rkt"],
-    data = [
-        "//libraries:compiler_library_files",
-        "//libraries/yaspl/runtime:runtime-sources",
-        "//libraries/yaspl/runtime:runtime-sources.list",
-    ],
+    name = "racketize-compiler-main",
+    srcs = ["racketize-compiler-main.rkt"],
     deps = [
         ":compiler",
         ":libraries",
+        ":primitives",
+    ],
+)
+
+racket_binary(
+    name = "racketize-compiler",
+    data = [
+        "//libraries:compiler_library_files",
+    ],
+    main_module = "racketize-compiler-main.rkt",
+    deps = [
+        ":racketize-compiler-main",
+    ],
+)
+
+genrule(
+    name = "gen_compiler_racketized",
+    srcs = [
+        "//libraries:compiler_library_files",
+    ],
+    outs = ["compiler-racketized.rkt"],
+    cmd = "$(execpath :racketize-compiler) $@",
+    tools = [":racketize-compiler"],
+)
+
+racket_library(
+    name = "compiler-racketized",
+    srcs = ["compiler-racketized.rkt"],
+    deps = [
+        ":machine-structs",
+    ],
+)
+
+racket_library(
+    name = "bootstrap-compiler",
+    srcs = ["bootstrap-compiler.rkt"],
+    deps = [
+        ":compiler",
+        ":compiler-racketized",
     ],
 )
 
@@ -101,6 +135,10 @@ racket_library(
 
 racket_binary(
     name = "bootstrapper",
+    data = [
+        "//libraries/yaspl/runtime:runtime-sources",
+        "//libraries/yaspl/runtime:runtime-sources.list",
+    ],
     main_module = "bootstrapper-main.rkt",
     deps = [
         ":bootstrapper-main",
@@ -123,6 +161,27 @@ racket_library(
 racket_library(
     name = "type-structs",
     srcs = ["type-structs.rkt"],
+)
+
+racket_library(
+    name = "racketize-test",
+    srcs = ["racketize-test.rkt"],
+    deps = [
+        ":compiler",
+        ":libraries",
+        ":machine-structs",
+        ":parser-structs",
+        ":primitives",
+    ],
+)
+
+racket_test(
+    name = "racketize-test_test",
+    testonly = 0,
+    main_module = "racketize-test.rkt",
+    deps = [
+        ":racketize-test",
+    ],
 )
 
 bootstrap_binary(
@@ -148,4 +207,14 @@ bootstrap_binary(
 bootstrap_binary(
     name = "bootstrap_core_language_compiler",
     source_files = "//libraries/core-language:compiler_library_files",
+)
+
+test_suite(
+    name = "package_tests",
+    testonly = 0,
+)
+
+filegroup(
+    name = "package_binaries",
+    srcs = [],
 )

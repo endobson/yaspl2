@@ -6,7 +6,6 @@
 
 (struct error-sentinal exn:fail () #:transparent)
 
-(struct variant-val (variant-name fields) #:transparent)
 (struct variant-constructor-val (variant-name fields) #:transparent)
 (struct field-accessor-val (variant-name field-name) #:transparent)
 

@@ -8,7 +8,6 @@ racket_library(
     name = "pattern",
     srcs = ["pattern.rkt"],
     deps = [
-        "//bootstrap:machine-structs",
         "//bootstrap:parser-structs",
     ],
 )
