@@ -1,0 +1,90 @@
+#:module (wasm-linker-main)
+#:import {
+  (bytes)
+  (dict)
+  (either)
+  (io)
+  (list)
+  (maybe)
+  (module-signature)
+  (module-signature-serialization)
+  (prim)
+  (prim-types)
+  (types)
+  (yaspl intermediate-object-serialization)
+  (yaspl intermediate-to-wasm)
+}
+(export
+  (#:values main))
+(types
+  (define-type Args
+    (args
+      [output-file-name : Bytes]
+      [main-sig-file : Bytes]
+      [obj-files : (List Bytes)])))
+
+(define (parse-args [input : (List Bytes)]) : (Either Bytes Args)
+  (case input
+    [(empty)
+     (left #"No executable specified???")]
+    [(cons _ (empty))
+     (left #"No output file name supplied.")]
+    [(cons _ (cons _ (empty)))
+     (left #"No main signature file supplied.")]
+    [(cons _ (cons _ (cons _ (empty))))
+     (left #"No intermediate object files supplied.")]
+    [(cons _ (cons output-file-name (cons main-sig-file obj-files)))
+     (right (args output-file-name main-sig-file obj-files))]))
+
+(define (main-type) : Type
+  (fun-type (empty)
+            (empty)
+            (varargs list (bytes-type) (file-descriptor-type)
+                          (file-descriptor-type) (file-descriptor-type))
+            (int-type)))
+
+(define (read-intermediate-objects [paths : (List Bytes)] [rev-acc : (List IntermediateObject)])
+  : (Either Bytes (List IntermediateObject))
+  (case paths
+    [(empty) (right (reverse rev-acc))]
+    [(cons path rest)
+     (let ([contents (call-with-input-file path read-all-bytes)])
+       (case (deserialize-intermediate-object contents)
+         [(left err)
+          (left (bytes-append (varargs list path #": " err)))]
+         [(right obj)
+          (read-intermediate-objects rest (cons obj rev-acc))]))]))
+
+(define (run [input : (List Bytes)]) : (Maybe Bytes)
+  (case (parse-args input)
+    [(left v) (just v)]
+    [(right (args output-file-name main-sig-file obj-files))
+     (case (deserialize-module-signature (sourced-bytes-from-file main-sig-file))
+       [(left v) (just v)]
+       [(right (module-signature main-mod values _ _ _ _))
+        (case (dict-ref values #"main")
+          [(nothing)
+           (just #"No main function exported")]
+          [(just (value-signature type _name))
+           (if (type=? type (main-type))
+               (case (read-intermediate-objects obj-files (empty))
+                 [(left err) (just err)]
+                 [(right objs)
+                  (let ([wasm-bytes
+                          (compile-intermediate-objects->wasm-bytes objs main-mod #"main")])
+                    (begin
+                      (call-with-output-file/void output-file-name
+                        (lambda ([out : OutputPort])
+                          (write-all-bytes wasm-bytes out)))
+                      (nothing)))])
+               (just #"Main function has wrong type"))])])]))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (case (run (args->list args))
+    [(just v)
+     (begin
+       (write-all-bytes v stderr)
+       (newline stderr)
+       1)]
+    [(nothing)
+     0]))

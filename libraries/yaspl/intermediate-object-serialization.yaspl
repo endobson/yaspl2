@@ -1,0 +1,945 @@
+#:module (yaspl intermediate-object-serialization)
+#:import {
+  (bytes)
+  (data lifted-primitives)
+  (either)
+  {(intermediate-expression)
+    {#:types
+      BytesCaseClause
+      DefaultCaseClause
+      Expression
+      IntCaseClause
+      VariantCaseClause}
+    {#:values
+      begin-expr
+      boolean-literal
+      bytes-case-clause
+      bytes-case-expr
+      bytes-length-expr
+      bytes-ref-expr
+      bytes-set!-expr
+      call-closure-expr
+      call-function-expr
+      create-closure-expr
+      default-case-clause
+      global-var-expr
+      halt-expr
+      if-expr
+      int-case-clause
+      int-case-expr
+      int-literal
+      join-expr
+      join-point-expr
+      let-expr
+      local-var-expr
+      make-variant-expr
+      prim-comparison-bin-op
+      prim-logical-bin-op
+      prim-logical-unary-op
+      prim-numeric-bin-op
+      variant-case-clause
+      variant-case-expr
+      variant-field-ref-expr}
+    {#:patterns
+      begin-expr
+      boolean-literal
+      bytes-case-clause
+      bytes-case-expr
+      bytes-length-expr
+      bytes-ref-expr
+      bytes-set!-expr
+      call-closure-expr
+      call-function-expr
+      create-closure-expr
+      default-case-clause
+      global-var-expr
+      halt-expr
+      if-expr
+      int-case-clause
+      int-case-expr
+      int-literal
+      join-expr
+      join-point-expr
+      let-expr
+      local-var-expr
+      make-variant-expr
+      no-op-cast-op
+      prim-comparison-bin-op
+      prim-logical-bin-op
+      prim-logical-unary-op
+      prim-numeric-bin-op
+      variant-case-clause
+      variant-case-expr
+      variant-field-ref-expr}}
+  {(intermediate-language)
+    {#:types
+      [ConstantDefinition i:ConstantDefinition]
+      [FunctionDefinition i:FunctionDefinition]
+      [Module i:Module]}
+    {#:values
+      bytes-constant
+      closure-constant
+      function-definition
+      module-constants
+      module-definitions
+      module-name
+      trivial-variant-constant
+      variant-descriptor-constant}
+    {#:patterns
+      bytes-constant
+      closure-constant
+      function-definition
+      trivial-variant-constant
+      variant-descriptor-constant}}
+  (join-list)
+  (list)
+  (maybe)
+  (module-name)
+  (prim)
+  (prim-types)
+  (top-level-name)
+  (tuples)
+  (variant-info)
+  (yaspl math-operations)
+  (yaspl var)
+}
+(export
+  (#:types IntermediateObject)
+  (#:values deserialize-intermediate-object
+            intermediate-object
+            intermediate-object-constants
+            intermediate-object-definitions
+            intermediate-object-name
+            module->intermediate-object
+            serialize-intermediate-object)
+  (#:patterns intermediate-object))
+(types
+  ;; Serialized per-module intermediate representation for incremental Wasm linking.
+  (define-type IntermediateObject
+    (intermediate-object
+      [name : ModName]
+      [definitions : (List i:FunctionDefinition)]
+      [constants : (List i:ConstantDefinition)])))
+
+(define (magic-header) : Bytes
+  #"YMOD\x01\x00\x00\x00")
+
+(define (module->intermediate-object [m : i:Module]) : IntermediateObject
+  (intermediate-object
+    (module-name m)
+    (module-definitions m)
+    (module-constants m)))
+
+;; Serialization helpers
+
+(define (write-u8 [v : U8]) : (JoinList Bytes)
+  (single-jl (bytes/1 v)))
+
+(define (write-tag [t : Int]) : (JoinList Bytes)
+  (single-jl (bytes/1 (u8 t))))
+
+(define (write-bool [b : Boolean]) : (JoinList Bytes)
+  (write-tag (if b 1 0)))
+
+(define (write-u32-le [v : Int]) : (JoinList Bytes)
+  (single-jl (bytes/u32-le (u32 v))))
+
+;; Encode signed 64-bit Int without casting negative values through u64.
+(define (write-s64-le [v : Int]) : (JoinList Bytes)
+  (let ([b (make-bytes 8)])
+    (begin
+      (bytes-set! b 0 (u8 (bitwise-and v #xFF)))
+      (bytes-set! b 1 (u8 (bitwise-and (logical-shift-right v 8) #xFF)))
+      (bytes-set! b 2 (u8 (bitwise-and (logical-shift-right v 16) #xFF)))
+      (bytes-set! b 3 (u8 (bitwise-and (logical-shift-right v 24) #xFF)))
+      (bytes-set! b 4 (u8 (bitwise-and (logical-shift-right v 32) #xFF)))
+      (bytes-set! b 5 (u8 (bitwise-and (logical-shift-right v 40) #xFF)))
+      (bytes-set! b 6 (u8 (bitwise-and (logical-shift-right v 48) #xFF)))
+      (bytes-set! b 7 (u8 (bitwise-and (logical-shift-right v 56) #xFF)))
+      (single-jl b))))
+
+(define (write-bytes-blob [b : Bytes]) : (JoinList Bytes)
+  (append-jl (write-u32-le (bytes-length b)) (single-jl b)))
+
+(define [A] (write-list [f : (A -> (JoinList Bytes))] [xs : (List A)]) : (JoinList Bytes)
+  (append-jl
+    (write-u32-le (length xs))
+    (concat-map-jl/list f xs)))
+
+(define [A] (write-maybe [f : (A -> (JoinList Bytes))] [m : (Maybe A)]) : (JoinList Bytes)
+  (case m
+    [(nothing) (write-tag 0)]
+    [(just v) (append-jl (write-tag 1) (f v))]))
+
+(define (write-mod-name [m : ModName]) : (JoinList Bytes)
+  (write-list write-bytes-blob (mod-name-parts m)))
+
+(define (write-top-level-name [t : TopLevelName]) : (JoinList Bytes)
+  (case t
+    [(top-level-name m local)
+     (append-jl (write-mod-name m) (write-bytes-blob local))]))
+
+(define (write-var [v : Var]) : (JoinList Bytes)
+  (case v
+    [(var name (var-number counter))
+     (append-jl (write-bytes-blob name) (write-s64-le counter))]))
+
+(define (write-variant-construction-info [info : VariantConstructionInfo]) : (JoinList Bytes)
+  (case info
+    [(variant-construction-info tag desc-name field-indices)
+     (varargs append-jl*
+       (write-u8 tag)
+       (write-top-level-name desc-name)
+       (write-list
+         (lambda ([(lifted-int i) : LiftedInt]) : (JoinList Bytes) (write-s64-le i))
+         field-indices))]))
+
+(define (write-variant-destruction-info [info : VariantDestructionInfo]) : (JoinList Bytes)
+  (case info
+    [(variant-destruction-info tag all-tags field-indices)
+     (varargs append-jl*
+       (write-u8 tag)
+       (write-list
+         (lambda ([(lifted-u8 t) : LiftedU8]) : (JoinList Bytes) (write-u8 t))
+         all-tags)
+       (write-list
+         (lambda ([(lifted-int i) : LiftedInt]) : (JoinList Bytes) (write-s64-le i))
+         field-indices))]))
+
+(define (write-constant [c : i:ConstantDefinition]) : (JoinList Bytes)
+  (case c
+    [(closure-constant name fun-name)
+     (varargs append-jl*
+       (write-tag 0)
+       (write-top-level-name name)
+       (write-top-level-name fun-name))]
+    [(bytes-constant name val)
+     (varargs append-jl*
+       (write-tag 1)
+       (write-top-level-name name)
+       (write-bytes-blob val))]
+    [(variant-descriptor-constant name variant-name-name star-count i64-count)
+     (varargs append-jl*
+       (write-tag 2)
+       (write-top-level-name name)
+       (write-top-level-name variant-name-name)
+       (write-s64-le star-count)
+       (write-s64-le i64-count))]
+    [(trivial-variant-constant name desc-name tag)
+     (varargs append-jl*
+       (write-tag 3)
+       (write-top-level-name name)
+       (write-top-level-name desc-name)
+       (write-u8 tag))]))
+
+(define (write-numeric-bin-op [op : NumericBinOp]) : (JoinList Bytes)
+  (write-tag
+    (case op
+      [(add-op) 0]
+      [(sub-op) 1]
+      [(mult-op) 2]
+      [(quotient-op) 3]
+      [(remainder-op) 4]
+      [(bitwise-and-op) 5]
+      [(bitwise-ior-op) 6]
+      [(logical-shift-left-op) 7]
+      [(logical-shift-right-op) 8])))
+
+(define (write-comparison-bin-op [op : ComparisonBinOp]) : (JoinList Bytes)
+  (write-tag
+    (case op
+      [(less-than-op) 0]
+      [(less-than-or-equal-op) 1]
+      [(equal-op) 2]
+      [(greater-than-or-equal-op) 3]
+      [(greater-than-op) 4]
+      [(not-equal-op) 5])))
+
+(define (write-logical-bin-op [op : LogicalBinOp]) : (JoinList Bytes)
+  (write-tag
+    (case op
+      [(and-op) 0]
+      [(ior-op) 1])))
+
+(define (write-logical-unary-op [op : LogicalUnaryOp]) : (JoinList Bytes)
+  (write-tag
+    (case op
+      [(not-op) 0])))
+
+(define (write-default-case-clause [c : DefaultCaseClause]) : (JoinList Bytes)
+  (case c
+    [(default-case-clause e) (write-expr e)]))
+
+(define (write-variant-case-clause [c : VariantCaseClause]) : (JoinList Bytes)
+  (case c
+    [(variant-case-clause info fields e)
+     (varargs append-jl*
+       (write-variant-destruction-info info)
+       (write-list write-var fields)
+       (write-expr e))]))
+
+(define (write-int-case-clause [c : IntCaseClause]) : (JoinList Bytes)
+  (case c
+    [(int-case-clause v e)
+     (append-jl (write-s64-le v) (write-expr e))]))
+
+(define (write-bytes-case-clause [c : BytesCaseClause]) : (JoinList Bytes)
+  (case c
+    [(bytes-case-clause name e)
+     (append-jl (write-top-level-name name) (write-expr e))]))
+
+(define (write-expr [e : Expression]) : (JoinList Bytes)
+  (case e
+    [(int-literal v)
+     (append-jl (write-tag 0) (write-s64-le v))]
+    [(boolean-literal v)
+     (append-jl (write-tag 1) (write-bool v))]
+    [(local-var-expr v)
+     (append-jl (write-tag 2) (write-var v))]
+    [(global-var-expr v)
+     (append-jl (write-tag 3) (write-top-level-name v))]
+    [(if-expr c t f)
+     (varargs append-jl* (write-tag 4) (write-expr c) (write-expr t) (write-expr f))]
+    [(begin-expr es last)
+     (varargs append-jl* (write-tag 5) (write-list write-expr es) (write-expr last))]
+    [(create-closure-expr fun-name args)
+     (varargs append-jl*
+       (write-tag 6)
+       (write-top-level-name fun-name)
+       (write-list write-expr args))]
+    [(call-closure-expr tail op args)
+     (varargs append-jl*
+       (write-tag 7)
+       (write-bool tail)
+       (write-expr op)
+       (write-list write-expr args))]
+    [(call-function-expr tail fun-name args)
+     (varargs append-jl*
+       (write-tag 8)
+       (write-bool tail)
+       (write-top-level-name fun-name)
+       (write-list write-expr args))]
+    [(let-expr name expr body)
+     (varargs append-jl* (write-tag 9) (write-var name) (write-expr expr) (write-expr body))]
+    [(variant-case-expr expr clauses def)
+     (varargs append-jl*
+       (write-tag 10)
+       (write-expr expr)
+       (write-list write-variant-case-clause clauses)
+       (write-maybe write-default-case-clause def))]
+    [(int-case-expr expr clause def)
+     (varargs append-jl*
+       (write-tag 11)
+       (write-expr expr)
+       (write-int-case-clause clause)
+       (write-default-case-clause def))]
+    [(bytes-case-expr expr clause def)
+     (varargs append-jl*
+       (write-tag 12)
+       (write-expr expr)
+       (write-bytes-case-clause clause)
+       (write-default-case-clause def))]
+    [(bytes-length-expr b)
+     (append-jl (write-tag 13) (write-expr b))]
+    [(bytes-ref-expr b off)
+     (varargs append-jl* (write-tag 14) (write-expr b) (write-expr off))]
+    [(bytes-set!-expr b off val)
+     (varargs append-jl* (write-tag 15) (write-expr b) (write-expr off) (write-expr val))]
+    [(prim-numeric-bin-op op l r)
+     (varargs append-jl* (write-tag 16) (write-numeric-bin-op op) (write-expr l) (write-expr r))]
+    [(prim-comparison-bin-op op l r)
+     (varargs append-jl* (write-tag 17) (write-comparison-bin-op op) (write-expr l) (write-expr r))]
+    [(prim-logical-bin-op op l r)
+     (varargs append-jl* (write-tag 18) (write-logical-bin-op op) (write-expr l) (write-expr r))]
+    [(prim-logical-unary-op op expr)
+     (varargs append-jl* (write-tag 19) (write-logical-unary-op op) (write-expr expr))]
+    [(make-variant-expr info fields)
+     (varargs append-jl*
+       (write-tag 20)
+       (write-variant-construction-info info)
+       (write-list write-expr fields))]
+    [(variant-field-ref-expr expr idx info)
+     (varargs append-jl*
+       (write-tag 21)
+       (write-expr expr)
+       (write-s64-le idx)
+       (write-variant-destruction-info info))]
+    ;; Wasm lowers no-op-cast-op directly to its inner expression, so elide it here
+    ;; to avoid serializing Type values.
+    [(no-op-cast-op _ _ v)
+     (write-expr v)]
+    [(halt-expr)
+     (write-tag 22)]
+    [(join-point-expr jv je body)
+     (varargs append-jl* (write-tag 23) (write-var jv) (write-expr je) (write-expr body))]
+    [(join-expr jv)
+     (append-jl (write-tag 24) (write-var jv))]))
+
+(define (write-function [f : i:FunctionDefinition]) : (JoinList Bytes)
+  (case f
+    [(function-definition name _type args free-vars _next-var body)
+     (varargs append-jl*
+       (write-top-level-name name)
+       (write-list write-var args)
+       (write-list write-var free-vars)
+       (write-expr body))]))
+
+(define (serialize-intermediate-object [obj : IntermediateObject]) : Bytes
+  (case obj
+    [(intermediate-object name defs consts)
+     (bytes-append
+       (jl->list
+         (varargs append-jl*
+           (single-jl (magic-header))
+           (write-mod-name name)
+           (write-list write-function defs)
+           (write-list write-constant consts))))]))
+
+;; Deserialization helpers
+
+(define (read-u8 [buf : Bytes] [pos : Int]) : (Either Bytes (Tuple2 LiftedU8 LiftedInt))
+  (if (> (+ pos 1) (bytes-length buf))
+      (left #"Unexpected EOF reading u8")
+      (right (tuple2 (lifted-u8 (bytes-ref buf pos)) (lifted-int (+ pos 1))))))
+
+(define (read-tag [buf : Bytes] [pos : Int]) : (Either Bytes (Tuple2 LiftedInt LiftedInt))
+  (if (> (+ pos 1) (bytes-length buf))
+      (left #"Unexpected EOF reading tag")
+      (right (tuple2 (lifted-int (u8->s64 (bytes-ref buf pos))) (lifted-int (+ pos 1))))))
+
+(define (read-bool [buf : Bytes] [pos : Int]) : (Either Bytes (Tuple2 LiftedBoolean LiftedInt))
+  (case (read-tag buf pos)
+    [(left err) (left err)]
+    [(right (tuple2 (lifted-int 0) next)) (right (tuple2 (lifted-false) next))]
+    [(right (tuple2 (lifted-int 1) next)) (right (tuple2 (lifted-true) next))]
+    [(right _) (left #"Invalid boolean tag in IntermediateObject")]))
+
+(define (read-u32-le [buf : Bytes] [pos : Int]) : (Either Bytes (Tuple2 LiftedInt LiftedInt))
+  (if (> (+ pos 4) (bytes-length buf))
+      (left #"Unexpected EOF reading u32")
+      (right (tuple2 (lifted-int (bytes-ref/quad-le buf pos)) (lifted-int (+ pos 4))))))
+
+(define (read-s64-le [buf : Bytes] [pos : Int]) : (Either Bytes (Tuple2 LiftedInt LiftedInt))
+  (if (> (+ pos 8) (bytes-length buf))
+      (left #"Unexpected EOF reading s64")
+      (let ([b7 (u8->s64 (bytes-ref buf (+ pos 7)))])
+        (let ([init (if (>= b7 128) (- b7 256) b7)])
+          (let ([val
+                  (bitwise-ior
+                    (logical-shift-left
+                      (bitwise-ior
+                        (logical-shift-left
+                          (bitwise-ior
+                            (logical-shift-left
+                              (bitwise-ior
+                                (logical-shift-left
+                                  (bitwise-ior
+                                    (logical-shift-left
+                                      (bitwise-ior
+                                        (logical-shift-left
+                                          (bitwise-ior
+                                            (logical-shift-left init 8)
+                                            (u8->s64 (bytes-ref buf (+ pos 6))))
+                                          8)
+                                        (u8->s64 (bytes-ref buf (+ pos 5))))
+                                      8)
+                                    (u8->s64 (bytes-ref buf (+ pos 4))))
+                                  8)
+                                (u8->s64 (bytes-ref buf (+ pos 3))))
+                              8)
+                            (u8->s64 (bytes-ref buf (+ pos 2))))
+                          8)
+                        (u8->s64 (bytes-ref buf (+ pos 1))))
+                      8)
+                    (u8->s64 (bytes-ref buf pos)))])
+            (right (tuple2 (lifted-int val) (lifted-int (+ pos 8)))))))))
+
+(define (read-bytes-blob [buf : Bytes] [pos : Int]) : (Either Bytes (Tuple2 Bytes LiftedInt))
+  (case (read-u32-le buf pos)
+    [(left err) (left err)]
+    [(right (tuple2 (lifted-int len) (lifted-int next)))
+     (if (or (< len 0) (> (+ next len) (bytes-length buf)))
+         (left #"Unexpected EOF reading bytes blob")
+         (right (tuple2 (subbytes buf next (+ next len)) (lifted-int (+ next len)))))]))
+
+(define [A] (read-list
+              [f : (Bytes Int -> (Either Bytes (Tuple2 A LiftedInt)))]
+              [buf : Bytes]
+              [pos : Int]) : (Either Bytes (Tuple2 (List A) LiftedInt))
+  (case (read-u32-le buf pos)
+    [(left err) (left err)]
+    [(right (tuple2 (lifted-int count) (lifted-int next)))
+     (read-list/loop f buf next count (empty))]))
+
+(define [A] (read-list/loop
+              [f : (Bytes Int -> (Either Bytes (Tuple2 A LiftedInt)))]
+              [buf : Bytes]
+              [pos : Int]
+              [rem : Int]
+              [rev-acc : (List A)]) : (Either Bytes (Tuple2 (List A) LiftedInt))
+  (if (= rem 0)
+      (right (tuple2 (reverse rev-acc) (lifted-int pos)))
+      (case (f buf pos)
+        [(left err) (left err)]
+        [(right (tuple2 elem (lifted-int next)))
+         (read-list/loop f buf next (- rem 1) (cons elem rev-acc))])))
+
+(define [A] (read-maybe
+              [f : (Bytes Int -> (Either Bytes (Tuple2 A LiftedInt)))]
+              [buf : Bytes]
+              [pos : Int]) : (Either Bytes (Tuple2 (Maybe A) LiftedInt))
+  (case (read-tag buf pos)
+    [(left err) (left err)]
+    [(right (tuple2 (lifted-int 0) next))
+     (right (tuple2 (nothing) next))]
+    [(right (tuple2 (lifted-int 1) (lifted-int next)))
+     (case (f buf next)
+       [(left err) (left err)]
+       [(right (tuple2 elem after))
+        (right (tuple2 (just elem) after))])]
+    [(right _) (left #"Invalid maybe tag in IntermediateObject")]))
+
+(define (read-mod-name [buf : Bytes] [pos : Int]) : (Either Bytes (Tuple2 ModName LiftedInt))
+  (case (read-list read-bytes-blob buf pos)
+    [(left err) (left err)]
+    [(right (tuple2 parts next))
+     (right (tuple2 (mod-name parts) next))]))
+
+(define (read-top-level-name [buf : Bytes] [pos : Int])
+  : (Either Bytes (Tuple2 TopLevelName LiftedInt))
+  (case (read-mod-name buf pos)
+    [(left err) (left err)]
+    [(right (tuple2 m (lifted-int p1)))
+     (case (read-bytes-blob buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 local p2))
+        (right (tuple2 (top-level-name m local) p2))])]))
+
+(define (read-var [buf : Bytes] [pos : Int]) : (Either Bytes (Tuple2 Var LiftedInt))
+  (case (read-bytes-blob buf pos)
+    [(left err) (left err)]
+    [(right (tuple2 name (lifted-int p1)))
+     (case (read-s64-le buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 (lifted-int counter) p2))
+        (right (tuple2 (var name (var-number counter)) p2))])]))
+
+(define (read-variant-construction-info [buf : Bytes] [pos : Int])
+  : (Either Bytes (Tuple2 VariantConstructionInfo LiftedInt))
+  (case (read-u8 buf pos)
+    [(left err) (left err)]
+    [(right (tuple2 (lifted-u8 tag) (lifted-int p1)))
+     (case (read-top-level-name buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 desc-name (lifted-int p2)))
+        (case (read-list read-s64-le buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 indices p3))
+           (right (tuple2 (variant-construction-info tag desc-name indices) p3))])])]))
+
+(define (read-variant-destruction-info [buf : Bytes] [pos : Int])
+  : (Either Bytes (Tuple2 VariantDestructionInfo LiftedInt))
+  (case (read-u8 buf pos)
+    [(left err) (left err)]
+    [(right (tuple2 (lifted-u8 tag) (lifted-int p1)))
+     (case (read-list read-u8 buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 all-tags (lifted-int p2)))
+        (case (read-list read-s64-le buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 indices p3))
+           (right (tuple2 (variant-destruction-info tag all-tags indices) p3))])])]))
+
+(define (read-constant [buf : Bytes] [pos : Int])
+  : (Either Bytes (Tuple2 i:ConstantDefinition LiftedInt))
+  (case (read-tag buf pos)
+    [(left err) (left err)]
+    [(right (tuple2 (lifted-int 0) (lifted-int p1)))
+     (case (read-top-level-name buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 name (lifted-int p2)))
+        (case (read-top-level-name buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 fun-name p3))
+           (right (tuple2 (closure-constant name fun-name) p3))])])]
+    [(right (tuple2 (lifted-int 1) (lifted-int p1)))
+     (case (read-top-level-name buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 name (lifted-int p2)))
+        (case (read-bytes-blob buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 val p3))
+           (right (tuple2 (bytes-constant name val) p3))])])]
+    [(right (tuple2 (lifted-int 2) (lifted-int p1)))
+     (case (read-top-level-name buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 name (lifted-int p2)))
+        (case (read-top-level-name buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 variant-name-name (lifted-int p3)))
+           (case (read-s64-le buf p3)
+             [(left err) (left err)]
+             [(right (tuple2 (lifted-int star-count) (lifted-int p4)))
+              (case (read-s64-le buf p4)
+                [(left err) (left err)]
+                [(right (tuple2 (lifted-int i64-count) p5))
+                 (right (tuple2 (variant-descriptor-constant
+                                  name variant-name-name star-count i64-count)
+                                p5))])])])])]
+    [(right (tuple2 (lifted-int 3) (lifted-int p1)))
+     (case (read-top-level-name buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 name (lifted-int p2)))
+        (case (read-top-level-name buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 desc-name (lifted-int p3)))
+           (case (read-u8 buf p3)
+             [(left err) (left err)]
+             [(right (tuple2 (lifted-u8 tag) p4))
+              (right (tuple2 (trivial-variant-constant name desc-name tag) p4))])])])]
+    [(right _) (left #"Unknown constant tag in IntermediateObject")]))
+
+(define (read-numeric-bin-op [buf : Bytes] [pos : Int])
+  : (Either Bytes (Tuple2 NumericBinOp LiftedInt))
+  (case (read-tag buf pos)
+    [(left err) (left err)]
+    [(right (tuple2 (lifted-int 0) next)) (right (tuple2 (add-op) next))]
+    [(right (tuple2 (lifted-int 1) next)) (right (tuple2 (sub-op) next))]
+    [(right (tuple2 (lifted-int 2) next)) (right (tuple2 (mult-op) next))]
+    [(right (tuple2 (lifted-int 3) next)) (right (tuple2 (quotient-op) next))]
+    [(right (tuple2 (lifted-int 4) next)) (right (tuple2 (remainder-op) next))]
+    [(right (tuple2 (lifted-int 5) next)) (right (tuple2 (bitwise-and-op) next))]
+    [(right (tuple2 (lifted-int 6) next)) (right (tuple2 (bitwise-ior-op) next))]
+    [(right (tuple2 (lifted-int 7) next)) (right (tuple2 (logical-shift-left-op) next))]
+    [(right (tuple2 (lifted-int 8) next)) (right (tuple2 (logical-shift-right-op) next))]
+    [(right _) (left #"Invalid numeric binop tag in IntermediateObject")]))
+
+(define (read-comparison-bin-op [buf : Bytes] [pos : Int])
+  : (Either Bytes (Tuple2 ComparisonBinOp LiftedInt))
+  (case (read-tag buf pos)
+    [(left err) (left err)]
+    [(right (tuple2 (lifted-int 0) next)) (right (tuple2 (less-than-op) next))]
+    [(right (tuple2 (lifted-int 1) next)) (right (tuple2 (less-than-or-equal-op) next))]
+    [(right (tuple2 (lifted-int 2) next)) (right (tuple2 (equal-op) next))]
+    [(right (tuple2 (lifted-int 3) next)) (right (tuple2 (greater-than-or-equal-op) next))]
+    [(right (tuple2 (lifted-int 4) next)) (right (tuple2 (greater-than-op) next))]
+    [(right (tuple2 (lifted-int 5) next)) (right (tuple2 (not-equal-op) next))]
+    [(right _) (left #"Invalid comparison binop tag in IntermediateObject")]))
+
+(define (read-logical-bin-op [buf : Bytes] [pos : Int])
+  : (Either Bytes (Tuple2 LogicalBinOp LiftedInt))
+  (case (read-tag buf pos)
+    [(left err) (left err)]
+    [(right (tuple2 (lifted-int 0) next)) (right (tuple2 (and-op) next))]
+    [(right (tuple2 (lifted-int 1) next)) (right (tuple2 (ior-op) next))]
+    [(right _) (left #"Invalid logical binop tag in IntermediateObject")]))
+
+(define (read-logical-unary-op [buf : Bytes] [pos : Int])
+  : (Either Bytes (Tuple2 LogicalUnaryOp LiftedInt))
+  (case (read-tag buf pos)
+    [(left err) (left err)]
+    [(right (tuple2 (lifted-int 0) next)) (right (tuple2 (not-op) next))]
+    [(right _) (left #"Invalid logical unary op tag in IntermediateObject")]))
+
+(define (read-default-case-clause [buf : Bytes] [pos : Int])
+  : (Either Bytes (Tuple2 DefaultCaseClause LiftedInt))
+  (case (read-expr buf pos)
+    [(left err) (left err)]
+    [(right (tuple2 e next))
+     (right (tuple2 (default-case-clause e) next))]))
+
+(define (read-variant-case-clause [buf : Bytes] [pos : Int])
+  : (Either Bytes (Tuple2 VariantCaseClause LiftedInt))
+  (case (read-variant-destruction-info buf pos)
+    [(left err) (left err)]
+    [(right (tuple2 info (lifted-int p1)))
+     (case (read-list read-var buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 fields (lifted-int p2)))
+        (case (read-expr buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 e p3))
+           (right (tuple2 (variant-case-clause info fields e) p3))])])]))
+
+(define (read-int-case-clause [buf : Bytes] [pos : Int])
+  : (Either Bytes (Tuple2 IntCaseClause LiftedInt))
+  (case (read-s64-le buf pos)
+    [(left err) (left err)]
+    [(right (tuple2 (lifted-int v) (lifted-int p1)))
+     (case (read-expr buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 e p2))
+        (right (tuple2 (int-case-clause v e) p2))])]))
+
+(define (read-bytes-case-clause [buf : Bytes] [pos : Int])
+  : (Either Bytes (Tuple2 BytesCaseClause LiftedInt))
+  (case (read-top-level-name buf pos)
+    [(left err) (left err)]
+    [(right (tuple2 name (lifted-int p1)))
+     (case (read-expr buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 e p2))
+        (right (tuple2 (bytes-case-clause name e) p2))])]))
+
+(define (lifted-boolean->boolean [v : LiftedBoolean]) : Boolean
+  (case v
+    [(lifted-true) #t]
+    [(lifted-false) #f]))
+
+(define (read-expr [buf : Bytes] [pos : Int]) : (Either Bytes (Tuple2 Expression LiftedInt))
+  (case (read-tag buf pos)
+    [(left err) (left err)]
+    [(right (tuple2 (lifted-int 0) (lifted-int p1)))
+     (case (read-s64-le buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 (lifted-int v) p2))
+        (right (tuple2 (int-literal v) p2))])]
+    [(right (tuple2 (lifted-int 1) (lifted-int p1)))
+     (case (read-bool buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 b p2))
+        (right (tuple2 (boolean-literal (lifted-boolean->boolean b)) p2))])]
+    [(right (tuple2 (lifted-int 2) (lifted-int p1)))
+     (case (read-var buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 v p2))
+        (right (tuple2 (local-var-expr v) p2))])]
+    [(right (tuple2 (lifted-int 3) (lifted-int p1)))
+     (case (read-top-level-name buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 v p2))
+        (right (tuple2 (global-var-expr v) p2))])]
+    [(right (tuple2 (lifted-int 4) (lifted-int p1)))
+     (case (read-expr buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 c (lifted-int p2)))
+        (case (read-expr buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 t (lifted-int p3)))
+           (case (read-expr buf p3)
+             [(left err) (left err)]
+             [(right (tuple2 f p4))
+              (right (tuple2 (if-expr c t f) p4))])])])]
+    [(right (tuple2 (lifted-int 5) (lifted-int p1)))
+     (case (read-list read-expr buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 es (lifted-int p2)))
+        (case (read-expr buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 last p3))
+           (right (tuple2 (begin-expr es last) p3))])])]
+    [(right (tuple2 (lifted-int 6) (lifted-int p1)))
+     (case (read-top-level-name buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 fun-name (lifted-int p2)))
+        (case (read-list read-expr buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 args p3))
+           (right (tuple2 (create-closure-expr fun-name args) p3))])])]
+    [(right (tuple2 (lifted-int 7) (lifted-int p1)))
+     (case (read-bool buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 tail (lifted-int p2)))
+        (case (read-expr buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 op (lifted-int p3)))
+           (case (read-list read-expr buf p3)
+             [(left err) (left err)]
+             [(right (tuple2 args p4))
+              (right (tuple2 (call-closure-expr (lifted-boolean->boolean tail) op args) p4))])])])]
+    [(right (tuple2 (lifted-int 8) (lifted-int p1)))
+     (case (read-bool buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 tail (lifted-int p2)))
+        (case (read-top-level-name buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 fun-name (lifted-int p3)))
+           (case (read-list read-expr buf p3)
+             [(left err) (left err)]
+             [(right (tuple2 args p4))
+              (right (tuple2 (call-function-expr (lifted-boolean->boolean tail) fun-name args)
+                             p4))])])])]
+    [(right (tuple2 (lifted-int 9) (lifted-int p1)))
+     (case (read-var buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 name (lifted-int p2)))
+        (case (read-expr buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 expr (lifted-int p3)))
+           (case (read-expr buf p3)
+             [(left err) (left err)]
+             [(right (tuple2 body p4))
+              (right (tuple2 (let-expr name expr body) p4))])])])]
+    [(right (tuple2 (lifted-int 10) (lifted-int p1)))
+     (case (read-expr buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 expr (lifted-int p2)))
+        (case (read-list read-variant-case-clause buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 clauses (lifted-int p3)))
+           (case (read-maybe read-default-case-clause buf p3)
+             [(left err) (left err)]
+             [(right (tuple2 def p4))
+              (right (tuple2 (variant-case-expr expr clauses def) p4))])])])]
+    [(right (tuple2 (lifted-int 11) (lifted-int p1)))
+     (case (read-expr buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 expr (lifted-int p2)))
+        (case (read-int-case-clause buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 clause (lifted-int p3)))
+           (case (read-default-case-clause buf p3)
+             [(left err) (left err)]
+             [(right (tuple2 def p4))
+              (right (tuple2 (int-case-expr expr clause def) p4))])])])]
+    [(right (tuple2 (lifted-int 12) (lifted-int p1)))
+     (case (read-expr buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 expr (lifted-int p2)))
+        (case (read-bytes-case-clause buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 clause (lifted-int p3)))
+           (case (read-default-case-clause buf p3)
+             [(left err) (left err)]
+             [(right (tuple2 def p4))
+              (right (tuple2 (bytes-case-expr expr clause def) p4))])])])]
+    [(right (tuple2 (lifted-int 13) (lifted-int p1)))
+     (case (read-expr buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 b p2))
+        (right (tuple2 (bytes-length-expr b) p2))])]
+    [(right (tuple2 (lifted-int 14) (lifted-int p1)))
+     (case (read-expr buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 b (lifted-int p2)))
+        (case (read-expr buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 off p3))
+           (right (tuple2 (bytes-ref-expr b off) p3))])])]
+    [(right (tuple2 (lifted-int 15) (lifted-int p1)))
+     (case (read-expr buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 b (lifted-int p2)))
+        (case (read-expr buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 off (lifted-int p3)))
+           (case (read-expr buf p3)
+             [(left err) (left err)]
+             [(right (tuple2 val p4))
+              (right (tuple2 (bytes-set!-expr b off val) p4))])])])]
+    [(right (tuple2 (lifted-int 16) (lifted-int p1)))
+     (case (read-numeric-bin-op buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 op (lifted-int p2)))
+        (case (read-expr buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 l (lifted-int p3)))
+           (case (read-expr buf p3)
+             [(left err) (left err)]
+             [(right (tuple2 r p4))
+              (right (tuple2 (prim-numeric-bin-op op l r) p4))])])])]
+    [(right (tuple2 (lifted-int 17) (lifted-int p1)))
+     (case (read-comparison-bin-op buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 op (lifted-int p2)))
+        (case (read-expr buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 l (lifted-int p3)))
+           (case (read-expr buf p3)
+             [(left err) (left err)]
+             [(right (tuple2 r p4))
+              (right (tuple2 (prim-comparison-bin-op op l r) p4))])])])]
+    [(right (tuple2 (lifted-int 18) (lifted-int p1)))
+     (case (read-logical-bin-op buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 op (lifted-int p2)))
+        (case (read-expr buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 l (lifted-int p3)))
+           (case (read-expr buf p3)
+             [(left err) (left err)]
+             [(right (tuple2 r p4))
+              (right (tuple2 (prim-logical-bin-op op l r) p4))])])])]
+    [(right (tuple2 (lifted-int 19) (lifted-int p1)))
+     (case (read-logical-unary-op buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 op (lifted-int p2)))
+        (case (read-expr buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 expr p3))
+           (right (tuple2 (prim-logical-unary-op op expr) p3))])])]
+    [(right (tuple2 (lifted-int 20) (lifted-int p1)))
+     (case (read-variant-construction-info buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 info (lifted-int p2)))
+        (case (read-list read-expr buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 fields p3))
+           (right (tuple2 (make-variant-expr info fields) p3))])])]
+    [(right (tuple2 (lifted-int 21) (lifted-int p1)))
+     (case (read-expr buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 expr (lifted-int p2)))
+        (case (read-s64-le buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 (lifted-int idx) (lifted-int p3)))
+           (case (read-variant-destruction-info buf p3)
+             [(left err) (left err)]
+             [(right (tuple2 info p4))
+              (right (tuple2 (variant-field-ref-expr expr idx info) p4))])])])]
+    [(right (tuple2 (lifted-int 22) p1))
+     (right (tuple2 (halt-expr) p1))]
+    [(right (tuple2 (lifted-int 23) (lifted-int p1)))
+     (case (read-var buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 jv (lifted-int p2)))
+        (case (read-expr buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 je (lifted-int p3)))
+           (case (read-expr buf p3)
+             [(left err) (left err)]
+             [(right (tuple2 body p4))
+              (right (tuple2 (join-point-expr jv je body) p4))])])])]
+    [(right (tuple2 (lifted-int 24) (lifted-int p1)))
+     (case (read-var buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 jv p2))
+        (right (tuple2 (join-expr jv) p2))])]
+    [(right _) (left #"Unknown expression tag in IntermediateObject")]))
+
+(define (read-function [buf : Bytes] [pos : Int])
+  : (Either Bytes (Tuple2 i:FunctionDefinition LiftedInt))
+  (case (read-top-level-name buf pos)
+    [(left err) (left err)]
+    [(right (tuple2 name (lifted-int p1)))
+     (case (read-list read-var buf p1)
+       [(left err) (left err)]
+       [(right (tuple2 args (lifted-int p2)))
+        (case (read-list read-var buf p2)
+          [(left err) (left err)]
+          [(right (tuple2 free-vars (lifted-int p3)))
+           (case (read-expr buf p3)
+             [(left err) (left err)]
+             [(right (tuple2 body p4))
+              (right (tuple2 (function-definition name (void-type) args free-vars (var-number 0) body)
+                             p4))])])])]))
+
+(define (deserialize-intermediate-object [buf : Bytes]) : (Either Bytes IntermediateObject)
+  (let ([magic (magic-header)])
+    (let ([magic-len (bytes-length magic)])
+      (if (< (bytes-length buf) magic-len)
+          (left #"IntermediateObject too short")
+          (if (not (bytes=? (subbytes buf 0 magic-len) magic))
+              (left #"Invalid IntermediateObject magic header")
+              (case (read-mod-name buf magic-len)
+                [(left err) (left err)]
+                [(right (tuple2 name (lifted-int p1)))
+                 (case (read-list read-function buf p1)
+                   [(left err) (left err)]
+                   [(right (tuple2 defs (lifted-int p2)))
+                    (case (read-list read-constant buf p2)
+                      [(left err) (left err)]
+                      [(right (tuple2 consts (lifted-int p3)))
+                       (if (= p3 (bytes-length buf))
+                           (right (intermediate-object name defs consts))
+                           (left #"Trailing bytes in IntermediateObject"))])])]))))))
