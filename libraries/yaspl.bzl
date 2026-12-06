@@ -32,8 +32,8 @@ def _lib_impl(ctx):
   ctx.actions.run_shell(
     inputs = ctx.files.srcs,
     outputs = [output_module_name],
-    command = 'echo "$(head -n 1 %s | sed -e "s/#:module //")" > %s'
-       % (src_file.path, output_module_name.path),
+    command = 'set -euo pipefail; grep -m 1 "^#:module " "$1" | sed -e "s/^#:module //" > "$2"',
+    arguments = [src_file.path, output_module_name.path],
   )
 
   return [
