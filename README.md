@@ -27,71 +27,24 @@ YASPL2 pins its Bazel version in `.bazelversion` (currently `8.6.0`). All other 
   ```
   Ensure `$HOME/bin` is on your `PATH`.
 
-Note: `cloudbuild/cloudbuild.yaml` runs Cloud Build with Bazel `8.3.1`, so `MODULE.bazel` must remain compatible with Bazel 8.
+## Quick Start
 
-## Building and Testing
-
-### Fresh Checkout / Bootstrapped Builds (`--define yaspl_bootstrap=true`)
-
-`prebuilt/saved/` is gitignored and does not exist in a fresh checkout. Running plain `bazel test //...` without `--define yaspl_bootstrap=true` fails until `prebuilt/saved/` is populated.
-
-Run the full CI test suite from scratch using the Racket bootstrapper:
-
-```bash
-bazel test --keep_going --define yaspl_bootstrap=true //...
-```
-
-(Note that a cold bootstrapped `//...` run takes several minutes.)
-
-For fast smoke checks when testing Racket or bootstrap changes:
-
-```bash
-bazel test //libraries/os:compression-test_test
-bazel build //bootstrap:bootstrapper
-```
-
-### Standard Incremental Development (`prebuilt/saved/`)
-
-To avoid re-running the Racket bootstrapper on every build, populate `prebuilt/saved/` once (and re-run after compiler, linker, or bootstrapper changes):
+`prebuilt/saved/` is gitignored and does not exist in a fresh checkout. Populate it once using the Racket bootstrapper so incremental builds and tests run without rebuilding the compiler from scratch:
 
 ```bash
 ./scripts/prebuild-binaries.sh
-```
-
-Once `prebuilt/saved/` is populated, standard builds and tests run without extra flags:
-
-```bash
-bazel test //...
 bazel test //:all_tests
-bazel build //...
+bazel build //examples:hello-world
 ```
 
-### Linting, IR Validation, and Target Registration
+To build from scratch without `prebuilt/saved/`, pass `--define yaspl_bootstrap=true` to Bazel.
 
-`//meta:lint-test` and `//meta:validate-ir-test` check all targets reachable from `//:all_binaries` and `//:all_tests`. Register new packages, tests, and binaries in `BUILD`, and verify registration with:
+## Contributing
 
-```bash
-./scripts/check-exhaustive-tests-and-binaries.sh
-```
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for contributor guidelines, including:
 
-## Updating the Minimal Racket Toolchain (`@minimal_racket`)
-
-The Racket Bazel rules and version definitions live in [`endobson/minimal-racket`](https://github.com/endobson/minimal-racket), not in this repository. **Do not patch `@minimal_racket` inside `yaspl2`** (for example, via `http_archive(patches = ...)`). Instead:
-
-1. Make the Racket version or rule update in `endobson/minimal-racket` first (see `updating/updating.md` in that repository).
-2. In `yaspl2/MODULE.bazel`, update `archive_override(module_name = "minimal_racket", ...)` (`urls`, `strip_prefix`, and SRI `integrity` pointing to `https://github.com/endobson/minimal-racket/archive/<SHA>.tar.gz`). Because `minimal_racket` is loaded via `bazel_dep`, `minimal-racket/MODULE.bazel` supplies the `http_file` entries and toolchain registrations automatically.
-3. To test an un-upstreamed `minimal-racket` commit before it lands in `endobson/minimal-racket`, either pass `--override_module=minimal_racket=/path/to/minimal-racket` (optionally with `--lockfile_mode=off` to leave `MODULE.bazel.lock` untouched), or download the archive from your fork as `<SHA>.tar.gz` into a temporary directory and run Bazel with `--distdir=<dir>` to verify the exact upstream `archive_override` URL, `strip_prefix`, and `integrity`.
-4. Verify the resolved Racket binary and full bootstrapped test suite:
-   ```bash
-   bazel run @minimal_racket//linux/v<VER>:bin/racket -- --version
-   bazel test --keep_going --define yaspl_bootstrap=true //...
-   ```
-
-## Helper Scripts (`scripts/`)
-
-- `./scripts/prebuild-binaries.sh` — Bootstrap and copy compiler/tool binaries into `prebuilt/saved/`.
-- `./scripts/lint-check.sh` — Build and print `//meta:lint.lint`.
-- `./scripts/add-missing-dependencies.sh` — Add missing dependencies to `BUILD` files via `buildozer`.
-- `./scripts/clean-up-imports.sh` — Clean up unused imports and dependencies.
-- `./scripts/fix-build-files.sh` — Format `BUILD` files with `buildozer` and `buildifier`.
-- `./scripts/check-exhaustive-tests-and-binaries.sh` — Verify all tests and binaries are included in `//:all_tests` and `//:all_binaries`.
+- **Pre-PR testing requirements** tiered by change type (so non-compiler and documentation changes skip expensive from-scratch bootstrapped rebuilds and full-repo IR validation)
+- **Development workflow with `prebuilt/saved/`** and when to refresh prebuilt binaries
+- **Linting, IR validation, and target registration** in `BUILD`
+- **Helper scripts** in `scripts/`
+- **Updating the `@minimal_racket` toolchain**
