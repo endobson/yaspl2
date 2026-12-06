@@ -1,4 +1,4 @@
-load("@minimal_racket//:racket.bzl", "racket_binary", "racket_library")
+load("@minimal_racket//:racket.bzl", "racket_binary", "racket_library", "racket_test")
 load(":bootstrap.bzl", "bootstrap_binary")
 
 package(
@@ -148,4 +148,32 @@ bootstrap_binary(
 bootstrap_binary(
     name = "bootstrap_core_language_compiler",
     source_files = "//libraries/core-language:compiler_library_files",
+)
+
+racket_library(
+    name = "topo-sort-test",
+    srcs = ["topo-sort-test.rkt"],
+    deps = [
+        ":parser-structs",
+        ":topo-sort",
+    ],
+)
+
+racket_test(
+    name = "topo-sort-test_test",
+    testonly = 0,
+    main_module = "topo-sort-test.rkt",
+    deps = [
+        ":topo-sort-test",
+    ],
+)
+
+test_suite(
+    name = "package_tests",
+    testonly = 0,
+)
+
+filegroup(
+    name = "package_binaries",
+    srcs = [],
 )
