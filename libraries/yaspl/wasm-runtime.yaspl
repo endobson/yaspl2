@@ -77,9 +77,8 @@
 ;;   - Closure : [0: trivial-closure-descriptor (i64), 8: table-idx (i64), 16..: free-vars (i64 each)]
 ;;
 ;; Platform conventions:
-;;   - `current_system_abi_int` returns 2 (`linux-abi`) for stdlib compatibility.
-;;   - Unsupported filesystem primitives (`open_input_file`, `open_output_file`,
-;;     `delete_file`, `make_directory`) trap with `unreachable`.
+;;   - `current_system_abi_int` returns 3 (`wasm-abi`).
+;;   - Unsupported filesystem, socket, memory, and Mach primitives trap with `unreachable`.
 
 ;; Linear memory scratch and static data offsets
 (define (scratch-argc-addr) : Int 0)
@@ -167,6 +166,7 @@
     (prim-function-spec (prim-name #"make_bytes") 1)
     (prim-function-spec (prim-name #"write_bytes") 4)
     (prim-function-spec (prim-name #"read_bytes") 4)
+    (prim-function-spec (prim-name #"try_read_bytes") 4)
     (prim-function-spec (prim-name #"void") 0)
     (prim-function-spec (prim-name #"panic") 1)
     (prim-function-spec (prim-name #"get_variant_name") 1)
@@ -180,7 +180,27 @@
     (prim-function-spec (prim-name #"open_output_file") 1)
     (prim-function-spec (prim-name #"close_port") 1)
     (prim-function-spec (prim-name #"delete_file") 1)
-    (prim-function-spec (prim-name #"make_directory") 1)))
+    (prim-function-spec (prim-name #"make_directory") 1)
+    (prim-function-spec (prim-name #"set_file_or_directory_permissions") 2)
+    (prim-function-spec (prim-name #"socket") 3)
+    (prim-function-spec (prim-name #"bind") 3)
+    (prim-function-spec (prim-name #"sendto") 6)
+    (prim-function-spec (prim-name #"socket_send_bytes") 4)
+    (prim-function-spec (prim-name #"recvfrom") 6)
+    (prim-function-spec (prim-name #"connect") 3)
+    (prim-function-spec (prim-name #"shutdown") 2)
+    (prim-function-spec (prim-name #"listen") 2)
+    (prim-function-spec (prim-name #"accept") 3)
+    (prim-function-spec (prim-name #"setsockopt") 5)
+    (prim-function-spec (prim-name #"ioctl") 3)
+    (prim-function-spec (prim-name #"mmap_anon") 0)
+    (prim-function-spec (prim-name #"get_frame_pointer") 0)
+    (prim-function-spec (prim-name #"read_memory") 3)
+    (prim-function-spec (prim-name #"mach_task_self") 0)
+    (prim-function-spec (prim-name #"mach_thread_self") 0)
+    (prim-function-spec (prim-name #"mach_reply_port") 0)
+    (prim-function-spec (prim-name #"mach_msg") 7)
+    (prim-function-spec (prim-name #"mach_port_mod_refs") 4)))
 
 ;; Returns: (list alloc, bytes_eq, _start, ...prim_funcs...)
 (define (wasm-runtime-functions [ctx : RuntimeBuildContext]) : (List Function)
@@ -577,6 +597,61 @@
          (const-i32-inst (scratch-nwritten-addr))
          (load-i32-inst 2 0)
          (extend-i32-u-i64-inst)))]
+    [(bytes=? local #"try_read_bytes")
+     ;; params: 0 = buf, 1 = fd, 2 = start, 3 = end, 4 = _clos; local 5 = errno (i32)
+     (function type-idx (varargs list (i32))
+       (varargs list
+         ;; Check 0 <= start <= end <= bytes_length(buf)
+         (local-get-inst 2)
+         (const-i64-inst 0)
+         (lt-s-i64-inst)
+         (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
+         (local-get-inst 3)
+         (local-get-inst 2)
+         (lt-s-i64-inst)
+         (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
+         (local-get-inst 3)
+         (local-get-inst 0)
+         (wrap-i64-i32-inst)
+         (load-i64-inst 3 8)
+         (gt-s-i64-inst)
+         (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
+         ;; iovec.buf = i32(buf + 16 + start)
+         (const-i32-inst (scratch-iovec-buf-addr))
+         (local-get-inst 0)
+         (local-get-inst 2)
+         (add-i64-inst)
+         (const-i64-inst 16)
+         (add-i64-inst)
+         (wrap-i64-i32-inst)
+         (store-i32-inst 2 0)
+         ;; iovec.len = i32(end - start)
+         (const-i32-inst (scratch-iovec-len-addr))
+         (local-get-inst 3)
+         (local-get-inst 2)
+         (sub-i64-inst)
+         (wrap-i64-i32-inst)
+         (store-i32-inst 2 0)
+         ;; errno = fd_read(i32(fd), iovec_addr, 1, nwritten_addr)
+         (local-get-inst 1)
+         (wrap-i64-i32-inst)
+         (const-i32-inst (scratch-iovec-buf-addr))
+         (const-i32-inst 1)
+         (const-i32-inst (scratch-nwritten-addr))
+         (call-inst (wasi-fd-read-idx))
+         (local-tee-inst 5)
+         (const-i32-inst 0)
+         (ne-i32-inst)
+         (if-inst (value-block-type (i64))
+           (varargs list
+             (const-i64-inst 0)
+             (local-get-inst 5)
+             (extend-i32-u-i64-inst)
+             (sub-i64-inst))
+           (varargs list
+             (const-i32-inst (scratch-nwritten-addr))
+             (load-i32-inst 2 0)
+             (extend-i32-u-i64-inst)))))]
     [(bytes=? local #"void")
      (function type-idx (empty) (varargs list (const-i64-inst 0)))]
     [(bytes=? local #"panic")
@@ -633,7 +708,7 @@
          (wrap-i64-i32-inst)
          (load-i64-inst 3 16)))]
     [(bytes=? local #"current_system_abi_int")
-     (function type-idx (empty) (varargs list (const-i64-inst 2)))]
+     (function type-idx (empty) (varargs list (const-i64-inst 3)))]
     [(bytes=? local #"and")
      (function type-idx (empty)
        (varargs list (local-get-inst 0) (local-get-inst 1) (and-i64-inst)))]
@@ -654,10 +729,35 @@
          (ne-i32-inst)
          (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
          (const-i64-inst 0)))]
-    [(or (bytes=? local #"open_input_file")
-         (or (bytes=? local #"open_output_file")
-             (or (bytes=? local #"delete_file")
-                 (bytes=? local #"make_directory"))))
+    [(unsupported-prim? local)
      (function type-idx (empty) (varargs list (unreachable-inst)))]
     [else
      (panic (bytes-append (varargs list #"Unknown prim function: " local)))]))
+
+(define (unsupported-prim? [local : Bytes]) : Boolean
+  (case local
+    [#"open_input_file" #t]
+    [#"open_output_file" #t]
+    [#"delete_file" #t]
+    [#"make_directory" #t]
+    [#"set_file_or_directory_permissions" #t]
+    [#"socket" #t]
+    [#"bind" #t]
+    [#"sendto" #t]
+    [#"socket_send_bytes" #t]
+    [#"recvfrom" #t]
+    [#"connect" #t]
+    [#"shutdown" #t]
+    [#"listen" #t]
+    [#"accept" #t]
+    [#"setsockopt" #t]
+    [#"ioctl" #t]
+    [#"mmap_anon" #t]
+    [#"get_frame_pointer" #t]
+    [#"read_memory" #t]
+    [#"mach_task_self" #t]
+    [#"mach_thread_self" #t]
+    [#"mach_reply_port" #t]
+    [#"mach_msg" #t]
+    [#"mach_port_mod_refs" #t]
+    [_ #f]))
