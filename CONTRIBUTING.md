@@ -133,7 +133,7 @@ Before submitting the PR, run the full bootstrapped test suite:
 bazel test --keep_going --define yaspl_bootstrap=true //...
 ```
 
-Note: `cloudbuild/cloudbuild.yaml` runs Cloud Build with Bazel `8.3.1`, so `MODULE.bazel` and `.bzl` files must remain compatible with Bazel `8.3.1`+.
+Note: `cloudbuild/cloudbuild.yaml` uses Bazelisk (via pinned `gcr.io/bazel-public/ubuntu2404`), so Cloud Build automatically uses the Bazel version pinned in `.bazelversion`.
 
 ## Linting, IR Validation, and Target Registration
 
