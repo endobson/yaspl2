@@ -1,8 +1,9 @@
 #:module (http-server)
 #:import {
   (buffered-port)
+  (bytes)
   (data lifted-primitives)
-  (io)
+  (join-list)
   (list)
   (maybe)
   (numbers)
@@ -33,6 +34,7 @@
       (seq-regexp (lit-regexp (bytes-ref bytes offset))
                   (bytes-regexp/loop bytes (+ 1 offset)))))
 
+;; Match "GET /<path> HTTP/1.1" and capture the requested path.
 (define (request-line-regexp) : Regexp
   (seq-regexp
     (bytes-regexp #"GET ")
@@ -47,10 +49,11 @@
      (just resource)]
     [(just _) (panic #"Bad status regexp return")]))
 
+;; Require at least one byte before ':' so malformed lines like ":value" are rejected.
 ;; This mostly works but should be tightend up
 (define (request-header-regexp) : Regexp
   (seq-regexp
-    (group-regexp (non-greedy-rep-regexp (any-regexp)))
+    (group-regexp (seq-regexp (any-regexp) (non-greedy-rep-regexp (any-regexp))))
     (seq-regexp
       (bytes-regexp #":")
       (group-regexp (rep-regexp (any-regexp))))))
@@ -62,58 +65,107 @@
      (just (http-request-header header-name header-value))]
     [(just _) (panic #"Bad header regexp return")]))
 
-(define (write-http-response [response : HttpResponse] [out : OutputPort]) : Void
+;; Assemble the serialized HTTP/1.1 response using a JoinList so all header
+;; lines and the body are flattened into a single buffer before sending.
+(define (format-http-response [response : HttpResponse]) : Bytes
   (case response
     [(http-response status-code status-text content-type body)
-     (begin
-       (write-all-bytes #"HTTP/1.1 " out)
-       (write-all-bytes (integer->decimal-bytes status-code) out)
-       (write-all-bytes #" " out)
-       (write-all-bytes status-text out)
-       (write-all-bytes #"\r\n" out)
-       (write-all-bytes #"Content-Type: " out)
-       (write-all-bytes content-type out)
-       (write-all-bytes #"\r\n" out)
-       (write-all-bytes #"Connection: close" out)
-       (write-all-bytes #"\r\n" out)
-       (write-all-bytes #"\r\n" out)
-       (write-all-bytes body out))]))
+     (bytes-append
+       (jl->list
+         (varargs join-list
+           #"HTTP/1.1 " (integer->decimal-bytes status-code) #" " status-text #"\r\n"
+           #"Content-Type: " content-type #"\r\n"
+           #"Connection: close\r\n"
+           #"\r\n"
+           body)))]))
 
+;; Best-effort write of the HTTP response; send errors (such as a peer closing
+;; early) are ignored because the socket is closed immediately afterward.
+(define (write-http-response [response : HttpResponse] [sock : Socket]) : Void
+  (if (tcp-socket-try-write-all-bytes sock (format-http-response response))
+      (void)
+      (void)))
+
+;; Send an HTTP 400 Bad Request response and close the client socket.
+(define (send-bad-request [sock : Socket]) : Void
+  (begin
+    (write-http-response
+      (http-response 400 #"Bad Request" #"text/plain" #"")
+      sock)
+    (close-output-port sock)))
+
+;; Parse all header lines in order, returning (nothing) if any line is malformed.
+(define (parse-request-headers
+          [header-lines : (List Bytes)]
+          [acc : (List HttpRequestHeader)]) : (Maybe (List HttpRequestHeader))
+  (case header-lines
+    [(empty) (just (reverse acc))]
+    [(cons line rest)
+     (case (parse-request-header line)
+       [(nothing) (nothing)]
+       [(just header) (parse-request-headers rest (cons header acc))])]))
+
+;; Read CRLF-delimited lines from buffered-port until the terminating blank line,
+;; validate the request line and headers, invoke request-handler, and respond.
+;; Accumulated lines are stored in reverse order in `lines`.
 (define [s] (read-loop/state
               [buffered-port : BufferedPort] [lines : (List Bytes)] [sock : Socket]
               [request-handler : (HttpRequest s -> (Tuple2 HttpResponse s))]
               [state : s]) : s
   (match-define (line-result bytes buffered-port) (read-crlf-line buffered-port))
   (if (= (bytes-length bytes) 0)
-      (case (reverse lines)
-        [(empty)
+      (case buffered-port
+        ;; EOF or read error reached at a zero-length boundary:
+        ;; if nothing was received, the peer closed cleanly; otherwise it truncated mid-request.
+        [(nothing)
+         (case lines
+           [(empty)
+            (begin
+              (close-output-port sock)
+              state)]
+           [(cons _ _)
+            (begin
+              (send-bad-request sock)
+              state)])]
+        ;; Empty line followed by buffered-port terminates the HTTP header section.
+        [(just _)
+         (case (reverse lines)
+           ;; Leading blank line with no request line; close quietly.
+           [(empty)
+            (begin
+              (close-output-port sock)
+              state)]
+           [(cons request-line header-lines)
+            (case (parse-request-line request-line)
+              ;; Malformed request line: reply with 400 Bad Request.
+              [(nothing)
+               (begin
+                 (send-bad-request sock)
+                 state)]
+              [(just resource)
+               (case (parse-request-headers header-lines (empty))
+                 ;; Malformed header line: reply with 400 Bad Request.
+                 [(nothing)
+                  (begin
+                    (send-bad-request sock)
+                    state)]
+                 ;; Valid request: run handler, send response, and close socket.
+                 [(just headers)
+                  (let ([request (http-request resource headers)])
+                    (match-define (tuple2 response state) (request-handler request state))
+                    (begin
+                      (write-http-response response sock)
+                      (close-output-port sock)
+                      state))])])])])
+      (case buffered-port
+        ;; EOF or read error occurred before a CRLF line terminator was received; close quietly.
+        [(nothing)
          (begin
            (close-output-port sock)
            state)]
-        [(cons request-line header-lines)
-         (let ([request
-                (http-request
-                  (case (parse-request-line request-line)
-                    [(just resource) resource]
-                    [(nothing) (panic #"Unparseable resource")])
-                  (map
-                    (lambda ([header-line : Bytes]) : HttpRequestHeader
-                      (case (parse-request-header header-line)
-                        [(just request-header) request-header]
-                        [(nothing) (panic #"Unparseable header")]))
-                    header-lines))])
-           (match-define (tuple2 response state) (request-handler request state))
-           (begin
-             (write-http-response response sock)
-             (close-output-port sock)
-             state))])
-          (case buffered-port
-            [(nothing)
-             (begin
-               (close-output-port sock)
-               state)]
-            [(just buffered-port)
-             (read-loop/state buffered-port (cons bytes lines) sock request-handler state)])))
+        ;; Non-empty line received with more input possible: accumulate and keep reading.
+        [(just buffered-port)
+         (read-loop/state buffered-port (cons bytes lines) sock request-handler state)])))
 
 (define [s] (accept-loop/state
               [sock : Socket]
