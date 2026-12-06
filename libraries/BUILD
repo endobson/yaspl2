@@ -1125,33 +1125,6 @@ yaspl_library(
 )
 
 yaspl_binary(
-    name = "wasm-compiler",
-    srcs = ["wasm-compiler-main.yaspl"],
-    deps = [
-        ":compiler_lib",
-        ":intermediate-language",
-        ":intermediate-to-module-signature",
-        ":io",
-        ":module-name",
-        ":module-signature",
-        ":prim-implementation",
-        ":prim-types",
-        ":sexp-parser",
-        ":types",
-        "//libraries/data:bytes",
-        "//libraries/data:either",
-        "//libraries/data:indexed-set",
-        "//libraries/data:list",
-        "//libraries/data:maybe",
-        "//libraries/data:source-location",
-        "//libraries/yaspl:intermediate-to-wasm",
-        "//libraries/yaspl:parser",
-        "//libraries/yaspl/frontend:errors",
-        "//libraries/yaspl/languages:source-language",
-    ],
-)
-
-yaspl_binary(
     name = "wasm-library-compiler",
     srcs = ["wasm-library-compiler-main.yaspl"],
     deps = [
@@ -1204,7 +1177,6 @@ filegroup(
         ":library-compiler",
         ":linker",
         ":main-stub",
-        ":wasm-compiler",
         ":wasm-library-compiler",
         ":wasm-linker",
     ],
