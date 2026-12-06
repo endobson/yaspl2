@@ -1,4 +1,4 @@
-load("//libraries:yaspl.bzl", "yaspl_bootstrap_library", "yaspl_library")
+load("//libraries:yaspl.bzl", "yaspl_bootstrap_library", "yaspl_library", "yaspl_test")
 
 package(
     default_visibility = ["//visibility:public"],
@@ -148,7 +148,24 @@ yaspl_library(
     deps = [
         "//libraries/data:bytes",
         "//libraries/data:join-list",
+        "//libraries/data:lifted-primitives",
         "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:tuples",
+    ],
+)
+
+yaspl_test(
+    name = "web-assembly-test",
+    srcs = ["web-assembly-test.yaspl"],
+    deps = [
+        ":web-assembly",
+        "//libraries:yunit",
+        "//libraries/data:bytes",
+        "//libraries/data:join-list",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
     ],
 )
 
@@ -160,4 +177,13 @@ yaspl_library(
         "//libraries/data:join-list",
         "//libraries/data:list",
     ],
+)
+
+test_suite(
+    name = "package_tests",
+    testonly = 0,
+)
+
+filegroup(
+    name = "package_binaries",
 )

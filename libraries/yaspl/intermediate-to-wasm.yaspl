@@ -1,0 +1,968 @@
+#:module (yaspl intermediate-to-wasm)
+#:import {
+  (bytes)
+  (data lifted-primitives)
+  (dict)
+  (formats web-assembly)
+  (intermediate-expression)
+  {(intermediate-language)
+    {#:types
+      [ConstantDefinition i:ConstantDefinition]
+      [FunctionDefinition i:FunctionDefinition]
+      [Module i:Module]}
+    {#:values
+      module-constants
+      module-definitions}
+    {#:patterns
+      bytes-constant
+      closure-constant
+      function-definition
+      trivial-variant-constant
+      variant-descriptor-constant}}
+  (join-list)
+  (list)
+  (maybe)
+  (module-name)
+  {(panic)
+    {#:values
+      panic/int}}
+  (prim)
+  {(prim-implementation)
+    {#:values
+      prim-intermediate-module}}
+  (prim-names)
+  (top-level-name)
+  (tuples)
+  (variant-info)
+  (yaspl math-operations)
+  (yaspl var)
+  (yaspl wasm-runtime)
+}
+(export
+  (#:values
+    compile-intermediate-modules->wasm
+    compile-intermediate-modules->wasm-bytes
+    compile-intermediate-modules->wasm/top-level))
+(types
+  (define-type ConstLayout
+    (const-layout
+      [addrs : (Dict TopLevelName LiftedInt)]
+      [heap-start : Int]))
+
+  (define-type CompileEnv
+    (compile-env
+      [const-addrs : (Dict TopLevelName LiftedInt)]
+      [func-indices : (Dict TopLevelName LiftedInt)]
+      [table-indices : (Dict TopLevelName LiftedInt)]
+      [trivial-closure-desc-addr : Int]))
+
+  (define-type ExprState
+    (expr-state
+      [next-local : Int]
+      [insts : (JoinList Instruction)]))
+
+  (define-type LocalEnv
+    (local-env
+      [vars : (Dict Var LiftedInt)]
+      [join-vars : (Dict Var LiftedInt)]
+      [block-depth : Int])))
+
+(define (compile-intermediate-modules->wasm-bytes
+          [mods : (List i:Module)]
+          [main-mod : ModName]
+          [main-name : Bytes]) : Bytes
+  (module->binary-bytes
+    (compile-intermediate-modules->wasm mods main-mod main-name)))
+
+(define (compile-intermediate-modules->wasm
+          [mods : (List i:Module)]
+          [main-mod : ModName]
+          [main-name : Bytes]) : Module
+  (compile-intermediate-modules->wasm/top-level
+    mods
+    (top-level-name main-mod main-name)))
+
+(define (compile-intermediate-modules->wasm/top-level
+          [mods : (List i:Module)]
+          [main-top-level : TopLevelName]) : Module
+  (match-define all-mods (cons (prim-intermediate-module) mods))
+  (match-define all-consts
+    (append (wasm-runtime-constants)
+            (append* (map module-constants all-mods))))
+  (match-define all-user-funcs
+    (append* (map module-definitions all-mods)))
+  (match-define prim-specs (wasm-runtime-prim-specs))
+
+  ;; 1. Static data layout starting at (static-data-start)
+  (match-define (const-layout const-addrs heap-start)
+    (layout-constants all-consts))
+
+  ;; 2. Assign function and indirect-call table indices starting at (first-prim-func-idx)
+  (match-define (tuple3 func-indices table-indices (lifted-int num-table-funcs))
+    (assign-func-and-table-indices prim-specs all-user-funcs (first-prim-func-idx)))
+
+  ;; 3. Build type table: fixed WASI/_start types + (i64)^(n+1) -> (i64) for n = 0..max-arity.
+  ;;    Keep floor >= 4 so alloc (arity 0), bytes_eq (arity 1), and 4-arg main always exist.
+  (match-define max-arity
+    (max-list
+      (append
+        (map (lambda ([s : PrimFunctionSpec]) : LiftedInt
+               (lifted-int (prim-function-spec-arity s)))
+             prim-specs)
+        (append
+          (map (lambda ([f : i:FunctionDefinition]) : LiftedInt
+                 (case f [(function-definition _ _ args _ _ _) (lifted-int (length args))]))
+               all-user-funcs)
+          (map (lambda ([f : i:FunctionDefinition]) : LiftedInt
+                 (case f [(function-definition _ _ _ _ _ body)
+                          (lifted-int (max-call-closure-arity-expr body))]))
+               all-user-funcs)))
+      4))
+  (match-define types
+    (append
+      (wasm-runtime-fixed-types)
+      (build-list (+ max-arity 1)
+        (lambda ([n : Int]) : Type
+          (function-type (build-list (+ n 1) (lambda ([_ : Int]) : ValueType (i64)))
+                         (varargs list (i64)))))))
+
+  ;; 4. Second pass for constants that need table indices (closure-constant)
+  (match-define patched-static-bytes
+    (emit-constants-bytes all-consts const-addrs table-indices))
+
+  (match-define bytes-desc-addr
+    (lookup-top-level-int const-addrs #"constant" (bytes-variant-descriptor-name)))
+  (match-define trivial-closure-desc-addr
+    (lookup-top-level-int const-addrs #"constant" (trivial-closure-variant-descriptor-name)))
+  (match-define main-func-idx
+    (lookup-top-level-int func-indices #"function" main-top-level))
+  (match-define make-bytes-func-idx
+    (lookup-top-level-int func-indices #"function" (prim-name #"make_bytes")))
+  (match-define main-closure-addr
+    (let ([clos-name
+            (case main-top-level
+              [(top-level-name m l)
+               (top-level-name m (bytes-append (varargs list l #"_closure")))])])
+      (case (dict-ref const-addrs clos-name)
+        [(just (lifted-int addr)) addr]
+        [(nothing) 0])))
+
+  (match-define rt-ctx
+    (runtime-build-context
+      bytes-desc-addr
+      main-func-idx
+      main-closure-addr
+      make-bytes-func-idx))
+
+  (match-define rt-funcs (wasm-runtime-functions rt-ctx))
+  (match-define cenv
+    (compile-env
+      const-addrs
+      func-indices
+      table-indices
+      trivial-closure-desc-addr))
+  (match-define user-funcs
+    (map (lambda ([f : i:FunctionDefinition]) : Function
+           (compile-function f cenv))
+         all-user-funcs))
+
+  (match-define initial-pages
+    (let ([p (quotient (+ heap-start 65535) 65536)])
+      (if (< p 1) 1 p)))
+
+  (match-define table-elem-indices
+    (build-list num-table-funcs
+      (lambda ([i : Int]) : LiftedInt
+        (lifted-int (+ (first-prim-func-idx) i)))))
+
+  (module
+    types
+    (wasm-runtime-imports)
+    (append rt-funcs user-funcs)
+    (varargs list
+      (table (funcref-reftype) (limits-min-max num-table-funcs num-table-funcs)))
+    (varargs list
+      (memory (limits-min initial-pages)))
+    (varargs list
+      (global (global-type #t (i64)) (varargs list (const-i64-inst heap-start))))
+    (varargs list
+      (export #"memory" (memory-export 0))
+      (export #"_start" (function-export (start-func-idx))))
+    (no-start)
+    (varargs list
+      (active-element 0 (varargs list (const-i32-inst 0)) table-elem-indices))
+    (if (= (bytes-length patched-static-bytes) 0)
+        (empty)
+        (varargs list
+          (active-data 0 (varargs list (const-i32-inst (static-data-start))) patched-static-bytes)))))
+
+(define (max-list [xs : (List LiftedInt)] [acc : Int]) : Int
+  (case xs
+    [(empty) acc]
+    [(cons (lifted-int x) xs) (max-list xs (if (> x acc) x acc))]))
+
+(define (assign-func-and-table-indices
+          [prim-specs : (List PrimFunctionSpec)]
+          [user-funcs : (List i:FunctionDefinition)]
+          [start-idx : Int])
+  : (Tuple3 (Dict TopLevelName LiftedInt) (Dict TopLevelName LiftedInt) LiftedInt)
+  (match-define all-names
+    (append
+      (map (lambda ([s : PrimFunctionSpec]) : TopLevelName (prim-function-spec-name s)) prim-specs)
+      (map (lambda ([f : i:FunctionDefinition]) : TopLevelName
+             (case f [(function-definition name _ _ _ _ _) name]))
+           user-funcs)))
+  (assign-indices-loop
+    all-names
+    start-idx
+    0
+    (make-dict top-level-name-cmp)
+    (make-dict top-level-name-cmp)))
+
+(define (assign-indices-loop
+          [names : (List TopLevelName)]
+          [func-idx : Int]
+          [table-idx : Int]
+          [f-dict : (Dict TopLevelName LiftedInt)]
+          [t-dict : (Dict TopLevelName LiftedInt)])
+  : (Tuple3 (Dict TopLevelName LiftedInt) (Dict TopLevelName LiftedInt) LiftedInt)
+  (case names
+    [(empty) (tuple3 f-dict t-dict (lifted-int table-idx))]
+    [(cons name rest)
+     (assign-indices-loop
+       rest
+       (+ func-idx 1)
+       (+ table-idx 1)
+       (dict-set f-dict name (lifted-int func-idx))
+       (dict-set t-dict name (lifted-int table-idx)))]))
+
+(define (align-up [n : Int] [align : Int]) : Int
+  (bitwise-and (+ n (- align 1)) (- 0 align)))
+
+(define (layout-constants [consts : (List i:ConstantDefinition)]) : ConstLayout
+  (match-define (tuple2 addrs (lifted-int end-offset))
+    (layout-constants-pass1 consts (static-data-start) (make-dict top-level-name-cmp)))
+  (match-define heap-start (align-up end-offset 8))
+  (const-layout addrs heap-start))
+
+(define (layout-constants-pass1
+          [consts : (List i:ConstantDefinition)]
+          [offset : Int]
+          [addrs : (Dict TopLevelName LiftedInt)])
+  : (Tuple2 (Dict TopLevelName LiftedInt) LiftedInt)
+  (case consts
+    [(empty) (tuple2 addrs (lifted-int offset))]
+    [(cons c rest)
+     (case c
+       [(bytes-constant name val)
+        (let ([addr (align-up offset 8)])
+          (layout-constants-pass1
+            rest
+            (+ addr (+ 16 (bytes-length val)))
+            (dict-set addrs name (lifted-int addr))))]
+       [(variant-descriptor-constant name _ _ _)
+        (let ([addr (align-up offset 256)])
+          (layout-constants-pass1
+            rest
+            (+ addr 24)
+            (dict-set addrs name (lifted-int addr))))]
+       [(trivial-variant-constant name _ _)
+        (let ([addr (align-up offset 8)])
+          (layout-constants-pass1
+            rest
+            (+ addr 8)
+            (dict-set addrs name (lifted-int addr))))]
+       [(closure-constant name _)
+        (let ([addr (align-up offset 8)])
+          (layout-constants-pass1
+            rest
+            (+ addr 16)
+            (dict-set addrs name (lifted-int addr))))])]))
+
+(define (emit-constants-bytes
+          [consts : (List i:ConstantDefinition)]
+          [addrs : (Dict TopLevelName LiftedInt)]
+          [table-indices : (Dict TopLevelName LiftedInt)]) : Bytes
+  (match-define bytes-desc-addr
+    (lookup-top-level-int addrs #"constant" (bytes-variant-descriptor-name)))
+  (match-define trivial-closure-desc-addr
+    (lookup-top-level-int addrs #"constant" (trivial-closure-variant-descriptor-name)))
+  (match-define jl
+    (emit-constants-loop
+      consts
+      (static-data-start)
+      addrs
+      table-indices
+      bytes-desc-addr
+      trivial-closure-desc-addr
+      (empty-jl)))
+  (bytes-append (jl->list jl)))
+
+(define (emit-constants-loop
+          [consts : (List i:ConstantDefinition)]
+          [offset : Int]
+          [addrs : (Dict TopLevelName LiftedInt)]
+          [table-indices : (Dict TopLevelName LiftedInt)]
+          [bytes-desc-addr : Int]
+          [trivial-closure-desc-addr : Int]
+          [acc : (JoinList Bytes)]) : (JoinList Bytes)
+  (case consts
+    [(empty) acc]
+    [(cons c rest)
+     (case c
+       [(bytes-constant name val)
+        (let ([addr (lookup-top-level-int addrs #"constant" name)])
+          (let ([pad (- addr offset)])
+            (let ([acc (if (> pad 0) (snoc-jl acc (make-bytes pad)) acc)])
+              (let ([acc
+                     (varargs append-jl*
+                       acc
+                       (single-jl (i64->le-bytes bytes-desc-addr))
+                       (single-jl (i64->le-bytes (bytes-length val)))
+                       (single-jl val))])
+                (emit-constants-loop
+                  rest (+ addr (+ 16 (bytes-length val)))
+                  addrs table-indices bytes-desc-addr trivial-closure-desc-addr acc)))))]
+       [(variant-descriptor-constant name variant-name-name star-count i64-count)
+        (let ([addr (lookup-top-level-int addrs #"constant" name)])
+          (let ([pad (- addr offset)])
+            (let ([acc (if (> pad 0) (snoc-jl acc (make-bytes pad)) acc)])
+              (let ([vname-addr (lookup-top-level-int addrs #"constant" variant-name-name)])
+                (let ([acc
+                       (varargs append-jl*
+                         acc
+                         (single-jl (i64->le-bytes vname-addr))
+                         (single-jl (i64->le-bytes star-count))
+                         (single-jl (i64->le-bytes i64-count)))])
+                  (emit-constants-loop
+                    rest (+ addr 24)
+                    addrs table-indices bytes-desc-addr trivial-closure-desc-addr acc))))))]
+       [(trivial-variant-constant name desc-name tag)
+        (let ([addr (lookup-top-level-int addrs #"constant" name)])
+          (let ([pad (- addr offset)])
+            (let ([acc (if (> pad 0) (snoc-jl acc (make-bytes pad)) acc)])
+              (let ([desc-addr (lookup-top-level-int addrs #"constant" desc-name)])
+                (let ([acc
+                       (snoc-jl acc (i64->le-bytes (+ desc-addr (u8->s64 tag))))])
+                  (emit-constants-loop
+                    rest (+ addr 8)
+                    addrs table-indices bytes-desc-addr trivial-closure-desc-addr acc))))))]
+       [(closure-constant name fun-name)
+        (let ([addr (lookup-top-level-int addrs #"constant" name)])
+          (let ([pad (- addr offset)])
+            (let ([acc (if (> pad 0) (snoc-jl acc (make-bytes pad)) acc)])
+              (let ([tidx (lookup-top-level-int table-indices #"table function" fun-name)])
+                (let ([acc
+                       (varargs append-jl*
+                         acc
+                         (single-jl (i64->le-bytes trivial-closure-desc-addr))
+                         (single-jl (i64->le-bytes tidx)))])
+                  (emit-constants-loop
+                    rest (+ addr 16)
+                    addrs table-indices bytes-desc-addr trivial-closure-desc-addr acc))))))])]))
+
+(define (i64->le-bytes [v : Int]) : Bytes
+  (bytes-append
+    (varargs list
+      (bytes/1 (u8 (bitwise-and v 255)))
+      (bytes/1 (u8 (bitwise-and (logical-shift-right v 8) 255)))
+      (bytes/1 (u8 (bitwise-and (logical-shift-right v 16) 255)))
+      (bytes/1 (u8 (bitwise-and (logical-shift-right v 24) 255)))
+      (bytes/1 (u8 (bitwise-and (logical-shift-right v 32) 255)))
+      (bytes/1 (u8 (bitwise-and (logical-shift-right v 40) 255)))
+      (bytes/1 (u8 (bitwise-and (logical-shift-right v 48) 255)))
+      (bytes/1 (u8 (bitwise-and (logical-shift-right v 56) 255))))))
+
+(define (lookup-top-level-int
+          [dict : (Dict TopLevelName LiftedInt)]
+          [kind : Bytes]
+          [name : TopLevelName]) : Int
+  (case (dict-ref dict name)
+    [(just (lifted-int v)) v]
+    [(nothing)
+     (case name
+       [(top-level-name _ local)
+        (panic/int (bytes-append (varargs list #"Unknown " kind #": " local)))])]))
+
+(define (compile-function [f : i:FunctionDefinition] [cenv : CompileEnv]) : Function
+  (match-define (function-definition _name _type args free-vars _next-var body) f)
+  (match-define num-args (length args))
+  (match-define closure-param-idx num-args)
+  (match-define type-idx (type-idx-for-yaspl-arity num-args))
+
+  ;; Bind args to 0..num-args-1
+  (match-define var-dict
+    (bind-indexed-vars args 0 (ann (Dict Var LiftedInt) (make-dict var-cmp))))
+
+  ;; Allocate locals for free-vars starting at (+ num-args 1)
+  (match-define first-local (+ num-args 1))
+  (match-define (tuple3 var-dict (lifted-int next-local) fv-insts)
+    (bind-free-vars free-vars 0 first-local closure-param-idx var-dict (empty-jl)))
+
+  (match-define lenv (local-env var-dict (make-dict var-cmp) 0))
+  (match-define st (expr-state next-local fv-insts))
+  (match-define (expr-state final-next-local final-insts)
+    (compile-expr body lenv cenv st))
+
+  (match-define num-locals (- final-next-local first-local))
+  (function
+    type-idx
+    (build-list num-locals (lambda ([_ : Int]) : ValueType (i64)))
+    (jl->list final-insts)))
+
+(define (bind-indexed-vars
+          [vars : (List Var)]
+          [idx : Int]
+          [acc : (Dict Var LiftedInt)]) : (Dict Var LiftedInt)
+  (case vars
+    [(empty) acc]
+    [(cons v rest)
+     (bind-indexed-vars rest (+ idx 1) (dict-set acc v (lifted-int idx)))]))
+
+(define (bind-free-vars
+          [fvs : (List Var)]
+          [fv-idx : Int]
+          [local-idx : Int]
+          [closure-param-idx : Int]
+          [var-dict : (Dict Var LiftedInt)]
+          [insts : (JoinList Instruction)])
+  : (Tuple3 (Dict Var LiftedInt) LiftedInt (JoinList Instruction))
+  (case fvs
+    [(empty) (tuple3 var-dict (lifted-int local-idx) insts)]
+    [(cons v rest)
+     (match-define new-insts
+       (append-jl
+         insts
+         (varargs join-list
+           (local-get-inst closure-param-idx)
+           (wrap-i64-i32-inst)
+           (load-i64-inst 3 (+ 16 (* 8 fv-idx)))
+           (local-set-inst local-idx))))
+     (bind-free-vars
+       rest
+       (+ fv-idx 1)
+       (+ local-idx 1)
+       closure-param-idx
+       (dict-set var-dict v (lifted-int local-idx))
+       new-insts)]))
+
+(define (emit-inst [st : ExprState] [inst : Instruction]) : ExprState
+  (case st
+    [(expr-state nl insts)
+     (expr-state nl (snoc-jl insts inst))]))
+
+(define (emit-insts [st : ExprState] [more : (List Instruction)]) : ExprState
+  (case st
+    [(expr-state nl insts)
+     (expr-state nl (append-jl insts (list->jl more)))]))
+
+(define (fresh-local [st : ExprState]) : (Tuple2 LiftedInt ExprState)
+  (case st
+    [(expr-state nl insts)
+     (tuple2 (lifted-int nl) (expr-state (+ nl 1) insts))]))
+
+(define (lenv-set-var [lenv : LocalEnv] [v : Var] [idx : Int]) : LocalEnv
+  (case lenv
+    [(local-env vars jvars depth)
+     (local-env (dict-set vars v (lifted-int idx)) jvars depth)]))
+
+(define (lenv-add-join [lenv : LocalEnv] [v : Var] [target-depth : Int]) : LocalEnv
+  (case lenv
+    [(local-env vars jvars depth)
+     (local-env vars (dict-set jvars v (lifted-int target-depth)) depth)]))
+
+(define (lenv-inc-depth [lenv : LocalEnv] [delta : Int]) : LocalEnv
+  (case lenv
+    [(local-env vars jvars depth)
+     (local-env vars jvars (+ depth delta))]))
+
+(define (compile-expr
+          [e : Expression]
+          [lenv : LocalEnv]
+          [cenv : CompileEnv]
+          [st : ExprState]) : ExprState
+  (case e
+    [(int-literal v)
+     (emit-inst st (const-i64-inst v))]
+    [(boolean-literal v)
+     (emit-inst st (const-i64-inst (if v 1 0)))]
+    [(local-var-expr v)
+     (case (dict-ref (local-env-vars lenv) v)
+       [(just (lifted-int idx)) (emit-inst st (local-get-inst idx))]
+       [(nothing)
+        (panic (bytes-append (varargs list #"Unbound local var: " (var->bytes v))))])]
+    [(global-var-expr name)
+     (emit-inst st
+       (const-i64-inst (lookup-top-level-int (compile-env-const-addrs cenv) #"constant" name)))]
+    [(if-expr cond then-e else-e)
+     (match-define st (compile-expr cond lenv cenv st))
+     (match-define st (emit-inst st (wrap-i64-i32-inst)))
+     (match-define inner-lenv (lenv-inc-depth lenv 1))
+     (match-define (tuple2 then-insts st) (compile-sub-expr then-e inner-lenv cenv st))
+     (match-define (tuple2 else-insts st) (compile-sub-expr else-e inner-lenv cenv st))
+     (emit-inst st (if-inst (value-block-type (i64)) then-insts else-insts))]
+    [(begin-expr exprs last-e)
+     (match-define st
+       (foldl
+         (lambda ([sub : Expression] [acc : ExprState]) : ExprState
+           (emit-inst (compile-expr sub lenv cenv acc) (drop-inst)))
+         exprs
+         st))
+     (compile-expr last-e lenv cenv st)]
+    [(let-expr name expr body)
+     (match-define st (compile-expr expr lenv cenv st))
+     (match-define (tuple2 (lifted-int idx) st) (fresh-local st))
+     (match-define st (emit-inst st (local-set-inst idx)))
+     (compile-expr body (lenv-set-var lenv name idx) cenv st)]
+    [(join-point-expr join-var expr body)
+     ;; outer block at depth + 1, inner block at depth + 2
+     (match-define cur-depth (local-env-block-depth lenv))
+     (match-define inner-depth (+ cur-depth 2))
+     (match-define body-lenv (lenv-inc-depth (lenv-add-join lenv join-var inner-depth) 2))
+     (match-define expr-lenv (lenv-inc-depth lenv 1))
+     (match-define (tuple2 body-insts st) (compile-sub-expr body body-lenv cenv st))
+     (match-define (tuple2 expr-insts st) (compile-sub-expr expr expr-lenv cenv st))
+     (match-define inner-block
+       (block-inst (empty-block-type) (append body-insts (varargs list (br-inst 1)))))
+     (emit-inst st
+       (block-inst (value-block-type (i64)) (cons inner-block expr-insts)))]
+    [(join-expr join-var)
+     (case (dict-ref (local-env-join-vars lenv) join-var)
+       [(just (lifted-int target-depth))
+        (emit-inst st (br-inst (- (local-env-block-depth lenv) target-depth)))]
+       [(nothing)
+        (panic (bytes-append (varargs list #"Unbound join var: " (var->bytes join-var))))])]
+    [(create-closure-expr fun-name args)
+     (match-define (tuple2 (lifted-int clos-local) st) (fresh-local st))
+     (match-define tidx (lookup-top-level-int (compile-env-table-indices cenv) #"table function" fun-name))
+     (match-define total-bytes (* 8 (+ 2 (length args))))
+     (match-define st
+       (emit-insts st
+         (varargs list
+           (const-i64-inst total-bytes)
+           (call-inst (alloc-func-idx))
+           (local-tee-inst clos-local)
+           (wrap-i64-i32-inst)
+           (const-i64-inst (compile-env-trivial-closure-desc-addr cenv))
+           (store-i64-inst 3 0)
+           (local-get-inst clos-local)
+           (wrap-i64-i32-inst)
+           (const-i64-inst tidx)
+           (store-i64-inst 3 8))))
+     (match-define st (store-closure-args args 0 clos-local lenv cenv st))
+     (emit-inst st (local-get-inst clos-local))]
+    [(call-function-expr tail-pos fun-name args)
+     (match-define st (compile-exprs args lenv cenv st))
+     (match-define st (emit-inst st (const-i64-inst 0)))
+     (match-define fidx (lookup-top-level-int (compile-env-func-indices cenv) #"function" fun-name))
+     (emit-inst st (if tail-pos (return-call-inst fidx) (call-inst fidx)))]
+    [(call-closure-expr tail-pos op args)
+     (match-define (tuple2 (lifted-int clos-local) st) (fresh-local st))
+     (match-define st (compile-expr op lenv cenv st))
+     (match-define st (emit-inst st (local-set-inst clos-local)))
+     (match-define st (compile-exprs args lenv cenv st))
+     (match-define type-idx (type-idx-for-yaspl-arity (length args)))
+     (emit-insts st
+       (varargs list
+         (local-get-inst clos-local)
+         (local-get-inst clos-local)
+         (wrap-i64-i32-inst)
+         (load-i64-inst 3 8)
+         (wrap-i64-i32-inst)
+         (if tail-pos
+             (return-call-indirect-inst type-idx 0)
+             (call-indirect-inst type-idx 0))))]
+    [(make-variant-expr (variant-construction-info tag desc-name indices) fields)
+     (match-define (tuple2 field-locals st) (eval-exprs-to-locals fields lenv cenv st))
+     (match-define (tuple2 (lifted-int var-local) st) (fresh-local st))
+     (match-define desc-addr (lookup-top-level-int (compile-env-const-addrs cenv) #"constant" desc-name))
+     (match-define total-bytes (* 8 (+ 1 (length fields))))
+     (match-define st
+       (emit-insts st
+         (varargs list
+           (const-i64-inst total-bytes)
+           (call-inst (alloc-func-idx))
+           (local-tee-inst var-local)
+           (wrap-i64-i32-inst)
+           (const-i64-inst (+ desc-addr (u8->s64 tag)))
+           (store-i64-inst 3 0))))
+     (match-define st (store-variant-fields field-locals indices var-local st))
+     (emit-inst st (local-get-inst var-local))]
+    [(variant-field-ref-expr expr source-idx (variant-destruction-info _ _ indices))
+     (case (list-ref indices source-idx)
+       [(nothing) (panic #"Source field index out of bounds")]
+       [(just (lifted-int runtime-idx))
+        (match-define st (compile-expr expr lenv cenv st))
+        (emit-insts st
+          (varargs list
+            (wrap-i64-i32-inst)
+            (load-i64-inst 3 (+ 8 (* 8 runtime-idx)))))])]
+    [(variant-case-expr expr clauses default-clause)
+     (match-define (tuple2 (lifted-int val-local) st) (fresh-local st))
+     (match-define st (compile-expr expr lenv cenv st))
+     (match-define st (emit-inst st (local-set-inst val-local)))
+     (if (variant-clauses-need-tag? clauses default-clause)
+         (case (fresh-local st)
+           [(tuple2 (lifted-int tag-local) st)
+            (match-define st
+              (emit-insts st
+                (varargs list
+                  (local-get-inst val-local)
+                  (wrap-i64-i32-inst)
+                  (load-i64-inst 3 0)
+                  (const-i64-inst 255)
+                  (and-i64-inst)
+                  (local-set-inst tag-local))))
+            (compile-variant-clauses val-local tag-local clauses default-clause lenv cenv st)])
+         (compile-variant-clauses val-local 0 clauses default-clause lenv cenv st))]
+    [(int-case-expr expr (int-case-clause val body) (default-case-clause default-e))
+     (match-define st (compile-expr expr lenv cenv st))
+     (match-define st (emit-insts st (varargs list (const-i64-inst val) (eq-i64-inst))))
+     (match-define inner-lenv (lenv-inc-depth lenv 1))
+     (match-define (tuple2 then-insts st) (compile-sub-expr body inner-lenv cenv st))
+     (match-define (tuple2 else-insts st) (compile-sub-expr default-e inner-lenv cenv st))
+     (emit-inst st (if-inst (value-block-type (i64)) then-insts else-insts))]
+    [(bytes-case-expr expr (bytes-case-clause const-name body) (default-case-clause default-e))
+     (match-define const-addr
+       (lookup-top-level-int (compile-env-const-addrs cenv) #"constant" const-name))
+     (match-define st (compile-expr expr lenv cenv st))
+     (match-define st
+       (emit-insts st
+         (varargs list
+           (const-i64-inst const-addr)
+           (call-inst (bytes-eq-func-idx))
+           (wrap-i64-i32-inst))))
+     (match-define inner-lenv (lenv-inc-depth lenv 1))
+     (match-define (tuple2 then-insts st) (compile-sub-expr body inner-lenv cenv st))
+     (match-define (tuple2 else-insts st) (compile-sub-expr default-e inner-lenv cenv st))
+     (emit-inst st (if-inst (value-block-type (i64)) then-insts else-insts))]
+    [(bytes-length-expr b)
+     (match-define st (compile-expr b lenv cenv st))
+     (emit-insts st (varargs list (wrap-i64-i32-inst) (load-i64-inst 3 8)))]
+    [(bytes-ref-expr b off)
+     (match-define (tuple2 (lifted-int b-local) st) (fresh-local st))
+     (match-define (tuple2 (lifted-int off-local) st) (fresh-local st))
+     (match-define st (compile-expr b lenv cenv st))
+     (match-define st (emit-inst st (local-set-inst b-local)))
+     (match-define st (compile-expr off lenv cenv st))
+     (match-define st (emit-inst st (local-set-inst off-local)))
+     (emit-insts st
+       (varargs list
+         (local-get-inst off-local)
+         (const-i64-inst 0)
+         (lt-s-i64-inst)
+         (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
+         (local-get-inst off-local)
+         (local-get-inst b-local)
+         (wrap-i64-i32-inst)
+         (load-i64-inst 3 8)
+         (ge-s-i64-inst)
+         (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
+         (local-get-inst b-local)
+         (wrap-i64-i32-inst)
+         (local-get-inst off-local)
+         (wrap-i64-i32-inst)
+         (add-i32-inst)
+         (load8-u-i64-inst 0 16)))]
+    [(bytes-set!-expr b off val)
+     (match-define (tuple2 (lifted-int b-local) st) (fresh-local st))
+     (match-define (tuple2 (lifted-int off-local) st) (fresh-local st))
+     (match-define (tuple2 (lifted-int val-local) st) (fresh-local st))
+     (match-define st (compile-expr b lenv cenv st))
+     (match-define st (emit-inst st (local-set-inst b-local)))
+     (match-define st (compile-expr off lenv cenv st))
+     (match-define st (emit-inst st (local-set-inst off-local)))
+     (match-define st (compile-expr val lenv cenv st))
+     (match-define st (emit-inst st (local-set-inst val-local)))
+     (emit-insts st
+       (varargs list
+         (local-get-inst off-local)
+         (const-i64-inst 0)
+         (lt-s-i64-inst)
+         (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
+         (local-get-inst off-local)
+         (local-get-inst b-local)
+         (wrap-i64-i32-inst)
+         (load-i64-inst 3 8)
+         (ge-s-i64-inst)
+         (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
+         (local-get-inst b-local)
+         (wrap-i64-i32-inst)
+         (local-get-inst off-local)
+         (wrap-i64-i32-inst)
+         (add-i32-inst)
+         (local-get-inst val-local)
+         (store8-i64-inst 0 16)
+         (const-i64-inst 0)))]
+    [(prim-numeric-bin-op op left right)
+     (match-define st (compile-expr left lenv cenv st))
+     (match-define st (compile-expr right lenv cenv st))
+     (emit-inst st (numeric-bin-op->wasm op))]
+    [(prim-comparison-bin-op op left right)
+     (match-define st (compile-expr left lenv cenv st))
+     (match-define st (compile-expr right lenv cenv st))
+     (emit-insts st (varargs list (comparison-bin-op->wasm op) (extend-i32-u-i64-inst)))]
+    [(prim-logical-bin-op op left right)
+     (match-define st (compile-expr left lenv cenv st))
+     (match-define st (compile-expr right lenv cenv st))
+     (emit-inst st (case op [(and-op) (and-i64-inst)] [(ior-op) (or-i64-inst)]))]
+    [(prim-logical-unary-op (not-op) expr)
+     (match-define st (compile-expr expr lenv cenv st))
+     (emit-insts st (varargs list (const-i64-inst 1) (xor-i64-inst)))]
+    [(no-op-cast-op _src _dest v)
+     (compile-expr v lenv cenv st)]
+    [(halt-expr)
+     (emit-inst st (unreachable-inst))]))
+
+(define (compile-sub-expr
+          [e : Expression]
+          [lenv : LocalEnv]
+          [cenv : CompileEnv]
+          [st : ExprState]) : (Tuple2 (List Instruction) ExprState)
+  (match-define (expr-state nl saved-insts) st)
+  (match-define (expr-state nl2 sub-insts)
+    (compile-expr e lenv cenv (expr-state nl (empty-jl))))
+  (tuple2 (jl->list sub-insts) (expr-state nl2 saved-insts)))
+
+(define (compile-exprs
+          [exprs : (List Expression)]
+          [lenv : LocalEnv]
+          [cenv : CompileEnv]
+          [st : ExprState]) : ExprState
+  (case exprs
+    [(empty) st]
+    [(cons e rest)
+     (compile-exprs rest lenv cenv (compile-expr e lenv cenv st))]))
+
+(define (eval-exprs-to-locals
+          [exprs : (List Expression)]
+          [lenv : LocalEnv]
+          [cenv : CompileEnv]
+          [st : ExprState]) : (Tuple2 (List LiftedInt) ExprState)
+  (case exprs
+    [(empty) (tuple2 (empty) st)]
+    [(cons e rest)
+     (match-define st (compile-expr e lenv cenv st))
+     (match-define (tuple2 (lifted-int idx) st) (fresh-local st))
+     (match-define st (emit-inst st (local-set-inst idx)))
+     (match-define (tuple2 rest-idxs st) (eval-exprs-to-locals rest lenv cenv st))
+     (tuple2 (cons (lifted-int idx) rest-idxs) st)]))
+
+(define (store-closure-args
+          [args : (List Expression)]
+          [idx : Int]
+          [clos-local : Int]
+          [lenv : LocalEnv]
+          [cenv : CompileEnv]
+          [st : ExprState]) : ExprState
+  (case args
+    [(empty) st]
+    [(cons arg rest)
+     (match-define st
+       (emit-insts st
+         (varargs list
+           (local-get-inst clos-local)
+           (wrap-i64-i32-inst))))
+     (match-define st (compile-expr arg lenv cenv st))
+     (match-define st (emit-inst st (store-i64-inst 3 (+ 16 (* 8 idx)))))
+     (store-closure-args rest (+ idx 1) clos-local lenv cenv st)]))
+
+(define (store-variant-fields
+          [field-locals : (List LiftedInt)]
+          [indices : (List LiftedInt)]
+          [var-local : Int]
+          [st : ExprState]) : ExprState
+  (case (tuple2 field-locals indices)
+    [(tuple2 (empty) (empty)) st]
+    [(tuple2 (cons (lifted-int floc) rest-locs) (cons (lifted-int runtime-idx) rest-idxs))
+     (match-define st
+       (emit-insts st
+         (varargs list
+           (local-get-inst var-local)
+           (wrap-i64-i32-inst)
+           (local-get-inst floc)
+           (store-i64-inst 3 (+ 8 (* 8 runtime-idx))))))
+     (store-variant-fields rest-locs rest-idxs var-local st)]
+    [_ (panic #"Mismatched variant field count")]))
+
+(define (variant-clauses-need-tag?
+          [clauses : (List VariantCaseClause)]
+          [default-clause : (Maybe DefaultCaseClause)]) : Boolean
+  (case (tuple2 default-clause clauses)
+    [(tuple2 (nothing) (empty)) #f]
+    [(tuple2 (just _) (empty)) #f]
+    [(tuple2 (nothing) (cons _ (empty))) #f]
+    [_ #t]))
+
+(define (compile-variant-clauses
+          [val-local : Int]
+          [tag-local : Int]
+          [clauses : (List VariantCaseClause)]
+          [default-clause : (Maybe DefaultCaseClause)]
+          [lenv : LocalEnv]
+          [cenv : CompileEnv]
+          [st : ExprState]) : ExprState
+  (case (tuple2 default-clause clauses)
+    [(tuple2 (just (default-case-clause default-e)) (empty))
+     (compile-expr default-e lenv cenv st)]
+    [(tuple2 (nothing) (empty))
+     (emit-inst st (unreachable-inst))]
+    [(tuple2 (nothing) (cons (variant-case-clause info fields body) (empty)))
+     (match-define (tuple2 body-lenv st)
+       (bind-variant-fields val-local info fields 0 lenv st))
+     (compile-expr body body-lenv cenv st)]
+    [(tuple2 default-clause (cons (variant-case-clause info fields body) rest))
+     (match-define (variant-destruction-info tag _ _) info)
+     (match-define st
+       (emit-insts st
+         (varargs list
+           (local-get-inst tag-local)
+           (const-i64-inst (u8->s64 tag))
+           (eq-i64-inst))))
+     (match-define inner-lenv (lenv-inc-depth lenv 1))
+     (match-define (expr-state nl saved-insts) st)
+     (match-define (tuple2 body-lenv body-st)
+       (bind-variant-fields val-local info fields 0 inner-lenv (expr-state nl (empty-jl))))
+     (match-define body-st (compile-expr body body-lenv cenv body-st))
+     (match-define (expr-state nl2 then-insts) body-st)
+     (match-define else-st
+       (compile-variant-clauses
+         val-local tag-local rest default-clause inner-lenv cenv (expr-state nl2 (empty-jl))))
+     (match-define (expr-state nl3 else-insts) else-st)
+     (expr-state nl3
+       (snoc-jl saved-insts
+         (if-inst (value-block-type (i64)) (jl->list then-insts) (jl->list else-insts))))]))
+
+(define (bind-variant-fields
+          [val-local : Int]
+          [info : VariantDestructionInfo]
+          [fields : (List Var)]
+          [source-idx : Int]
+          [lenv : LocalEnv]
+          [st : ExprState]) : (Tuple2 LocalEnv ExprState)
+  (case fields
+    [(empty) (tuple2 lenv st)]
+    [(cons fvar rest)
+     (match-define (variant-destruction-info _ _ indices) info)
+     (case (list-ref indices source-idx)
+       [(nothing) (panic #"Variant field index out of bounds")]
+       [(just (lifted-int runtime-idx))
+        (match-define (tuple2 (lifted-int floc) st) (fresh-local st))
+        (match-define st
+          (emit-insts st
+            (varargs list
+              (local-get-inst val-local)
+              (wrap-i64-i32-inst)
+              (load-i64-inst 3 (+ 8 (* 8 runtime-idx)))
+              (local-set-inst floc))))
+        (bind-variant-fields val-local info rest (+ source-idx 1)
+          (lenv-set-var lenv fvar floc) st)])]))
+
+(define (numeric-bin-op->wasm [op : NumericBinOp]) : Instruction
+  (case op
+    [(add-op) (add-i64-inst)]
+    [(sub-op) (sub-i64-inst)]
+    [(mult-op) (mul-i64-inst)]
+    [(quotient-op) (div-s-i64-inst)]
+    [(remainder-op) (rem-s-i64-inst)]
+    [(bitwise-and-op) (and-i64-inst)]
+    [(bitwise-ior-op) (or-i64-inst)]
+    [(logical-shift-left-op) (shl-i64-inst)]
+    [(logical-shift-right-op) (shr-u-i64-inst)]))
+
+(define (comparison-bin-op->wasm [op : ComparisonBinOp]) : Instruction
+  (case op
+    [(less-than-op) (lt-s-i64-inst)]
+    [(less-than-or-equal-op) (le-s-i64-inst)]
+    [(equal-op) (eq-i64-inst)]
+    [(greater-than-or-equal-op) (ge-s-i64-inst)]
+    [(greater-than-op) (gt-s-i64-inst)]
+    [(not-equal-op) (ne-i64-inst)]))
+
+(define (max-int [a : Int] [b : Int]) : Int
+  (if (> a b) a b))
+
+(define (max-call-closure-arity-exprs [es : (List Expression)]) : Int
+  (case es
+    [(empty) 0]
+    [(cons e rest)
+     (max-int (max-call-closure-arity-expr e)
+              (max-call-closure-arity-exprs rest))]))
+
+(define (max-call-closure-arity-clauses [clauses : (List VariantCaseClause)]) : Int
+  (case clauses
+    [(empty) 0]
+    [(cons (variant-case-clause _ _ body) rest)
+     (max-int (max-call-closure-arity-expr body)
+              (max-call-closure-arity-clauses rest))]))
+
+(define (max-call-closure-arity-expr [e : Expression]) : Int
+  (case e
+    [(int-literal _) 0]
+    [(boolean-literal _) 0]
+    [(local-var-expr _) 0]
+    [(global-var-expr _) 0]
+    [(if-expr c t el)
+     (max-int (max-call-closure-arity-expr c)
+              (max-int (max-call-closure-arity-expr t)
+                       (max-call-closure-arity-expr el)))]
+    [(begin-expr exprs last-e)
+     (max-int (max-call-closure-arity-exprs exprs)
+              (max-call-closure-arity-expr last-e))]
+    [(let-expr _ expr body)
+     (max-int (max-call-closure-arity-expr expr)
+              (max-call-closure-arity-expr body))]
+    [(join-point-expr _ expr body)
+     (max-int (max-call-closure-arity-expr expr)
+              (max-call-closure-arity-expr body))]
+    [(join-expr _) 0]
+    [(create-closure-expr _ args)
+     (max-call-closure-arity-exprs args)]
+    [(call-function-expr _ _ args)
+     (max-call-closure-arity-exprs args)]
+    [(call-closure-expr _ op args)
+     (max-int (length args)
+              (max-int (max-call-closure-arity-expr op)
+                       (max-call-closure-arity-exprs args)))]
+    [(make-variant-expr _ fields)
+     (max-call-closure-arity-exprs fields)]
+    [(variant-field-ref-expr expr _ _)
+     (max-call-closure-arity-expr expr)]
+    [(variant-case-expr expr clauses default-clause)
+     (max-int (max-call-closure-arity-expr expr)
+              (max-int (max-call-closure-arity-clauses clauses)
+                       (case default-clause
+                         [(nothing) 0]
+                         [(just (default-case-clause d))
+                          (max-call-closure-arity-expr d)])))]
+    [(int-case-expr expr (int-case-clause _ body) (default-case-clause d))
+     (max-int (max-call-closure-arity-expr expr)
+              (max-int (max-call-closure-arity-expr body)
+                       (max-call-closure-arity-expr d)))]
+    [(bytes-case-expr expr (bytes-case-clause _ body) (default-case-clause d))
+     (max-int (max-call-closure-arity-expr expr)
+              (max-int (max-call-closure-arity-expr body)
+                       (max-call-closure-arity-expr d)))]
+    [(bytes-length-expr b)
+     (max-call-closure-arity-expr b)]
+    [(bytes-ref-expr b off)
+     (max-int (max-call-closure-arity-expr b)
+              (max-call-closure-arity-expr off))]
+    [(bytes-set!-expr b off val)
+     (max-int (max-call-closure-arity-expr b)
+              (max-int (max-call-closure-arity-expr off)
+                       (max-call-closure-arity-expr val)))]
+    [(prim-numeric-bin-op _ l r)
+     (max-int (max-call-closure-arity-expr l)
+              (max-call-closure-arity-expr r))]
+    [(prim-comparison-bin-op _ l r)
+     (max-int (max-call-closure-arity-expr l)
+              (max-call-closure-arity-expr r))]
+    [(prim-logical-bin-op _ l r)
+     (max-int (max-call-closure-arity-expr l)
+              (max-call-closure-arity-expr r))]
+    [(prim-logical-unary-op _ expr)
+     (max-call-closure-arity-expr expr)]
+    [(no-op-cast-op _ _ v)
+     (max-call-closure-arity-expr v)]
+    [(halt-expr) 0]))

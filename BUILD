@@ -12,6 +12,7 @@ ALL_PACKAGES = [
     "//libraries/core-language/examples",
     "//libraries/data",
     "//libraries/database",
+    "//libraries/formats",
     "//libraries/os",
     "//libraries/prim-language",
     "//libraries/prim-language/examples",
