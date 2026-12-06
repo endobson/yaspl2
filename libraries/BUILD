@@ -1,5 +1,6 @@
 load(
     ":yaspl.bzl",
+    "yaspl_binary",
     "yaspl_bootstrap_binary",
     "yaspl_bootstrap_library",
     "yaspl_library",
@@ -227,7 +228,6 @@ yaspl_library(
     srcs = ["http-server.yaspl"],
     deps = [
         ":buffered-port",
-        ":io",
         ":tcp",
         "//libraries/data:lifted-primitives",
         "//libraries/data:list",
@@ -1119,6 +1119,38 @@ yaspl_library(
     ],
 )
 
+yaspl_binary(
+    name = "wasm-compiler",
+    srcs = ["wasm-compiler-main.yaspl"],
+    deps = [
+        ":compiler_lib",
+        ":intermediate-language",
+        ":intermediate-to-module-signature",
+        ":io",
+        ":module-name",
+        ":module-signature",
+        ":prim-implementation",
+        ":prim-types",
+        ":sexp-parser",
+        ":types",
+        "//libraries/data:bytes",
+        "//libraries/data:either",
+        "//libraries/data:indexed-set",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:source-location",
+        "//libraries/yaspl:intermediate-to-wasm",
+        "//libraries/yaspl:parser",
+        "//libraries/yaspl/frontend:errors",
+        "//libraries/yaspl/languages:source-language",
+    ],
+)
+
+exports_files([
+    "io.yaspl",
+    "panic.yaspl",
+])
+
 test_suite(
     name = "package_tests",
     testonly = 0,
@@ -1131,5 +1163,6 @@ filegroup(
         ":library-compiler",
         ":linker",
         ":main-stub",
+        ":wasm-compiler",
     ],
 )

@@ -1,0 +1,230 @@
+#:module (live-runtime tests protocol-test)
+#:import {
+  (bytes)
+  (data lifted-primitives)
+  (either)
+  (list)
+  (live-runtime protocol)
+  (maybe)
+  (prim)
+  (yunit)
+}
+(export
+  (#:values main))
+(types)
+
+(define (make-all-bytes-00-ff) : Bytes
+  (let ([buf (make-bytes 256)])
+    (begin
+      (fill-00-ff! buf 0)
+      buf)))
+
+(define (fill-00-ff! [buf : Bytes] [i : Int]) : Void
+  (if (= i 256)
+      (void)
+      (begin
+        (bytes-set! buf i (u8 i))
+        (fill-00-ff! buf (+ i 1)))))
+
+(define (check-all [checks : (List (Maybe FailedAssertion))]) : (Maybe FailedAssertion)
+  (case checks
+    [(empty) (nothing)]
+    [(cons (just f) _) (just f)]
+    [(cons (nothing) rest) (check-all rest)]))
+
+(define [a] (expect-left [res : (Either Bytes a)]) : (Maybe FailedAssertion)
+  (case res
+    [(left _) (nothing)]
+    [(right _) (just (failure #"Expected Left, got Right"))]))
+
+(define (check-lib-source [actual : LibSource] [expected : LibSource]) : (Maybe FailedAssertion)
+  (match-define (lib-source p1 s1) actual)
+  (match-define (lib-source p2 s2) expected)
+  (check-all
+    (varargs list
+      (expect-equal/bytes p2 p1)
+      (expect-equal/bytes s2 s1))))
+
+(define (check-lib-list [actual : (List LibSource)] [expected : (List LibSource)]) : (Maybe FailedAssertion)
+  (case actual
+    [(empty)
+     (case expected
+       [(empty) (nothing)]
+       [(cons _ _) (just (failure #"Lib list shorter than expected"))])]
+    [(cons a rest-a)
+     (case expected
+       [(empty) (just (failure #"Lib list longer than expected"))]
+       [(cons e rest-e)
+        (check-all
+          (varargs list
+            (check-lib-source a e)
+            (check-lib-list rest-a rest-e)))])]))
+
+(define (check-request [actual : (Either Bytes CompileRequest)] [expected : CompileRequest])
+  : (Maybe FailedAssertion)
+  (case actual
+    [(left err) (just (failure err))]
+    [(right (compile-request l1 u1))
+     (match-define (compile-request l2 u2) expected)
+     (check-all
+       (varargs list
+         (check-lib-list l1 l2)
+         (expect-equal/bytes u2 u1)))]))
+
+(define (check-response [actual : (Either Bytes CompileResponse)] [expected : CompileResponse])
+  : (Maybe FailedAssertion)
+  (case actual
+    [(left err) (just (failure err))]
+    [(right (compile-response ok1 mn1 im1 ex1 ir1 er1 wa1))
+     (match-define (compile-response ok2 mn2 im2 ex2 ir2 er2 wa2) expected)
+     (check-all
+       (varargs list
+         (expect-equal/boolean ok2 ok1)
+         (expect-equal/bytes mn2 mn1)
+         (expect-equal/bytes im2 im1)
+         (expect-equal/bytes ex2 ex1)
+         (expect-equal/bytes ir2 ir1)
+         (expect-equal/bytes er2 er1)
+         (expect-equal/bytes wa2 wa1)))]))
+
+(define (test-u32-be-roundtrip [v : Int]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (let ([encoded (encode-u32-be v)])
+      (check-all
+        (varargs list
+          (expect-equal/int 4 (bytes-length encoded))
+          (case (decode-u32-be encoded 0)
+            [(left err) (just (failure err))]
+            [(right (lifted-int got)) (expect-equal/int v got)]))))))
+
+(define (test-u32-be-truncated) : (Maybe FailedAssertion)
+  (check-all
+    (varargs list
+      (expect-left (decode-u32-be (bytes/3 (u8 1) (u8 2) (u8 3)) 0))
+      (expect-left (decode-u32-be (bytes/4 (u8 1) (u8 2) (u8 3) (u8 4)) 1))
+      (expect-left (decode-u32-be (bytes/4 (u8 1) (u8 2) (u8 3) (u8 4)) (- 0 1))))))
+
+(define (test-request-empty-libs) : (Maybe FailedAssertion)
+  (let ([req (compile-request (empty) #"#:module (test)\n")])
+    (check-request (decode-request (encode-request req)) req)))
+
+(define (test-request-multi-libs) : (Maybe FailedAssertion)
+  (let ([req (compile-request
+               (varargs list
+                 (lib-source #"a.yaspl" #"#:module (a)\n")
+                 (lib-source #"b.yaspl" #"#:module (b)\n"))
+               #"#:module (user)\n")])
+    (check-request (decode-request (encode-request req)) req)))
+
+(define (test-response-ok-binary) : (Maybe FailedAssertion)
+  (let ([resp (compile-response
+                #t
+                #"(user)"
+                #"(prim)"
+                #"value main : ..."
+                #"define main ..."
+                #""
+                (make-all-bytes-00-ff))])
+    (check-response (decode-response (encode-response resp)) resp)))
+
+(define (test-response-error) : (Maybe FailedAssertion)
+  (let ([resp (compile-response
+                #f
+                #"(user)"
+                #""
+                #""
+                #""
+                #"Type error at line 3"
+                #"")])
+    (check-response (decode-response (encode-response resp)) resp)))
+
+(define (test-request-empty-and-binary) : (Maybe FailedAssertion)
+  (let ([all-bytes (make-all-bytes-00-ff)])
+    (let ([req1 (compile-request (varargs list (lib-source #"" #"")) #"")])
+      (let ([req2 (compile-request (varargs list (lib-source all-bytes all-bytes)) all-bytes)])
+        (check-all
+          (varargs list
+            (check-request (decode-request (encode-request req1)) req1)
+            (check-request (decode-request (encode-request req2)) req2)))))))
+
+(define (test-malformed-requests) : (Maybe FailedAssertion)
+  (let ([valid (encode-request (compile-request (empty) #"abc"))])
+    (let ([valid-lib (encode-request
+                       (compile-request (varargs list (lib-source #"a.yaspl" #"src")) #"user"))])
+    (check-all
+      (varargs list
+        (expect-left (decode-request #""))
+        (expect-left (decode-request (bytes/3 (u8 0) (u8 0) (u8 0))))
+        (expect-left (decode-request (encode-u32-be #xFFFFFFFF)))
+        (expect-left (decode-request (subbytes valid 0 (- (bytes-length valid) 1))))
+        (expect-left (decode-request (bytes-append (varargs list valid (bytes/1 (u8 0))))))
+        ;; num_libs = 1, truncated in path_len
+        (expect-left (decode-request (subbytes valid-lib 0 6)))
+        ;; num_libs = 1, truncated in path_bytes
+        (expect-left (decode-request (subbytes valid-lib 0 10)))
+        ;; num_libs = 1, truncated in src_len
+        (expect-left (decode-request (subbytes valid-lib 0 17)))
+        ;; num_libs = 1, truncated in src_bytes
+        (expect-left (decode-request (subbytes valid-lib 0 20)))
+        ;; num_libs = 1, truncated in user_src_len
+        (expect-left (decode-request (subbytes valid-lib 0 24)))
+        ;; num_libs = 1, truncated in user_src_bytes
+        (expect-left (decode-request (subbytes valid-lib 0 (- (bytes-length valid-lib) 1)))))))))
+
+(define (test-malformed-responses) : (Maybe FailedAssertion)
+  ;; valid = [ok:1][mn:1+4=5][im:1+4=5][ex:1+4=5][ir:1+4=5][er:1+4=5][wa:1+4=5] = 31 bytes
+  ;; Field byte offsets:
+  ;;   module_name: len@1..5, bytes@5..6
+  ;;   imports:     len@6..10, bytes@10..11
+  ;;   exports:     len@11..15, bytes@15..16
+  ;;   ir:          len@16..20, bytes@20..21
+  ;;   error:       len@21..25, bytes@25..26
+  ;;   wasm:        len@26..30, bytes@30..31
+  (let ([valid (encode-response (compile-response #t #"m" #"i" #"e" #"r" #"x" #"w"))])
+    (check-all
+      (varargs list
+        (expect-left (decode-response #""))
+        (expect-left
+          (decode-response
+            (bytes-append
+              (varargs list (bytes/1 (u8 2)) (subbytes valid 1 (bytes-length valid))))))
+        (expect-left
+          (decode-response
+            (bytes-append
+              (varargs list (bytes/1 (u8 #xFF)) (subbytes valid 1 (bytes-length valid))))))
+        ;; Truncated in module_name (len and bytes)
+        (expect-left (decode-response (subbytes valid 0 3)))
+        (expect-left (decode-response (subbytes valid 0 5)))
+        ;; Truncated in imports (len and bytes)
+        (expect-left (decode-response (subbytes valid 0 8)))
+        (expect-left (decode-response (subbytes valid 0 10)))
+        ;; Truncated in exports (len and bytes)
+        (expect-left (decode-response (subbytes valid 0 13)))
+        (expect-left (decode-response (subbytes valid 0 15)))
+        ;; Truncated in ir (len and bytes)
+        (expect-left (decode-response (subbytes valid 0 18)))
+        (expect-left (decode-response (subbytes valid 0 20)))
+        ;; Truncated in error (len and bytes)
+        (expect-left (decode-response (subbytes valid 0 23)))
+        (expect-left (decode-response (subbytes valid 0 25)))
+        ;; Truncated in wasm (len and bytes)
+        (expect-left (decode-response (subbytes valid 0 28)))
+        (expect-left (decode-response (subbytes valid 0 30)))
+        ;; Trailing byte
+        (expect-left (decode-response (bytes-append (varargs list valid (bytes/1 (u8 9))))))))))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (yunit/main stderr
+    (varargs list
+      (test-case #"u32-be 0" (test-u32-be-roundtrip 0))
+      (test-case #"u32-be 1" (test-u32-be-roundtrip 1))
+      (test-case #"u32-be 0x12345678" (test-u32-be-roundtrip #x12345678))
+      (test-case #"u32-be 0xFFFFFFFF" (test-u32-be-roundtrip #xFFFFFFFF))
+      (test-case #"u32-be truncated" test-u32-be-truncated)
+      (test-case #"request empty libs" test-request-empty-libs)
+      (test-case #"request multi libs" test-request-multi-libs)
+      (test-case #"request empty and binary 00..FF" test-request-empty-and-binary)
+      (test-case #"response ok binary 00..FF" test-response-ok-binary)
+      (test-case #"response error" test-response-error)
+      (test-case #"malformed requests" test-malformed-requests)
+      (test-case #"malformed responses" test-malformed-responses))))

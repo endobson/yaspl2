@@ -15,11 +15,17 @@ def transitivify_impl(target, ctx, impl, p):
     return _merge_fields(ctx, ["deps"], p)
   elif (kind == "yaspl_prim_test"):
     return _merge_fields(ctx, ["deps"], p)
+  elif (kind == "yaspl_prim_wasm_binary" or kind == "yaspl_wasm_binary"):
+    return _merge_fields(ctx, ["deps"], p)
+  elif (kind == "yaspl_prim_wasm_test" or kind == "yaspl_wasm_test"):
+    return _merge_fields(ctx, ["deps"], p)
   elif (kind == "test_suite"):
     return _merge_fields(ctx, ["tests", "_implicit_tests"], p)
   elif (kind == "filegroup"):
     return _merge_fields(ctx, ["srcs"], p)
   elif (kind == "binary_test"):
+    return _merge_providers([], p)
+  elif (kind == "node_sh_test"):
     return _merge_providers([], p)
   elif (kind == "racket_test"):
     return _merge_providers([], p)

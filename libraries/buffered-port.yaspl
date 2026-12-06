@@ -59,12 +59,28 @@
 ;;        No: Copy part of buffer to output and continue
 
 
+(define (grow-capacity [cap : Int] [needed : Int]) : Int
+  (cond
+    [(<= cap 0) (grow-capacity 1 needed)]
+    [(>= cap needed) cap]
+    [else (grow-capacity (* cap 2) needed)]))
+
+(define (ensure-capacity [buf : Bytes] [used : Int] [needed : Int]) : Bytes
+  (if (<= needed (bytes-length buf))
+      buf
+      (let ([new-buf (make-bytes (grow-capacity (bytes-length buf) needed))])
+        (begin
+          (bytes-copy! buf 0 used new-buf 0)
+          new-buf))))
+
+
 (define (read-crlf-line/loop [bport : BufferedPort] [output : Bytes] [output-pos : Int])
   : LineResult
   (match-define (buffered-port b1 s1 l1 b2 input) bport)
   (case (find-cr b1 s1 l1)
     [(nothing)
      (match-define new-pos (+ output-pos (- l1 s1)))
+     (match-define output (ensure-capacity output output-pos new-pos))
      (begin
        (bytes-copy! b1 s1 l1 output output-pos)
        (case (refill-buffered-port bport)
@@ -77,6 +93,7 @@
          (case (u8->s64 (bytes-ref b1 (+ p 1)))
            [10
             (match-define new-output-pos (+ output-pos (- p s1)))
+            (match-define output (ensure-capacity output output-pos new-output-pos))
             (begin
               (bytes-copy! b1 s1 p output output-pos)
               (line-result (subbytes output 0 new-output-pos)
@@ -84,31 +101,34 @@
            [_
             (match-define s2 (+ p 1))
             (match-define new-output-pos (+ output-pos (- s2 s1)))
+            (match-define output (ensure-capacity output output-pos new-output-pos))
             (begin
               (bytes-copy! b1 s1 s2 output output-pos)
               (read-crlf-line/loop
                 (buffered-port b1 s2 l1 b2 input) output new-output-pos))])
-         (case (read-bytes b2 input 0 (bytes-length b2))
-           [0
-            (match-define new-pos (+ output-pos (- l1 s1)))
-            (begin
-              (bytes-copy! b1 s1 l1 output output-pos)
-              (line-result (subbytes output 0 new-pos) (nothing)))]
-           [num-bytes
-            (case (u8->s64 (bytes-ref b2 0))
-              [10
-               (match-define new-output-pos (+ output-pos (- p s1)))
-               (begin
-                 (bytes-copy! b1 s1 p output output-pos)
-                 (line-result (subbytes output 0 new-output-pos)
-                   (just (buffered-port b2 1 num-bytes b1 input))))]
-              [_
-               (match-define new-output-pos (+ output-pos (- l1 s1)))
-               (begin
-                 (bytes-copy! b1 s1 l1 output output-pos)
-                 (read-crlf-line/loop
-                   (buffered-port b2 0 num-bytes b1 input)
-                   output new-output-pos))])]))]))
+         (let ([num-bytes (try-read-bytes b2 input 0 (bytes-length b2))])
+           (if (<= num-bytes 0)
+               (let ([new-pos (+ output-pos (- l1 s1))])
+                 (let ([output (ensure-capacity output output-pos new-pos)])
+                   (begin
+                     (bytes-copy! b1 s1 l1 output output-pos)
+                     (line-result (subbytes output 0 new-pos) (nothing)))))
+               (case (u8->s64 (bytes-ref b2 0))
+                 [10
+                  (match-define new-output-pos (+ output-pos (- p s1)))
+                  (match-define output (ensure-capacity output output-pos new-output-pos))
+                  (begin
+                    (bytes-copy! b1 s1 p output output-pos)
+                    (line-result (subbytes output 0 new-output-pos)
+                      (just (buffered-port b2 1 num-bytes b1 input))))]
+                 [_
+                  (match-define new-output-pos (+ output-pos (- l1 s1)))
+                  (match-define output (ensure-capacity output output-pos new-output-pos))
+                  (begin
+                    (bytes-copy! b1 s1 l1 output output-pos)
+                    (read-crlf-line/loop
+                      (buffered-port b2 0 num-bytes b1 input)
+                      output new-output-pos))]))))]))
 
 (define (read-lf-line/loop [bport : BufferedPort] [output : Bytes] [output-pos : Int])
   : LineResult
@@ -116,6 +136,7 @@
   (case (find-lf b1 s1 l1)
     [(nothing)
      (match-define new-pos (+ output-pos (- l1 s1)))
+     (match-define output (ensure-capacity output output-pos new-pos))
      (begin
        (bytes-copy! b1 s1 l1 output output-pos)
        (case (refill-buffered-port bport)
@@ -125,6 +146,7 @@
           (read-lf-line/loop bport output new-pos)]))]
     [(just (lifted-int p))
      (match-define new-output-pos (+ output-pos (- p s1)))
+     (match-define output (ensure-capacity output output-pos new-output-pos))
      (begin
        (bytes-copy! b1 s1 p output output-pos)
        (line-result (subbytes output 0 new-output-pos)
@@ -143,7 +165,7 @@
   (cond
     [(<= read-amount buffered-amount)
      (begin
-       (bytes-copy! b1 s1 l1 output output-pos)
+       (bytes-copy! b1 s1 (+ s1 read-amount) output output-pos)
        (line-result output (just (buffered-port b1 (+ s1 read-amount) l1 b2 input))))]
     [else
      (match-define new-pos (+ output-pos buffered-amount))
@@ -158,8 +180,8 @@
 
 (define (refill-buffered-port [bport : BufferedPort]) : (Maybe BufferedPort)
   (match-define (buffered-port b _ _ b2 input) bport)
-  (let ([num-bytes (read-bytes b input 0 (bytes-length b))])
-    (if (= num-bytes 0)
+  (let ([num-bytes (try-read-bytes b input 0 (bytes-length b))])
+    (if (<= num-bytes 0)
         (nothing)
         (just (buffered-port b 0 num-bytes b2 input)))))
 

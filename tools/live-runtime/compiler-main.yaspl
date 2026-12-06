@@ -1,0 +1,384 @@
+#:module (live-runtime compiler-main)
+#:import {
+  (bytes)
+  (compiler)
+  (data indexed-set)
+  (data source-location)
+  (either)
+  {(intermediate-language)
+    {#:types
+      [Exports i:Exports]
+      [Module i:Module]
+      [PatternExport i:PatternExport]
+      [StaticExport i:StaticExport]
+      [TypeExport i:TypeExport]
+      [ValueExport i:ValueExport]
+    }
+    {#:values
+      [exports-patterns i:exports-patterns]
+      [exports-statics i:exports-statics]
+      [exports-types i:exports-types]
+      [exports-values i:exports-values]
+      [module-exports i:module-exports]
+      [module-name i:module-name]
+    }
+    {#:patterns
+      [pattern-export i:pattern-export]
+      [type-export i:type-export]
+      [value-export i:value-export]
+      [varargs-export i:varargs-export]
+    }
+  }
+  (intermediate-to-module-signature)
+  (io)
+  (join-list)
+  (list)
+  (live-runtime ir-printer)
+  (live-runtime protocol)
+  (maybe)
+  (module-name)
+  (module-signature)
+  (prim)
+  (prim-implementation)
+  (prim-types)
+  (sexp-parser)
+  (tuples)
+  (types)
+  (yaspl conversions source-language-parser)
+  (yaspl frontend errors)
+  (yaspl intermediate-to-wasm)
+  {(yaspl languages source-language)
+    {#:types
+      Export
+      Exports
+      Import
+      Imports
+      Module
+    }
+    {#:values
+      export-exported-name
+      identifier-name
+      import-exported-name
+      import-local-name
+      module-exports
+      module-imports
+      module-name*
+    }
+    {#:patterns
+      exports
+      full-imports
+      partial-imports
+    }
+  }
+}
+(export
+  (#:values main))
+(types)
+
+(define (format-parse-error [msg : Bytes] [src : SourceSpan]) : Bytes
+  (bytes-append
+    (varargs list
+      #"Errors parsing module:\n\n"
+      (source-span->start-location-bytes src)
+      #": "
+      msg
+      #"\n")))
+
+(define (utf8-cont? [b : Int]) : Boolean
+  (and (>= b #x80) (<= b #xBF)))
+
+(define (valid-utf8?/loop [src : Bytes] [i : Int] [len : Int]) : Boolean
+  (if (>= i len)
+      #t
+      (let ([b0 (u8->s64 (bytes-ref src i))])
+        (cond
+          [(<= b0 #x7F)
+           (valid-utf8?/loop src (+ i 1) len)]
+          [(and (>= b0 #xC2) (<= b0 #xDF))
+           (if (< (+ i 1) len)
+               (if (utf8-cont? (u8->s64 (bytes-ref src (+ i 1))))
+                   (valid-utf8?/loop src (+ i 2) len)
+                   #f)
+               #f)]
+          [(and (>= b0 #xE0) (<= b0 #xEF))
+           (if (< (+ i 2) len)
+               (let ([b1 (u8->s64 (bytes-ref src (+ i 1)))])
+                 (let ([b2 (u8->s64 (bytes-ref src (+ i 2)))])
+                   (if (and (utf8-cont? b2)
+                            (cond
+                              [(= b0 #xE0) (and (>= b1 #xA0) (<= b1 #xBF))]
+                              [(= b0 #xED) (and (>= b1 #x80) (<= b1 #x9F))]
+                              [else (utf8-cont? b1)]))
+                       (valid-utf8?/loop src (+ i 3) len)
+                       #f)))
+               #f)]
+          [(and (>= b0 #xF0) (<= b0 #xF4))
+           (if (< (+ i 3) len)
+               (let ([b1 (u8->s64 (bytes-ref src (+ i 1)))])
+                 (let ([b2 (u8->s64 (bytes-ref src (+ i 2)))])
+                   (let ([b3 (u8->s64 (bytes-ref src (+ i 3)))])
+                     (if (and (utf8-cont? b2)
+                              (and (utf8-cont? b3)
+                                   (cond
+                                     [(= b0 #xF0) (and (>= b1 #x90) (<= b1 #xBF))]
+                                     [(= b0 #xF4) (and (>= b1 #x80) (<= b1 #x8F))]
+                                     [else (utf8-cont? b1)])))
+                         (valid-utf8?/loop src (+ i 4) len)
+                         #f))))
+               #f)]
+          [else #f]))))
+
+(define (valid-utf8? [src : Bytes]) : Boolean
+  (valid-utf8?/loop src 0 (bytes-length src)))
+
+(define (parse-in-memory-module [path : Bytes] [src : Bytes]) : (Either Bytes Module)
+  (cond
+    [(not (valid-utf8? path))
+     (left #"Errors parsing module:\n\nInvalid UTF-8 byte sequence in path\n")]
+    [(not (valid-utf8? src))
+     (left #"Errors parsing module:\n\nInvalid UTF-8 byte sequence in source\n")]
+    [else
+     (case (parse-sexps (sourced-bytes (source-file path) src))
+       [(left (sexp-error msg span))
+        (left (format-parse-error msg span))]
+       [(right sexps)
+        (case (parse-module sexps)
+          [(left (source-parse-error msg span))
+           (left (format-parse-error msg span))]
+          [(right m)
+           (right m)])])]))
+
+(define (parse-lib-modules [libs : (List LibSource)] [acc : (List Module)])
+  : (Either Bytes (List Module))
+  (case libs
+    [(empty) (right (reverse acc))]
+    [(cons (lib-source path src) rest)
+     (if (not (valid-utf8? path))
+         (left #"Error parsing library: invalid UTF-8 byte sequence in path\n")
+         (case (parse-in-memory-module path src)
+           [(left err)
+            (left (bytes-append (varargs list #"Error parsing library " path #":\n" err)))]
+           [(right m)
+            (parse-lib-modules rest (cons m acc))]))]))
+
+(define (compile-libs->intermediate
+          [libs : (List Module)]
+          [sigs : (IndexedSet ModuleSignature ModName)]
+          [acc : (List i:Module)])
+  : (Either Bytes (Tuple2 (List i:Module) (IndexedSet ModuleSignature ModName)))
+  (case libs
+    [(empty) (right (tuple2 (reverse acc) sigs))]
+    [(cons lib rest)
+     (case (compile-module->intermediate lib sigs)
+       [(left err) (left (module-compilation-error->bytes err))]
+       [(right imod)
+        (compile-libs->intermediate
+          rest
+          (indexed-set-add sigs (module->module-signature imod))
+          (cons imod acc))])]))
+
+(define (find-exported-value [exports : (List i:ValueExport)] [target : Bytes]) : (Maybe i:ValueExport)
+  (case exports
+    [(empty) (nothing)]
+    [(cons exp rest)
+     (case exp
+       [(i:value-export name _ _)
+        (if (bytes=? name target)
+            (just exp)
+            (find-exported-value rest target))])]))
+
+(define (expected-main-type) : Type
+  (fun4-type (bytes-type) (file-descriptor-type) (file-descriptor-type) (file-descriptor-type) (int-type)))
+
+(define (format-import-items [items : (List Import)]) : (JoinList Bytes)
+  (join-bytes-jl
+    (map
+      (lambda ([imp : Import]) : (JoinList Bytes)
+        (let ([exp-name (identifier-name (import-exported-name imp))])
+          (let ([loc-name (identifier-name (import-local-name imp))])
+            (if (bytes=? exp-name loc-name)
+                (single-jl exp-name)
+                (varargs append-jl* (single-jl exp-name) (single-jl #" as ") (single-jl loc-name))))))
+      items)
+    #", "))
+
+(define (format-partial-clause [label : Bytes] [items : (List Import)]) : (JoinList Bytes)
+  (case items
+    [(empty) (empty-jl)]
+    [_
+     (varargs append-jl*
+       (single-jl #" ")
+       (single-jl label)
+       (single-jl #": [")
+       (format-import-items items)
+       (single-jl #"]"))]))
+
+(define (format-s-imports [imps : (List Imports)]) : Bytes
+  (bytes-append
+    (jl->list
+      (join-bytes-jl
+        (map
+          (lambda ([imp : Imports]) : (JoinList Bytes)
+            (case imp
+              [(full-imports (source-span-annotated m _))
+               (single-jl (mod-name->bytes m))]
+              [(partial-imports (source-span-annotated m _) types values patterns statics)
+               (varargs append-jl*
+                 (single-jl (mod-name->bytes m))
+                 (format-partial-clause #"types" types)
+                 (format-partial-clause #"values" values)
+                 (format-partial-clause #"patterns" patterns)
+                 (format-partial-clause #"statics" statics))]))
+          imps)
+        #"\n"))))
+
+(define (format-s-export-group [kind : Bytes] [items : (List Export)]) : (List (JoinList Bytes))
+  (map
+    (lambda ([e : Export]) : (JoinList Bytes)
+      (varargs append-jl* (single-jl kind) (single-jl #" ") (single-jl (identifier-name (export-exported-name e)))))
+    items))
+
+(define (format-s-exports [exps : Exports]) : Bytes
+  (match-define (exports types values patterns statics) exps)
+  (bytes-append
+    (jl->list
+      (join-bytes-jl
+        (append
+          (format-s-export-group #"type" types)
+          (append
+            (format-s-export-group #"value" values)
+            (append
+              (format-s-export-group #"pattern" patterns)
+              (format-s-export-group #"static" statics))))
+        #"\n"))))
+
+(define (format-i-exports [exps : i:Exports]) : Bytes
+  (bytes-append
+    (jl->list
+      (join-bytes-jl
+        (append
+          (map
+            (lambda ([e : i:TypeExport]) : (JoinList Bytes)
+              (case e
+                [(i:type-export name ty)
+                 (varargs append-jl*
+                   (single-jl #"type ")
+                   (single-jl name)
+                   (single-jl #" : ")
+                   (single-jl (print-type ty)))]))
+            (i:exports-types exps))
+          (append
+            (map
+              (lambda ([e : i:ValueExport]) : (JoinList Bytes)
+                (case e
+                  [(i:value-export name _ ty)
+                   (varargs append-jl*
+                     (single-jl #"value ")
+                     (single-jl name)
+                     (single-jl #" : ")
+                     (single-jl (print-type ty)))]))
+              (i:exports-values exps))
+            (append
+              (map
+                (lambda ([e : i:PatternExport]) : (JoinList Bytes)
+                  (case e
+                    [(i:pattern-export name _)
+                     (varargs append-jl* (single-jl #"pattern ") (single-jl name))]))
+                (i:exports-patterns exps))
+              (map
+                (lambda ([e : i:StaticExport]) : (JoinList Bytes)
+                  (case e
+                    [(i:varargs-export name _ _ _ _ _)
+                     (varargs append-jl* (single-jl #"static ") (single-jl name))]))
+                (i:exports-statics exps)))))
+        #"\n"))))
+
+(define (compile-parsed-user-module
+          [libs : (List LibSource)]
+          [user-mod : Module]
+          [mod-name : Bytes]
+          [s-imps : Bytes]
+          [s-exps : Bytes]) : CompileResponse
+  (case (parse-lib-modules libs (empty))
+    [(left lib-parse-err)
+     (compile-response #f mod-name s-imps s-exps #"" lib-parse-err #"")]
+    [(right lib-mods)
+     (match-define init-sigs
+       (indexed-set-add
+         (make-indexed-set module-signature-name mod-name-cmp)
+         (prim-signature)))
+     (case (compile-libs->intermediate lib-mods init-sigs (empty))
+       [(left lib-comp-err)
+        (compile-response #f mod-name s-imps s-exps #"" lib-comp-err #"")]
+       [(right (tuple2 lib-imods sigs))
+        (case (compile-module->intermediate user-mod sigs)
+          [(left comp-err)
+           (compile-response
+             #f
+             mod-name
+             s-imps
+             s-exps
+             #""
+             (module-compilation-error->bytes comp-err)
+             #"")]
+          [(right user-imod)
+           (match-define i-exps (format-i-exports (i:module-exports user-imod)))
+           (match-define ir-text (format-ir user-imod))
+           (case (find-exported-value (i:exports-values (i:module-exports user-imod)) #"main")
+             [(nothing)
+              (compile-response
+                #f
+                mod-name
+                s-imps
+                i-exps
+                ir-text
+                (bytes-append
+                  (varargs list #"Main function not found in module: " mod-name))
+                #"")]
+             [(just (i:value-export _ _ main-type))
+              (if (type=? main-type (expected-main-type))
+                  (let ([wasm-bytes
+                          (compile-intermediate-modules->wasm-bytes
+                            (append lib-imods (varargs list user-imod))
+                            (i:module-name user-imod)
+                            #"main")])
+                    (compile-response #t mod-name s-imps i-exps ir-text #"" wasm-bytes))
+                  (compile-response
+                    #f
+                    mod-name
+                    s-imps
+                    i-exps
+                    ir-text
+                    (bytes-append
+                      (varargs list
+                        #"Invalid main signature in module "
+                        mod-name
+                        #": expected (Bytes InputPort OutputPort OutputPort -> Int), got "
+                        (print-type main-type)))
+                    #""))])])])]))
+
+(define (compile-request->response [req : CompileRequest]) : CompileResponse
+  (match-define (compile-request libs user-src) req)
+  (case (parse-in-memory-module #"user.yaspl" user-src)
+    [(left parse-err)
+     (compile-response #f #"" #"" #"" #"" parse-err #"")]
+    [(right user-mod)
+     (compile-parsed-user-module
+       libs
+       user-mod
+       (mod-name->bytes (module-name* user-mod))
+       (format-s-imports (module-imports user-mod))
+       (format-s-exports (module-exports user-mod)))]))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (let ([input (read-all-bytes stdin)])
+    (case (decode-request input)
+      [(left err)
+       (begin
+         (write-line err stderr)
+         1)]
+      [(right req)
+       (let ([resp (compile-request->response req)])
+         (begin
+           (write-all-bytes (encode-response resp) stdout)
+           0))])))

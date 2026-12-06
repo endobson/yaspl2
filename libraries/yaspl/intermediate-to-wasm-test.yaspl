@@ -1,0 +1,573 @@
+#:module (yaspl intermediate-to-wasm-test)
+#:import {
+  (bytes)
+  (data lifted-primitives)
+  (dict)
+  (intermediate-expression)
+  (intermediate-language)
+  (io)
+  (list)
+  (maybe)
+  (module-name)
+  (prim)
+  (prim-names)
+  (prim-types)
+  (top-level-name)
+  (variant-info)
+  (yaspl intermediate-to-wasm)
+  (yaspl math-operations)
+  (yaspl var)
+  (yunit)
+}
+(export
+  (#:values main))
+(types)
+
+(define (test-mod) : ModName
+  (mod-name (varargs list #"test")))
+
+(define (tname [s : Bytes]) : TopLevelName
+  (top-level-name (test-mod) s))
+
+(define (v [s : Bytes] [n : Int]) : Var
+  (var s (var-number n)))
+
+(define (empty-mod-exports) : Exports
+  (exports (empty) (empty) (empty) (empty)))
+
+(define (make-test-module
+          [defs : (List FunctionDefinition)]
+          [consts : (List ConstantDefinition)]) : Module
+  (module
+    (test-mod)
+    (empty-imports)
+    (empty-mod-exports)
+    defs
+    consts
+    (make-dict top-level-name-cmp)))
+
+;; 1. Arithmetic, comparisons, booleans, if, begin, let, no-op-cast
+(define (arith-test-module) : Module
+  (match-define x (v #"x" 0))
+  (match-define y (v #"y" 1))
+  (match-define args-v (v #"args" 2))
+  (match-define in-v (v #"in" 3))
+  (match-define out-v (v #"out" 4))
+  (match-define err-v (v #"err" 5))
+  (match-define body
+    (let-expr x
+      (prim-numeric-bin-op (add-op) (int-literal 10) (int-literal 20))
+      (let-expr y
+        (prim-numeric-bin-op (mult-op)
+          (prim-numeric-bin-op (sub-op) (local-var-expr x) (int-literal 5))
+          (int-literal 2))
+        (begin-expr
+          (varargs list
+            (no-op-cast-op (int-type) (u64-type) (local-var-expr y)))
+          (if-expr
+            (prim-logical-bin-op (and-op)
+              (prim-comparison-bin-op (equal-op) (local-var-expr y) (int-literal 50))
+              (prim-logical-unary-op (not-op)
+                (prim-comparison-bin-op (less-than-op) (local-var-expr y) (int-literal 10))))
+            (prim-numeric-bin-op (add-op)
+              (prim-numeric-bin-op (quotient-op) (local-var-expr y) (int-literal 3))
+              (prim-numeric-bin-op (remainder-op) (local-var-expr y) (int-literal 3)))
+            (int-literal 1))))))
+  (make-test-module
+    (varargs list
+      (function-definition
+        (tname #"main")
+        (void-type)
+        (varargs list args-v in-v out-v err-v)
+        (empty)
+        (var-number 6)
+        body))
+    (empty)))
+
+;; 2. join-point-expr / join-expr (normal exit and early jump from nested if)
+(define (join-test-module) : Module
+  (match-define args-v (v #"args" 0))
+  (match-define in-v (v #"in" 1))
+  (match-define out-v (v #"out" 2))
+  (match-define err-v (v #"err" 3))
+  (match-define j1 (v #"j1" 4))
+  (match-define j2 (v #"j2" 5))
+  (match-define body
+    ;; j1 escapes from nested if -> 30; j2 does not escape -> 12; total = 42
+    (prim-numeric-bin-op (add-op)
+      (join-point-expr j1
+        (int-literal 30)
+        (if-expr (boolean-literal #t)
+          (join-expr j1)
+          (int-literal 999)))
+      (join-point-expr j2
+        (int-literal 999)
+        (if-expr (boolean-literal #f)
+          (join-expr j2)
+          (int-literal 12)))))
+  (make-test-module
+    (varargs list
+      (function-definition
+        (tname #"main")
+        (void-type)
+        (varargs list args-v in-v out-v err-v)
+        (empty)
+        (var-number 6)
+        body))
+    (empty)))
+
+;; 3. Bytes: bytes-constant, make-bytes, bytes-length, bytes-ref, bytes-set!, bytes-case
+(define (bytes-test-module) : Module
+  (match-define args-v (v #"args" 0))
+  (match-define in-v (v #"in" 1))
+  (match-define out-v (v #"out" 2))
+  (match-define err-v (v #"err" 3))
+  (match-define b-v (v #"b" 4))
+  (match-define c-hi (tname #"c_hi"))
+  (match-define c-other (tname #"c_other"))
+  (match-define body
+    (let-expr b-v
+      (call-function-expr #f (prim-name #"make_bytes") (varargs list (int-literal 2)))
+      (begin-expr
+        (varargs list
+          (bytes-set!-expr (local-var-expr b-v) (int-literal 0) (int-literal 104)) ;; 'h'
+          (bytes-set!-expr (local-var-expr b-v) (int-literal 1) (int-literal 105)) ;; 'i'
+          (call-function-expr #f (prim-name #"write_bytes")
+            (varargs list (local-var-expr b-v) (local-var-expr out-v) (int-literal 0) (int-literal 2))))
+        (bytes-case-expr (local-var-expr b-v)
+          (bytes-case-clause c-other (int-literal 1))
+          (default-case-clause
+            (bytes-case-expr (local-var-expr b-v)
+              (bytes-case-clause c-hi
+                (prim-numeric-bin-op (add-op)
+                  (bytes-length-expr (local-var-expr b-v))
+                  (bytes-ref-expr (local-var-expr b-v) (int-literal 0)))) ;; 2 + 104 = 106
+              (default-case-clause (int-literal 2))))))))
+  (make-test-module
+    (varargs list
+      (function-definition
+        (tname #"main")
+        (void-type)
+        (varargs list args-v in-v out-v err-v)
+        (empty)
+        (var-number 5)
+        body))
+    (varargs list
+      (bytes-constant c-hi #"hi")
+      (bytes-constant c-other #"no"))))
+
+;; 4. ADTs: make-variant (with permuted field-indices), variant-field-ref, variant-case,
+;;         trivial-variant-constant, get-variant-*
+(define (adt-test-module) : Module
+  (match-define args-v (v #"args" 0))
+  (match-define in-v (v #"in" 1))
+  (match-define out-v (v #"out" 2))
+  (match-define err-v (v #"err" 3))
+  (match-define x-v (v #"x" 4))
+  (match-define f0-v (v #"f0" 5))
+  (match-define f1-v (v #"f1" 6))
+  (match-define n-v (v #"n" 7))
+  (match-define desc-name (tname #"pair_desc"))
+  (match-define vname-const (tname #"pair_vname"))
+  (match-define triv-const (tname #"triv_none"))
+  ;; Permuted field indices: source 0 -> runtime 1, source 1 -> runtime 0
+  (match-define indices (varargs list (lifted-int 1) (lifted-int 0)))
+  (match-define body
+    (let-expr x-v
+      (make-variant-expr
+        (variant-construction-info (u8 1) desc-name indices)
+        (varargs list (int-literal 30) (int-literal 12)))
+      (begin-expr
+        (varargs list
+          (let-expr n-v
+            (call-function-expr #f (prim-name #"get_variant_name") (varargs list (local-var-expr x-v)))
+            (call-function-expr #f (prim-name #"write_bytes")
+              (varargs list
+                (local-var-expr n-v)
+                (local-var-expr out-v)
+                (int-literal 0)
+                (bytes-length-expr (local-var-expr n-v))))))
+        (variant-case-expr (local-var-expr x-v)
+          (varargs list
+            (variant-case-clause
+              (variant-destruction-info (u8 0) (varargs list (lifted-u8 (u8 0)) (lifted-u8 (u8 1))) (empty))
+              (empty)
+              (int-literal 1))
+            (variant-case-clause
+              (variant-destruction-info (u8 1) (varargs list (lifted-u8 (u8 0)) (lifted-u8 (u8 1))) indices)
+              (varargs list f0-v f1-v)
+              (prim-numeric-bin-op (add-op)
+                (prim-numeric-bin-op (add-op) (local-var-expr f0-v) (local-var-expr f1-v))
+                (prim-numeric-bin-op (add-op)
+                  (variant-field-ref-expr
+                    (local-var-expr x-v)
+                    0
+                    (variant-destruction-info (u8 1) (empty) indices))
+                  (prim-numeric-bin-op (add-op)
+                    (call-function-expr #f (prim-name #"get_variant_star_field_count")
+                      (varargs list (global-var-expr triv-const)))
+                    (call-function-expr #f (prim-name #"get_variant_i64_field_count")
+                      (varargs list (local-var-expr x-v)))))))) ;; 30 + 12 + 30 + 1 + 2 = 75
+          (nothing)))))
+  (make-test-module
+    (varargs list
+      (function-definition
+        (tname #"main")
+        (void-type)
+        (varargs list args-v in-v out-v err-v)
+        (empty)
+        (var-number 8)
+        body))
+    (varargs list
+      (bytes-constant vname-const #"pair")
+      (variant-descriptor-constant desc-name vname-const 1 2)
+      (trivial-variant-constant triv-const desc-name (u8 0)))))
+
+;; 5. Closures: create-closure-expr (with free-vars), closure-constant, call-closure-expr
+(define (closures-test-module) : Module
+  (match-define args-v (v #"args" 0))
+  (match-define in-v (v #"in" 1))
+  (match-define out-v (v #"out" 2))
+  (match-define err-v (v #"err" 3))
+  (match-define clos-v (v #"clos" 4))
+  (match-define fv-a (v #"fv_a" 5))
+  (match-define arg-b (v #"arg_b" 6))
+  (match-define adder-fn (tname #"adder"))
+  (match-define adder-def
+    (function-definition
+      adder-fn
+      (void-type)
+      (varargs list arg-b)
+      (varargs list fv-a)
+      (var-number 7)
+      (prim-numeric-bin-op (add-op) (local-var-expr fv-a) (local-var-expr arg-b))))
+  (match-define main-def
+    (function-definition
+      (tname #"main")
+      (void-type)
+      (varargs list args-v in-v out-v err-v)
+      (empty)
+      (var-number 7)
+      (let-expr clos-v
+        (create-closure-expr adder-fn (varargs list (int-literal 10)))
+        (call-closure-expr #t
+          (global-var-expr (prim-name #"add_closure"))
+          (varargs list
+            (call-closure-expr #f (local-var-expr clos-v) (varargs list (int-literal 25)))
+            (int-literal 7)))))) ;; (10 + 25) + 7 = 42
+  (make-test-module (varargs list adder-def main-def) (empty)))
+
+;; 6. Deep tail recursion (1,000,000 iterations direct + 1,000,000 iterations indirect)
+(define (tailrec-test-module) : Module
+  (match-define args-v (v #"args" 0))
+  (match-define in-v (v #"in" 1))
+  (match-define out-v (v #"out" 2))
+  (match-define err-v (v #"err" 3))
+  (match-define n-v (v #"n" 4))
+  (match-define acc-v (v #"acc" 5))
+  (match-define self-v (v #"self" 6))
+  (match-define direct-fn (tname #"loop_direct"))
+  (match-define indirect-fn (tname #"loop_indirect"))
+  (match-define indirect-clos (tname #"loop_indirect_closure"))
+  (match-define direct-def
+    (function-definition
+      direct-fn
+      (void-type)
+      (varargs list n-v acc-v)
+      (empty)
+      (var-number 7)
+      (int-case-expr (local-var-expr n-v)
+        (int-case-clause 0 (local-var-expr acc-v))
+        (default-case-clause
+          (call-function-expr #t direct-fn
+            (varargs list
+              (prim-numeric-bin-op (sub-op) (local-var-expr n-v) (int-literal 1))
+              (prim-numeric-bin-op (add-op) (local-var-expr acc-v) (int-literal 1))))))))
+  (match-define indirect-def
+    (function-definition
+      indirect-fn
+      (void-type)
+      (varargs list self-v n-v acc-v)
+      (empty)
+      (var-number 7)
+      (int-case-expr (local-var-expr n-v)
+        (int-case-clause 0 (local-var-expr acc-v))
+        (default-case-clause
+          (call-closure-expr #t (local-var-expr self-v)
+            (varargs list
+              (local-var-expr self-v)
+              (prim-numeric-bin-op (sub-op) (local-var-expr n-v) (int-literal 1))
+              (prim-numeric-bin-op (add-op) (local-var-expr acc-v) (int-literal 1))))))))
+  (match-define main-def
+    (function-definition
+      (tname #"main")
+      (void-type)
+      (varargs list args-v in-v out-v err-v)
+      (empty)
+      (var-number 7)
+      (prim-numeric-bin-op (remainder-op)
+        (prim-numeric-bin-op (add-op)
+          (call-function-expr #f direct-fn (varargs list (int-literal 1000000) (int-literal 0)))
+          (call-closure-expr #f (global-var-expr indirect-clos)
+            (varargs list (global-var-expr indirect-clos) (int-literal 1000000) (int-literal 0))))
+        (int-literal 100)))) ;; 2000000 % 100 = 0
+  (make-test-module
+    (varargs list direct-def indirect-def main-def)
+    (varargs list (closure-constant indirect-clos indirect-fn))))
+
+;; 7. WASI I/O & args handling
+(define (wasi-io-test-module) : Module
+  (match-define args-v (v #"args" 0))
+  (match-define in-v (v #"in" 1))
+  (match-define out-v (v #"out" 2))
+  (match-define err-v (v #"err" 3))
+  (match-define msg-c (tname #"hello_msg"))
+  (match-define body
+    (begin-expr
+      (varargs list
+        (call-function-expr #f (prim-name #"write_bytes")
+          (varargs list
+            (global-var-expr msg-c)
+            (local-var-expr out-v)
+            (int-literal 0)
+            (bytes-length-expr (global-var-expr msg-c)))))
+      (if-expr
+        (prim-comparison-bin-op (greater-than-op)
+          (bytes-length-expr (local-var-expr args-v))
+          (int-literal 0))
+        (int-literal 42)
+        (int-literal 1))))
+  (make-test-module
+    (varargs list
+      (function-definition
+        (tname #"main")
+        (void-type)
+        (varargs list args-v in-v out-v err-v)
+        (empty)
+        (var-number 4)
+        body))
+    (varargs list (bytes-constant msg-c #"hello wasi\n"))))
+
+;; 8. (io) runtime primitives compilation check
+(define (io-prims-test-module) : Module
+  (match-define args-v (v #"args" 0))
+  (match-define in-v (v #"in" 1))
+  (match-define out-v (v #"out" 2))
+  (match-define err-v (v #"err" 3))
+  (match-define helper-fn (tname #"io_helper"))
+  (match-define p-v (v #"p" 4))
+  (match-define helper-def
+    (function-definition
+      helper-fn
+      (void-type)
+      (varargs list p-v)
+      (empty)
+      (var-number 5)
+      (begin-expr
+        (varargs list
+          (call-function-expr #f (prim-name #"open_input_file") (varargs list (local-var-expr p-v)))
+          (call-function-expr #f (prim-name #"open_output_file") (varargs list (local-var-expr p-v)))
+          (call-function-expr #f (prim-name #"close_port") (varargs list (int-literal 3)))
+          (call-function-expr #f (prim-name #"delete_file") (varargs list (local-var-expr p-v)))
+          (call-function-expr #f (prim-name #"make_directory") (varargs list (local-var-expr p-v))))
+        (int-literal 0))))
+  (match-define main-def
+    (function-definition
+      (tname #"main")
+      (void-type)
+      (varargs list args-v in-v out-v err-v)
+      (empty)
+      (var-number 4)
+      (int-literal 0)))
+  (make-test-module (varargs list helper-def main-def) (empty)))
+
+;; 9. call-closure-expr with 6 arguments when no FunctionDefinition has >= 6 params
+(define (call6-closure-test-module) : Module
+  (match-define args-v (v #"args" 0))
+  (match-define in-v (v #"in" 1))
+  (match-define out-v (v #"out" 2))
+  (match-define err-v (v #"err" 3))
+  (match-define body
+    (if-expr (boolean-literal #f)
+      (call-closure-expr #f (int-literal 0)
+        (varargs list
+          (int-literal 1) (int-literal 2) (int-literal 3)
+          (int-literal 4) (int-literal 5) (int-literal 6)))
+      (int-literal 42)))
+  (make-test-module
+    (varargs list
+      (function-definition
+        (tname #"main")
+        (void-type)
+        (varargs list args-v in-v out-v err-v)
+        (empty)
+        (var-number 4)
+        body))
+    (empty)))
+
+;; 10. Negative make_bytes length must trap
+(define (trap-neg-make-bytes-test-module) : Module
+  (match-define args-v (v #"args" 0))
+  (match-define in-v (v #"in" 1))
+  (match-define out-v (v #"out" 2))
+  (match-define err-v (v #"err" 3))
+  (match-define body
+    (begin-expr
+      (varargs list
+        (call-function-expr #f (prim-name #"make_bytes") (varargs list (int-literal (- 0 49)))))
+      (int-literal 0)))
+  (make-test-module
+    (varargs list
+      (function-definition
+        (tname #"main")
+        (void-type)
+        (varargs list args-v in-v out-v err-v)
+        (empty)
+        (var-number 4)
+        body))
+    (empty)))
+
+;; 11. Out-of-bounds write_bytes must trap without leaking heap
+(define (trap-oob-write-bytes-test-module) : Module
+  (match-define args-v (v #"args" 0))
+  (match-define in-v (v #"in" 1))
+  (match-define out-v (v #"out" 2))
+  (match-define err-v (v #"err" 3))
+  (match-define buf-v (v #"buf" 4))
+  (match-define body
+    (let-expr buf-v
+      (call-function-expr #f (prim-name #"make_bytes") (varargs list (int-literal 4)))
+      (call-function-expr #f (prim-name #"write_bytes")
+        (varargs list (local-var-expr buf-v) (local-var-expr out-v) (int-literal 0) (int-literal 40)))))
+  (make-test-module
+    (varargs list
+      (function-definition
+        (tname #"main")
+        (void-type)
+        (varargs list args-v in-v out-v err-v)
+        (empty)
+        (var-number 5)
+        body))
+    (empty)))
+
+;; 12. Out-of-bounds bytes-ref must trap
+(define (trap-oob-bytes-ref-test-module) : Module
+  (match-define args-v (v #"args" 0))
+  (match-define in-v (v #"in" 1))
+  (match-define out-v (v #"out" 2))
+  (match-define err-v (v #"err" 3))
+  (match-define c-abc (tname #"c_abc"))
+  (match-define body
+    (bytes-ref-expr (global-var-expr c-abc) (int-literal 5)))
+  (make-test-module
+    (varargs list
+      (function-definition
+        (tname #"main")
+        (void-type)
+        (varargs list args-v in-v out-v err-v)
+        (empty)
+        (var-number 4)
+        body))
+    (varargs list (bytes-constant c-abc #"abc"))))
+
+;; 13. Non-panicking try_read_bytes returns negative errno on bad fd and 0 on 0-len read
+(define (try-read-bytes-test-module) : Module
+  (match-define args-v (v #"args" 0))
+  (match-define in-v (v #"in" 1))
+  (match-define out-v (v #"out" 2))
+  (match-define err-v (v #"err" 3))
+  (match-define buf-v (v #"buf" 4))
+  (match-define r1-v (v #"r1" 5))
+  (match-define r2-v (v #"r2" 6))
+  (match-define body
+    (let-expr buf-v
+      (call-function-expr #f (prim-name #"make_bytes") (varargs list (int-literal 8)))
+      (let-expr r1-v
+        (call-function-expr #f (prim-name #"try_read_bytes")
+          (varargs list (local-var-expr buf-v) (int-literal 99) (int-literal 0) (int-literal 4)))
+        (let-expr r2-v
+          (call-function-expr #f (prim-name #"try_read_bytes")
+            (varargs list (local-var-expr buf-v) (local-var-expr in-v) (int-literal 0) (int-literal 0)))
+          (if-expr (prim-comparison-bin-op (less-than-op) (local-var-expr r1-v) (int-literal 0))
+            (if-expr (prim-comparison-bin-op (equal-op) (local-var-expr r2-v) (int-literal 0))
+              (int-literal 0)
+              (int-literal 2))
+            (int-literal 1))))))
+  (make-test-module
+    (varargs list
+      (function-definition
+        (tname #"main")
+        (void-type)
+        (varargs list args-v in-v out-v err-v)
+        (empty)
+        (var-number 7)
+        body))
+    (empty)))
+
+(define (compile-case-bytes [name : Bytes]) : (Maybe Bytes)
+  (cond
+    [(bytes=? name #"arith")
+     (just (compile-intermediate-modules->wasm-bytes (varargs list (arith-test-module)) (test-mod) #"main"))]
+    [(bytes=? name #"join")
+     (just (compile-intermediate-modules->wasm-bytes (varargs list (join-test-module)) (test-mod) #"main"))]
+    [(bytes=? name #"bytes")
+     (just (compile-intermediate-modules->wasm-bytes (varargs list (bytes-test-module)) (test-mod) #"main"))]
+    [(bytes=? name #"adt")
+     (just (compile-intermediate-modules->wasm-bytes (varargs list (adt-test-module)) (test-mod) #"main"))]
+    [(bytes=? name #"closures")
+     (just (compile-intermediate-modules->wasm-bytes (varargs list (closures-test-module)) (test-mod) #"main"))]
+    [(bytes=? name #"tailrec")
+     (just (compile-intermediate-modules->wasm-bytes (varargs list (tailrec-test-module)) (test-mod) #"main"))]
+    [(bytes=? name #"wasi_io")
+     (just (compile-intermediate-modules->wasm-bytes (varargs list (wasi-io-test-module)) (test-mod) #"main"))]
+    [(bytes=? name #"io_prims")
+     (just (compile-intermediate-modules->wasm-bytes (varargs list (io-prims-test-module)) (test-mod) #"main"))]
+    [(bytes=? name #"call6")
+     (just (compile-intermediate-modules->wasm-bytes (varargs list (call6-closure-test-module)) (test-mod) #"main"))]
+    [(bytes=? name #"trap_neg_make_bytes")
+     (just (compile-intermediate-modules->wasm-bytes (varargs list (trap-neg-make-bytes-test-module)) (test-mod) #"main"))]
+    [(bytes=? name #"trap_oob_write_bytes")
+     (just (compile-intermediate-modules->wasm-bytes (varargs list (trap-oob-write-bytes-test-module)) (test-mod) #"main"))]
+    [(bytes=? name #"trap_oob_bytes_ref")
+     (just (compile-intermediate-modules->wasm-bytes (varargs list (trap-oob-bytes-ref-test-module)) (test-mod) #"main"))]
+    [(bytes=? name #"try_read_bytes")
+     (just (compile-intermediate-modules->wasm-bytes (varargs list (try-read-bytes-test-module)) (test-mod) #"main"))]
+    [else (nothing)]))
+
+(define (check-wasm-header [name : Bytes]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (compile-case-bytes name)
+      [(nothing) (just (failure #"Unknown test case"))]
+      [(just bs)
+       (if (< (bytes-length bs) 8)
+           (just (failure #"Wasm output too short"))
+           (expect-equal/bytes (subbytes bs 0 8) #"\x00asm\x01\x00\x00\x00"))])))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (case (args->list args)
+    [(cons _ (cons case-name _))
+     (case (compile-case-bytes case-name)
+       [(nothing)
+        (begin
+          (write-all-bytes #"Unknown case\n" stderr)
+          1)]
+       [(just wasm-bytes)
+        (begin
+          (write-all-bytes wasm-bytes stdout)
+          0)])]
+    [_
+     (yunit/main stderr
+       (varargs list
+         (test-case #"compile arith" (check-wasm-header #"arith"))
+         (test-case #"compile join" (check-wasm-header #"join"))
+         (test-case #"compile bytes" (check-wasm-header #"bytes"))
+         (test-case #"compile adt" (check-wasm-header #"adt"))
+         (test-case #"compile closures" (check-wasm-header #"closures"))
+         (test-case #"compile tailrec" (check-wasm-header #"tailrec"))
+         (test-case #"compile wasi_io" (check-wasm-header #"wasi_io"))
+         (test-case #"compile io_prims" (check-wasm-header #"io_prims"))
+         (test-case #"compile call6" (check-wasm-header #"call6"))
+         (test-case #"compile trap_neg_make_bytes" (check-wasm-header #"trap_neg_make_bytes"))
+         (test-case #"compile trap_oob_write_bytes" (check-wasm-header #"trap_oob_write_bytes"))
+         (test-case #"compile trap_oob_bytes_ref" (check-wasm-header #"trap_oob_bytes_ref"))
+         (test-case #"compile try_read_bytes" (check-wasm-header #"try_read_bytes"))))]))
