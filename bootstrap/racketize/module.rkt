@@ -2,14 +2,12 @@
 
 (require
   "pattern.rkt"
-  "../machine-structs.rkt"
   "../parser-structs.rkt"
   "../signature-structs.rkt"
   "../utils.rkt"
   racket/list
   racket/match
-  racket/runtime-path
-  racket/syntax)
+  racket/runtime-path)
 
 (provide
   racketize-module
@@ -34,159 +32,172 @@
   (hash-ref (environment-statics env) var f))
 
 
-(define (racketize-module module signatures)
-  ;;mapping to identifiers
-  (define local-env (make-hash))
-  (define local-pattern-env (make-hash))
-  ;;mapping to varargs-bindings
-  (define local-static-env (make-hash))
+(define (racketize-module module signatures #:submodule-ref? [submodule-ref? #f])
+  (parameterize ([current-fresh-id-counter (box 0)])
+    ;;mapping to identifiers
+    (define local-env (make-hash))
+    (define local-pattern-env (make-hash))
+    ;;mapping to varargs-bindings
+    (define local-static-env (make-hash))
 
-  ;; TODO actually support more complicated pattern bindings
-  (for ([imports (in-list (module&-imports module))])
-    (match imports
-      [(partial-imports& mod-name _ _ patterns _)
-       (for ([import (in-list patterns)])
-         (hash-set! local-pattern-env (import&-local-name import)
-                    (import&-exported-name import)))]
-      [(full-imports& mod-name)
-       (match (hash-ref signatures mod-name)
-         [(module-signature _ _ _ patterns _)
-          (for ([export (in-hash-keys patterns)])
-            (hash-set! local-pattern-env export export))])]))
-  ;; Import forms use no lexical context as it is much faster.
-  (define (null-context v) (datum->syntax #f v))
-  (define (quoted-mod-name mod-name)
-    (null-context `(,#'quote ,(mod-name->racket-mod-name mod-name))))
-  (define module-import-forms
-    (for/list ([imports (in-list (module&-imports module))])
+    ;; TODO actually support more complicated pattern bindings
+    (for ([imports (in-list (module&-imports module))])
       (match imports
-        [(partial-imports& mod-name _ values _ _)
-         #`(only-in #,(quoted-mod-name mod-name)
-             #,@(for/list ([import (in-list values)])
-                  (define id (generate-temporary (import&-local-name import)))
-                  (hash-set! local-env (import&-local-name import) id)
-                  `[,(null-context (import&-exported-name import)) ,id]))]
+        [(partial-imports& mod-name _ _ patterns _)
+         (for ([import (in-list patterns)])
+           (hash-set! local-pattern-env (import&-local-name import)
+                      (import&-exported-name import)))]
         [(full-imports& mod-name)
-         #`(only-in #,(quoted-mod-name mod-name)
-             #,@(match (hash-ref signatures mod-name)
-                  [(module-signature _ values _ _ _)
-                   (for/list ([export (in-hash-keys values)])
-                     (define id (generate-temporary export))
-                     (hash-set! local-env export id)
-                     `[,(null-context export) ,id])]))])))
-  (define static-import-forms
-    (append*
+         (match (hash-ref signatures mod-name)
+           [(module-signature _ _ _ patterns _)
+            (for ([export (in-hash-keys patterns)])
+              (hash-set! local-pattern-env export export))])]))
+    ;; Import forms use no lexical context as it is much faster.
+    (define (null-context v) (datum->syntax #f v))
+    (define (quoted-mod-name mod-name)
+      (define rkt-name (mod-name->racket-mod-name mod-name))
+      (if submodule-ref?
+          (null-context `(submod ".." ,rkt-name))
+          (null-context `(,#'quote ,rkt-name))))
+    (define module-import-forms
       (for/list ([imports (in-list (module&-imports module))])
-        (define static-names
-          (match imports
-            [(partial-imports& mod-name _ _ _ statics) statics]
-            [(full-imports& mod-name)
-             (match (hash-ref signatures mod-name)
-               [(module-signature _ _ _ _ statics)
-                (for/list ([export (in-hash-keys statics)])
-                  (import& export export))])]))
-
-        (define mod-name (imports&-module-name imports))
-        (append*
-          (for/list ([import static-names])
-            (match (hash-ref (module-signature-statics (hash-ref signatures mod-name))
-                             (import&-exported-name import))
-              [(varargs-signature _ _ _ cons-mod cons-name empty-mod empty-name)
-               (define cons-id (generate-temporary cons-name))
-               (define empty-id (generate-temporary empty-name))
-               (hash-set! local-static-env (import&-local-name import)
-                          (varargs-bindings cons-id empty-id))
-               (list
-                 #`(only-in #,(quoted-mod-name cons-mod)
-                     [#,(null-context cons-name) #,cons-id])
-                 #`(only-in #,(quoted-mod-name empty-mod)
-                     [#,(null-context empty-name) #,empty-id]))]))))))
-
-  (define variant-defs
-    (append*
+        (match imports
+          [(partial-imports& mod-name _ values _ _)
+           #`(only-in #,(quoted-mod-name mod-name)
+               #,@(for/list ([import (in-list values)])
+                    (define id (fresh-id (import&-local-name import)))
+                    (hash-set! local-env (import&-local-name import) id)
+                    `[,(null-context (import&-exported-name import)) ,id]))]
+          [(full-imports& mod-name)
+           #`(only-in #,(quoted-mod-name mod-name)
+               #,@(match (hash-ref signatures mod-name)
+                    [(module-signature _ values _ _ _)
+                     (for/list ([export (in-list (sort (hash-keys values) symbol<?))])
+                       (define id (fresh-id export))
+                       (hash-set! local-env export id)
+                       `[,(null-context export) ,id])]))])))
+    (define static-import-forms
       (append*
-        (for/list ([type (in-list (module&-types module))])
-          (for/list ([variant (in-list (define-type&-variants type))])
-            (define variant-name (variant&-name variant))
-            (define constructor-id (generate-temporary variant-name))
-            (hash-set! local-env variant-name constructor-id)
-            (hash-set! local-pattern-env variant-name variant-name)
+        (for/list ([imports (in-list (module&-imports module))])
+          (define static-names
+            (match imports
+              [(partial-imports& mod-name _ _ _ statics) statics]
+              [(full-imports& mod-name)
+               (match (hash-ref signatures mod-name)
+                 [(module-signature _ _ _ _ statics)
+                  (for/list ([export (in-list (sort (hash-keys statics) symbol<?))])
+                    (import& export export))])]))
 
-            (cons
-              (with-syntax ([vs (generate-temporaries (variant&-fields variant))])
-                (if (zero? (length (syntax->list #'vs)))
+          (define mod-name (imports&-module-name imports))
+          (append*
+            (for/list ([import static-names])
+              (match (hash-ref (module-signature-statics (hash-ref signatures mod-name))
+                               (import&-exported-name import))
+                [(varargs-signature _ _ _ cons-mod cons-name empty-mod empty-name)
+                 (define cons-id (fresh-id cons-name))
+                 (define empty-id (fresh-id empty-name))
+                 (hash-set! local-static-env (import&-local-name import)
+                            (varargs-bindings cons-id empty-id))
+                 (list
+                   #`(only-in #,(quoted-mod-name cons-mod)
+                       [#,(null-context cons-name) #,cons-id])
+                   #`(only-in #,(quoted-mod-name empty-mod)
+                       [#,(null-context empty-name) #,empty-id]))]))))))
+
+    (define variant-defs
+      (append*
+        (append*
+          (for/list ([type (in-list (module&-types module))])
+            (for/list ([variant (in-list (define-type&-variants type))])
+              (define variant-name (variant&-name variant))
+              (define constructor-id (fresh-id variant-name))
+              (hash-set! local-env variant-name constructor-id)
+              (hash-set! local-pattern-env variant-name variant-name)
+
+              (define vs
+                (for/list ([f (in-list (variant&-fields variant))])
+                  (fresh-id (variant-field&-name f))))
+              (cons
+                (if (null? vs)
                     #`(define #,constructor-id
-                        (let ([v (variant-val '#,variant-name (vector))])
+                        (let ([v (vector-immutable '#,variant-name)])
                           (lambda () v)))
-                    #`(define (#,constructor-id . vs)
-                        (variant-val '#,variant-name (vector . vs)))))
-              (for/list ([field (variant&-fields variant)] [index (in-naturals)])
-                (define field-name (variant-field&-name field))
-                (define field-id (generate-temporary field-name))
-                (hash-set! local-env
-                  (string->symbol (format "~a-~a" variant-name field-name))
-                  field-id)
-                #`(define (#,field-id v)
-                    (vector-ref (variant-val-fields v) #,index)))))))))
+                    #`(define (#,constructor-id #,@vs)
+                        (vector-immutable '#,variant-name #,@vs)))
+                (for/list ([field (variant&-fields variant)] [index (in-naturals)])
+                  (define field-name (variant-field&-name field))
+                  (define field-id (fresh-id field-name))
+                  (hash-set! local-env
+                    (string->symbol (format "~a-~a" variant-name field-name))
+                    field-id)
+                  #`(define (#,field-id v)
+                      (vector-ref v #,(add1 index))))))))))
 
+    (define sorted-def-names
+      (sort (hash-keys (module&-definitions module)) symbol<?))
 
-  (for ([(name _) (in-hash (module&-definitions module))])
-    (define temporary (generate-temporary name))
-    (hash-set! local-env name temporary))
+    (for ([name (in-list sorted-def-names)])
+      (define temporary (fresh-id name))
+      (hash-set! local-env name temporary))
 
-  (for ([(name def) (in-hash (module&-static-defs module))])
-    (hash-set!
-      local-static-env
-      name
-      (match def
-        [(varargs-definition& _ _ _ cons-sym empty-sym)
-         (varargs-bindings
-           (hash-ref local-env cons-sym)
-           (hash-ref local-env empty-sym))])))
-
-  (define function-defs
-    (let ()
-      (define immutable-local-env (hash-copy/immutable local-env))
-      (define immutable-local-pattern-env (hash-copy/immutable local-pattern-env))
-      (define immutable-local-static-env (hash-copy/immutable local-static-env))
-      (for/list ([(name def) (in-hash (module&-definitions module))])
+    (for ([(name def) (in-hash (module&-static-defs module))])
+      (hash-set!
+        local-static-env
+        name
         (match def
-          [(definition& _ args (block& defs body))
-           (define temporaries (generate-temporaries args))
-           (define (add-name stx)
-             (syntax-property stx 'inferred-name name))
-           #`(define #,(hash-ref local-env name)
-               (#%expression
-                 #,(add-name
-                     #`(lambda (#,@temporaries)
-                         #,(racketize-block
-                             (environment
-                               immutable-local-pattern-env
-                               (for/fold ([env immutable-local-env])
-                                         ([a (in-list args)] [t (in-list temporaries)])
-                                 (hash-set env a t))
-                               immutable-local-static-env)
-                             defs
-                             body)))))]))))
+          [(varargs-definition& _ _ _ cons-sym empty-sym)
+           (varargs-bindings
+             (hash-ref local-env cons-sym)
+             (hash-ref local-env empty-sym))])))
 
-  (define racket-mod-name (mod-name->racket-mod-name (module&-name module)))
-  (define racket-module
-    #`(module #,racket-mod-name racket/base
-        (require
-          ;; Ensure that the machine-structs module is instantiated.
-          (only-in (file #,(path->string machine-structs-path)))
-          #,@module-import-forms
-          #,@static-import-forms)
+    (define function-defs
+      (let ()
+        (define immutable-local-env (hash-copy/immutable local-env))
+        (define immutable-local-pattern-env (hash-copy/immutable local-pattern-env))
+        (define immutable-local-static-env (hash-copy/immutable local-static-env))
+        (for/list ([name (in-list sorted-def-names)])
+          (match (hash-ref (module&-definitions module) name)
+            [(definition& _ args (block& defs body))
+             (define temporaries (fresh-ids args))
+             (define (add-name stx)
+               (syntax-property stx 'inferred-name name))
+             (define env
+               (environment
+                 immutable-local-pattern-env
+                 (for/fold ([env immutable-local-env])
+                           ([a (in-list args)] [t (in-list temporaries)])
+                   (hash-set env a t))
+                 immutable-local-static-env))
+             (if submodule-ref?
+                 #`(define #,(hash-ref local-env name)
+                     (lambda (#,@temporaries)
+                       #,(racketize-block env defs body)))
+                 #`(define #,(hash-ref local-env name)
+                     (#%expression
+                       #,(add-name
+                           #`(lambda (#,@temporaries)
+                               #,(racketize-block env defs body))))))]))))
 
-        #,@variant-defs
-        #,@function-defs
+    (define racket-mod-name (mod-name->racket-mod-name (module&-name module)))
+    (define racket-module
+      #`(module #,racket-mod-name racket/base
+          (require
+            #,@(if submodule-ref?
+                   empty
+                   ;; Ensure that the machine-structs module is instantiated.
+                   (list #`(only-in (file #,(path->string machine-structs-path)))))
+            #,@module-import-forms
+            #,@static-import-forms)
 
-        (provide
-          (rename-out
-            #,@(for/list ([export (in-list (exports&-values (module&-exports module)))])
-                 (match-define (export& in-name out-name) export)
-                 `[,(hash-ref local-env in-name) ,out-name])))))
-  racket-module)
+          #,@variant-defs
+          #,@function-defs
+
+          (provide
+            (rename-out
+              #,@(for/list ([export (in-list (exports&-values (module&-exports module)))])
+                   (match-define (export& in-name out-name) export)
+                   `[,(hash-ref local-env in-name) ,out-name])))))
+    racket-module))
 
 (define (racketize-block env defs body)
   (match defs
@@ -194,14 +205,19 @@
      (racketize-expr env body)]
     [(cons (match-def& pattern type expr) defs)
      (define vars (pattern-variables pattern))
-     (define body-vars (generate-temporaries vars))
+     (define body-vars (fresh-ids vars))
      (define body-env
        (for/fold ([env env]) ([var (in-list vars)] [id (in-list body-vars)])
          (environment-set/value env var id)))
-     #`(let ([val #,(racketize-expr env expr)]
-             [succ (lambda (#,@body-vars) #,(racketize-block body-env defs body))])
-         (#,(racketize-pattern pattern (environment-patterns env) vars)
-          val succ (lambda () (error 'match))))]))
+     (define temp-env
+       (for/hash ([var (in-list vars)] [id (in-list body-vars)])
+         (values var id)))
+     (define val-id (fresh-id 'val))
+     #`(let ([#,val-id #,(racketize-expr env expr)])
+         #,(racketize-pattern-match
+             pattern (environment-patterns env) temp-env val-id
+             #'(error 'match)
+             (racketize-block body-env defs body)))]))
 
 ;; env is hash table to expressions which evaluate to the value
 (define (racketize-expr env expr)
@@ -254,32 +270,38 @@
        [(identifier? compiled-expr)
         (racketize-block (environment-set/value env name compiled-expr) defs body)]
        [else
-        (define temp (generate-temporary name))
+        (define temp (fresh-id name))
         #`(let ([#,temp #,compiled-expr])
             #,(racketize-block (environment-set/value env name temp) defs body))])]
     [(lambda& (list (list arg-names _) ...) _ (block& defs body))
-     (define ids (generate-temporaries arg-names))
+     (define ids (fresh-ids arg-names))
      (define new-env
        (for/fold ([env env]) ([name (in-list arg-names)] [id (in-list ids)])
          (environment-set/value env name id)))
 
      #`(lambda (#,@ids) #,(racketize-block new-env defs body))]
     [(case& expr clauses)
+     (define val-id (fresh-id 'val))
      (define form
        (for/fold ([form #'(error 'end-of-case)]) ([clause (in-list (reverse clauses))])
          (match-define (case-clause& pattern (block& defs expr)) clause)
          (define vars (pattern-variables pattern))
-         (define body-vars (generate-temporaries vars))
+         (define body-vars (fresh-ids vars))
          (define body-env
            (for/fold ([env env]) ([var (in-list vars)] [id (in-list body-vars)])
              (environment-set/value env var id)))
+         (define temp-env
+           (for/hash ([var (in-list vars)] [id (in-list body-vars)])
+             (values var id)))
          (define body (racketize-block body-env defs expr))
-         #`(#,(racketize-pattern pattern (environment-patterns env) vars)
-            val
-            (lambda (#,@body-vars) #,body)
-            (lambda () #,form))))
+         (if (<= (pattern-failure-count pattern) 1)
+             (racketize-pattern-match pattern (environment-patterns env) temp-env val-id form body)
+             (let ([fail-id (fresh-id 'fail)])
+               #`(let ([#,fail-id (lambda () #,form)])
+                   #,(racketize-pattern-match
+                       pattern (environment-patterns env) temp-env val-id #`(#,fail-id) body))))))
 
-     #`(let ([val #,(racketize-expr env expr)]) #,form)]))
+     #`(let ([#,val-id #,(racketize-expr env expr)]) #,form)]))
 
 (define (pattern-variables p)
   (define (recur p acc)

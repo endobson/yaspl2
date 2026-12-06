@@ -3,6 +3,7 @@ package(
 )
 
 ALL_PACKAGES = [
+    "//bootstrap",
     "//examples",
     "//examples/snake",
     "//libraries",

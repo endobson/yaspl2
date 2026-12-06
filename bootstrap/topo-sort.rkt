@@ -8,6 +8,15 @@
 
 (provide topo-sort)
 
+(define (mod-name<? a b)
+  (let loop ([xs (module-name&-v a)] [ys (module-name&-v b)])
+    (cond
+      [(and (null? xs) (null? ys)) #f]
+      [(null? xs) #t]
+      [(null? ys) #f]
+      [(eq? (car xs) (car ys)) (loop (cdr xs) (cdr ys))]
+      [else (symbol<? (car xs) (car ys))])))
+
 (define (topo-sort modules)
   (define module-hash
     (for/hash ([module (in-list modules)])
@@ -28,26 +37,30 @@
          [dest (in-set dests)])
     (set-add! (hash-ref! reverse-edges dest (λ () (mutable-set))) src))
 
-  (define empty-nodes (mutable-set))
-  (for ([(src dests) (in-hash edges)]
-        #:when (set-empty? dests))
-    (set-add! empty-nodes src))
-  (for ([mod (in-set empty-nodes)])
-    (hash-remove! edges empty-nodes))
+  (define ready
+    (sort
+      (for/list ([(src dests) (in-hash edges)]
+                 #:when (set-empty? dests))
+        src)
+      mod-name<?))
+  (for ([mod (in-list ready)])
+    (hash-remove! edges mod))
   (define order empty)
 
-  (let loop ()
-    (unless (set-empty? empty-nodes)
-      (define mod (set-first empty-nodes))
-      (set-remove! empty-nodes mod)
-      (for ([mod2 (in-set (hash-ref reverse-edges mod (set)))])
-        (define links (hash-ref edges mod2))
-        (set-remove! links mod)
-        (when (set-empty? links)
-          (set-add! empty-nodes mod2)
-          (hash-remove! edges mod2)))
+  (let loop ([ready ready])
+    (unless (null? ready)
+      (define mod (car ready))
+      (define newly-ready
+        (for/list ([mod2 (in-set (hash-ref reverse-edges mod (set)))]
+                   #:when (let ([links (hash-ref edges mod2)])
+                            (set-remove! links mod)
+                            (and (set-empty? links)
+                                 (begin (hash-remove! edges mod2) #t))))
+          mod2))
       (set! order (cons mod order))
-      (loop)))
+      (loop (if (null? newly-ready)
+                (cdr ready)
+                (sort (append newly-ready (cdr ready)) mod-name<?)))))
   (unless (= (length order) (length modules))
     (error 'topo-sort "Something went wrong: ~n~a~n~a" order (map module&-name modules)))
   (map (λ (name) (hash-ref module-hash name)) (reverse order)))

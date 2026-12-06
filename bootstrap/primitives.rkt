@@ -16,7 +16,8 @@
 
 (provide
   supported-primitives
-  primitive-module-signature)
+  primitive-module-signature
+  make-prim-module-datum)
 
 (begin-for-syntax
 
@@ -80,9 +81,9 @@
               (name:id (args:id (~datum :) types:prim-ty) ...)
               (~datum :) result-type:prim-ty #:error message:expr)
       #:with impl
-        #'#`(lambda (args ...)
-              ((#,exit-parameter)
-               (#,error-sentinal (bytes->string/utf-8 message) (current-continuation-marks))))
+        #'#'(lambda (args ...)
+              ((exit-parameter)
+               (error-sentinal (bytes->string/utf-8 message) (current-continuation-marks))))
       #:with ty #'(fun-ty (list 'type-vars ...) (list types.ty ...) result-type.ty))))
 
 (define prim-types
@@ -251,3 +252,16 @@
    (case (system-type 'os)
      [(macosx) 1]
      [(unix) 2])])
+
+(define (make-prim-module-datum machine-structs-require-spec)
+  (define prim-entries
+    (for/list ([prim-name (in-list (sort (hash-keys supported-primitives) symbol<?))])
+      (list prim-name
+            (string->symbol (format "prim:~a" prim-name))
+            (syntax->datum (hash-ref supported-primitives prim-name)))))
+  `(module prim racket/base
+     (require ,machine-structs-require-spec)
+     (provide (rename-out ,@(for/list ([entry (in-list prim-entries)])
+                              `[,(cadr entry) ,(car entry)])))
+     ,@(for/list ([entry (in-list prim-entries)])
+         `(define ,(cadr entry) ,(caddr entry)))))

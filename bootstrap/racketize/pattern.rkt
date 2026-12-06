@@ -1,22 +1,45 @@
 #lang racket/base
 
 (require
-  "../machine-structs.rkt"
   "../parser-structs.rkt"
-  racket/list
-  racket/syntax
   racket/match)
 
-(provide racketize-pattern)
+(provide
+  racketize-pattern-match
+  pattern-failure-count
+  current-fresh-id-counter
+  fresh-id
+  fresh-ids)
+
+(define current-fresh-id-counter (make-parameter (box 0)))
+
+(define (fresh-id [base 'g])
+  (define b (current-fresh-id-counter))
+  (define n (add1 (unbox b)))
+  (set-box! b n)
+  (datum->syntax #f (string->symbol (format "y~a_~a" n base))))
+
+(define (fresh-ids bases)
+  (for/list ([b (in-list bases)])
+    (fresh-id (if (symbol? b) b 'g))))
+
+(define (pattern-failure-count p)
+  (match p
+    [(bytes-pattern& _) 1]
+    [(byte-pattern& _) 1]
+    [(variable-pattern& _) 0]
+    [(ignore-pattern&) 0]
+    [(abstraction-pattern& _ pats)
+     (+ 1 (for/sum ([pat (in-list pats)]) (pattern-failure-count pat)))]))
 
 (define (convert p pat-env temp-env val fail succ)
   (match p
     [(bytes-pattern& bytes)
-     #`(if (equal? #,val #,bytes)
+     #`(if (bytes=? #,val #,bytes)
            #,succ
            #,fail)]
     [(byte-pattern& byte)
-     #`(if (equal? #,val #,byte)
+     #`(if (= #,val #,byte)
            #,succ
            #,fail)]
     [(variable-pattern& var)
@@ -26,26 +49,21 @@
     [(ignore-pattern&)
      succ]
     [(abstraction-pattern& pattern-binding pats)
-     #`(if (equal? (variant-val-variant-name #,val) '#,(hash-ref pat-env pattern-binding))
+     #`(if (eq? (vector-ref #,val 0) '#,(hash-ref pat-env pattern-binding))
            #,(for/fold ([succ succ]) ([pat (in-list pats)] [index (in-naturals)])
-               (define field-temp (generate-temporary 'field))
-               #`(let ([#,field-temp (vector-ref (variant-val-fields #,val) '#,index)])
-                   #,(convert pat pat-env temp-env field-temp fail succ)))
+               (define field-idx (add1 index))
+               (match pat
+                 [(ignore-pattern&) succ]
+                 [(variable-pattern& var)
+                  (define var-temp (hash-ref temp-env var))
+                  #`(let ([#,var-temp (vector-ref #,val #,field-idx)])
+                      #,succ)]
+                 [_
+                  (define field-temp (fresh-id 'field))
+                  #`(let ([#,field-temp (vector-ref #,val #,field-idx)])
+                      #,(convert pat pat-env temp-env field-temp fail succ))]))
            #,fail)]))
 
-;; Pattern (Hash Symbol Symbol) (Listof Symbol) -> Syntax
-;; The resulting syntax is a function that takes in a value and a success continuation and failure
-;; continuation. The success continuation should be called with the values for the patterns with the
-;; given symbols. The failure continuation takes no arguments.
-(define (racketize-pattern pat pat-env vars)
-  (define temp-env
-    (for/hash ([var (in-list vars)])
-      (values var (generate-temporary var))))
-
-  (define val (generate-temporary #'val))
-  (define success (generate-temporary #'success))
-  (define fail (generate-temporary #'fail))
-
-  #`(lambda (#,val #,success #,fail)
-      #,(convert pat pat-env temp-env val #`(#,fail)
-                 #`(#,success #,@(for/list ([v (in-list vars)]) (hash-ref temp-env v))))))
+;; Pattern (Hash Symbol Symbol) (Hash Symbol Identifier) Identifier Syntax Syntax -> Syntax
+(define (racketize-pattern-match pat pat-env temp-env val-id fail-expr succ-expr)
+  (convert pat pat-env temp-env val-id fail-expr succ-expr))

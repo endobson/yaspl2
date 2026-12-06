@@ -33,7 +33,13 @@
     (undefined-symbol-entry [name : Bytes])
     (text-symbol-entry [name : Bytes] [address : Int])
     (const-symbol-entry [name : Bytes] [address : Int])
-    (zero-data-symbol-entry [name : Bytes] [address : Int])))
+    (zero-data-symbol-entry [name : Bytes] [address : Int]))
+  (define-type SymbolTree
+    (sym-empty)
+    (sym-node [index : Int]
+              [entry : ParsedSymbolTableEntry]
+              [left : SymbolTree]
+              [right : SymbolTree])))
 
 (define (abstract-relocation->elf-relocation [r : AbstractRelocationKind])
   : ElfRelocationKind
@@ -43,27 +49,55 @@
     [(load-relocation) (elf-pc32-relocation)]
     [(address-relocation addend) (elf-64-relocation addend)]))
 
+(define (list->symbol-tree [xs : (List ParsedSymbolTableEntry)] [len : Int]) : SymbolTree
+  (match-define (tuple2 tree _) (build-symbol-tree 0 len xs))
+  tree)
+
+(define (build-symbol-tree
+          [start : Int]
+          [count : Int]
+          [xs : (List ParsedSymbolTableEntry)])
+  : (Tuple2 SymbolTree (List ParsedSymbolTableEntry))
+  (if (= count 0)
+      (tuple2 (sym-empty) xs)
+      (let ([left-count (quotient count 2)])
+        (match-define (tuple2 left rest1) (build-symbol-tree start left-count xs))
+        (case rest1
+          [(empty) (tuple2 left (empty))]
+          [(cons mid-entry rest2)
+           (let ([mid-idx (+ start left-count)])
+             (let ([right-count (- count (+ left-count 1))])
+               (match-define (tuple2 right rest3)
+                 (build-symbol-tree (+ mid-idx 1) right-count rest2))
+               (tuple2 (sym-node mid-idx mid-entry left right) rest3)))]))))
+
 (define (parse-elf [elf : ElfFile]) : (Either Bytes ParsedElf)
   (case (elf-file->all-symbols elf)
     [(left v) (left v)]
     [(right all-symbols)
-     (case (elf-file->text-section elf all-symbols)
-       [(left v) (left v)]
-       [(right text-section)
-        (case (elf-file->const-section elf all-symbols)
-          [(left v) (left v)]
-          [(right const-section)
-           (case (elf-file->zero-data-section elf all-symbols)
-             [(left v) (left v)]
-             [(right zero-data-section)
-              (right
-                (parsed-elf
-                  text-section
-                  const-section
-                  zero-data-section))])])])]))
+     (let ([num-symbols (length all-symbols)])
+       (let ([symbol-tree (list->symbol-tree all-symbols num-symbols)])
+         (case (elf-file->text-section elf all-symbols symbol-tree num-symbols)
+           [(left v) (left v)]
+           [(right text-section)
+            (case (elf-file->const-section elf all-symbols symbol-tree num-symbols)
+              [(left v) (left v)]
+              [(right const-section)
+               (case (elf-file->zero-data-section elf all-symbols)
+                 [(left v) (left v)]
+                 [(right zero-data-section)
+                  (right
+                    (parsed-elf
+                      text-section
+                      const-section
+                      zero-data-section))])])])))]))
 
 
-(define (elf-file->text-section [elf : ElfFile] [symbols : (List ParsedSymbolTableEntry)])
+(define (elf-file->text-section
+          [elf : ElfFile]
+          [symbols : (List ParsedSymbolTableEntry)]
+          [symbol-tree : SymbolTree]
+          [num-symbols : Int])
   : (Either Bytes (ProgramSection ElfRelocationKind))
   (case (elf-file->text-contents elf)
     [(left v) (left v)]
@@ -71,7 +105,7 @@
      (case (all-symbols->defined-text-symbols elf symbols)
        [(left v) (left v)]
        [(right (tuple2 text-local-symbols text-global-symbols))
-        (case (elf-file->text-relocations elf symbols)
+        (case (elf-file->text-relocations elf symbol-tree num-symbols)
           [(left v) (left v)]
           [(right text-relocations)
            (right
@@ -81,7 +115,11 @@
                text-global-symbols
                text-local-symbols))])])]))
 
-(define (elf-file->const-section [elf : ElfFile] [symbols : (List ParsedSymbolTableEntry)])
+(define (elf-file->const-section
+          [elf : ElfFile]
+          [symbols : (List ParsedSymbolTableEntry)]
+          [symbol-tree : SymbolTree]
+          [num-symbols : Int])
   : (Either Bytes (ProgramSection ElfRelocationKind))
   (case (elf-file->const-contents elf)
     [(left v) (left v)]
@@ -89,7 +127,7 @@
      (case (all-symbols->defined-const-symbols elf symbols)
        [(left v) (left v)]
        [(right (tuple2 const-local-symbols const-global-symbols))
-        (case (elf-file->const-relocations elf symbols)
+        (case (elf-file->const-relocations elf symbol-tree num-symbols)
           [(left v) (left v)]
           [(right const-relocations)
            (right
@@ -236,7 +274,39 @@
 
 
 
-(define (elf-file->text-relocations [e : ElfFile] [symbols : (List ParsedSymbolTableEntry)])
+(define (symbol-tree-ref [tree : SymbolTree] [target : Int]) : (Maybe ParsedSymbolTableEntry)
+  (case tree
+    [(sym-empty) (nothing)]
+    [(sym-node idx entry left right)
+     (cond
+       [(< target idx) (symbol-tree-ref left target)]
+       [(> target idx) (symbol-tree-ref right target)]
+       [else (just entry)])]))
+
+(define (lookup-symbol-name
+          [symbol-tree : SymbolTree]
+          [num-symbols : Int]
+          [symbol-index : Int]) : (Either Bytes Bytes)
+  (case (symbol-tree-ref symbol-tree symbol-index)
+    [(nothing)
+     (left (bytes-append (varargs list
+       #"Bad symbol index: "
+       (integer->decimal-bytes symbol-index)
+       #", list size: "
+       (integer->decimal-bytes num-symbols))))]
+    [(just parsed-entry)
+     (right
+       (case parsed-entry
+         [(section-symbol-entry name) name]
+         [(undefined-symbol-entry name) name]
+         [(text-symbol-entry name _) name]
+         [(const-symbol-entry name _) name]
+         [(zero-data-symbol-entry name _) name]))]))
+
+(define (elf-file->text-relocations
+          [e : ElfFile]
+          [symbol-tree : SymbolTree]
+          [num-symbols : Int])
   : (Either Bytes (List (Relocation ElfRelocationKind)))
   (case (find-named-section-header e #".rela.text")
     [(left #"No section for name: .rela.text")
@@ -261,25 +331,16 @@
                             #"Bad relocation value for pc32 relocation: "
                             (integer->decimal-bytes value))))]
                  [else
-                  (case (list-ref symbols symbol-index)
-                    [(nothing)
-                     (left (bytes-append (varargs list
-                       #"Bad symbol index: "
-                       (integer->decimal-bytes symbol-index)
-                       #", list size: "
-                       (integer->decimal-bytes (length symbols)))))]
-                    [(just parsed-entry)
-                     (match-define name
-                       (case parsed-entry
-                         [(section-symbol-entry name) name]
-                         [(undefined-symbol-entry name) name]
-                         [(text-symbol-entry name _) name]
-                         [(const-symbol-entry name _) name]
-                         [(zero-data-symbol-entry name _) name]))
+                  (case (lookup-symbol-name symbol-tree num-symbols symbol-index)
+                    [(left err) (left err)]
+                    [(right name)
                      (right (relocation (elf-pc32-relocation) offset name))])])]))
           relocations)])]))
 
-(define (elf-file->const-relocations [e : ElfFile] [symbols : (List ParsedSymbolTableEntry)])
+(define (elf-file->const-relocations
+          [e : ElfFile]
+          [symbol-tree : SymbolTree]
+          [num-symbols : Int])
   : (Either Bytes (List (Relocation ElfRelocationKind)))
   (case (find-named-section-header e #".rela.rodata")
     [(left #"No section for name: .rela.rodata")
@@ -300,38 +361,14 @@
                            (varargs list
                              #"Bad relocation value for pc32 relocation: "
                              (integer->decimal-bytes value))))
-                   (case (list-ref symbols symbol-index)
-                     [(nothing)
-                      (left (bytes-append (varargs list
-                        #"Bad symbol index: "
-                        (integer->decimal-bytes symbol-index)
-                        #", list size: "
-                        (integer->decimal-bytes (length symbols)))))]
-                     [(just parsed-entry)
-                      (match-define name
-                        (case parsed-entry
-                          [(section-symbol-entry name) name]
-                          [(undefined-symbol-entry name) name]
-                          [(text-symbol-entry name _) name]
-                          [(const-symbol-entry name _) name]
-                          [(zero-data-symbol-entry name _) name]))
+                   (case (lookup-symbol-name symbol-tree num-symbols symbol-index)
+                     [(left err) (left err)]
+                     [(right name)
                       (right (relocation (elf-pc32-relocation) offset name))]))]
               [(relocation-entry offset 1 symbol-index value)
-               (case (list-ref symbols symbol-index)
-                 [(nothing)
-                  (left (bytes-append (varargs list
-                    #"Bad symbol index: "
-                    (integer->decimal-bytes symbol-index)
-                    #", list size: "
-                    (integer->decimal-bytes (length symbols)))))]
-                 [(just parsed-entry)
-                  (match-define name
-                    (case parsed-entry
-                      [(section-symbol-entry name) name]
-                      [(undefined-symbol-entry name) name]
-                      [(text-symbol-entry name _) name]
-                      [(const-symbol-entry name _) name]
-                      [(zero-data-symbol-entry name _) name]))
+               (case (lookup-symbol-name symbol-tree num-symbols symbol-index)
+                 [(left err) (left err)]
+                 [(right name)
                   (right (relocation (elf-64-relocation value) offset name))])]
               [(relocation-entry _ _ _ _)
                (left #"Unknown relocation kind")]))
