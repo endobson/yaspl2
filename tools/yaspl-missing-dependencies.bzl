@@ -39,7 +39,7 @@ yaspl_missing_dependencies = aspect(
        default=Label("//prebuilt:aspect-missing-dependencies"),
        executable=True,
        allow_files=True,
-       cfg="host",
+       cfg="exec",
     ),
     "_module_index": attr.label(
        default=Label("//meta:module_index"),

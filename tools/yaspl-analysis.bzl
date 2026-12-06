@@ -30,7 +30,7 @@ yaspl_analysis = aspect(
        default=Label("//tools:aspect-analysis"),
        executable=True,
        allow_files=True,
-       cfg="host",
+       cfg="exec",
     )
   }
 )

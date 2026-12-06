@@ -210,6 +210,8 @@ exec "$NODE_BIN" "$RUNNER" "$WASM_FILE" "$@"
 
 def _link_impl(ctx):
   toolchain = ctx.toolchains["//libraries/yaspl:yaspl_toolchain"]
+  if toolchain.backend == "wasm":
+    fail("yaspl_link is only supported for native x86-64 toolchains; use yaspl_binary with --output_groups=wasm for WebAssembly")
 
   input_objects = depset(
     direct = [obj for obj in ctx.files.objects],

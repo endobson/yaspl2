@@ -44,6 +44,7 @@ oci_image(
         "instance",
     ],
     os = "linux",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     tars = [
         ":gcs-server-layer",
     ],
@@ -53,6 +54,7 @@ oci_push(
     name = "gcs-server-push",
     image = ":gcs-server-image",
     repository = "gcr.io/crucial-bloom-404/gcs-server",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 test_suite(

@@ -31,6 +31,7 @@
     {#:values
       prim-intermediate-module}}
   (prim-names)
+  (set)
   (top-level-name)
   (tuples)
   (variant-info)
@@ -67,7 +68,14 @@
     (local-env
       [vars : (Dict Var LiftedInt)]
       [join-vars : (Dict Var LiftedInt)]
-      [block-depth : Int])))
+      [block-depth : Int]))
+
+  (define-type ReachableState
+    (reachable-state
+      [funcs : (Set TopLevelName)]
+      [consts : (Set TopLevelName)]
+      [func-work : (List TopLevelName)]
+      [const-work : (List TopLevelName)])))
 
 (define (compile-intermediate-modules->wasm-bytes
           [mods : (List i:Module)]
@@ -102,17 +110,232 @@
       (append* (map intermediate-object-definitions objs))
       (top-level-name main-mod main-name))))
 
+(define (format-top-level-name [name : TopLevelName]) : Bytes
+  (case name
+    [(top-level-name mod local)
+     (bytes-append (varargs list (mod-name->bytes mod) #":" local))]))
+
+(define (constant-def-name [c : i:ConstantDefinition]) : TopLevelName
+  (case c
+    [(bytes-constant name _) name]
+    [(variant-descriptor-constant name _ _ _) name]
+    [(trivial-variant-constant name _ _) name]
+    [(closure-constant name _) name]))
+
+(define (build-func-dict
+          [funcs : (List i:FunctionDefinition)]
+          [prim-set : (Set TopLevelName)]
+          [acc : (Dict TopLevelName i:FunctionDefinition)]) : (Dict TopLevelName i:FunctionDefinition)
+  (case funcs
+    [(empty) acc]
+    [(cons f rest)
+     (match-define (function-definition name _ _ _ _ _) f)
+     (if (set-member? prim-set name)
+         (panic (bytes-append (varargs list #"Duplicate prim/function definition: "
+                                       (format-top-level-name name))))
+         (case (dict-ref acc name)
+           [(just _)
+            (panic (bytes-append (varargs list #"Duplicate function definition: "
+                                          (format-top-level-name name))))]
+           [(nothing)
+            (build-func-dict rest prim-set (dict-set acc name f))]))]))
+
+(define (build-const-dict
+          [consts : (List i:ConstantDefinition)]
+          [acc : (Dict TopLevelName i:ConstantDefinition)]) : (Dict TopLevelName i:ConstantDefinition)
+  (case consts
+    [(empty) acc]
+    [(cons c rest)
+     (match-define name (constant-def-name c))
+     (case (dict-ref acc name)
+       [(just _)
+        (panic (bytes-append (varargs list #"Duplicate constant definition: "
+                                      (format-top-level-name name))))]
+       [(nothing)
+        (build-const-dict rest (dict-set acc name c))])]))
+
+(define (mark-func-ref [name : TopLevelName] [prim-set : (Set TopLevelName)] [rs : ReachableState])
+  : ReachableState
+  (if (set-member? prim-set name)
+      rs
+      (case rs
+        [(reachable-state funcs consts fwork cwork)
+         (if (set-member? funcs name)
+             rs
+             (reachable-state (set-add funcs name) consts (cons name fwork) cwork))])))
+
+(define (mark-const-ref [name : TopLevelName] [rs : ReachableState]) : ReachableState
+  (case rs
+    [(reachable-state funcs consts fwork cwork)
+     (if (set-member? consts name)
+         rs
+         (reachable-state funcs (set-add consts name) fwork (cons name cwork)))]))
+
+(define (collect-expr-list-refs
+          [es : (List Expression)]
+          [prim-set : (Set TopLevelName)]
+          [rs : ReachableState]) : ReachableState
+  (case es
+    [(empty) rs]
+    [(cons e rest)
+     (collect-expr-list-refs rest prim-set (collect-expr-refs e prim-set rs))]))
+
+(define (collect-variant-clause-refs
+          [clauses : (List VariantCaseClause)]
+          [prim-set : (Set TopLevelName)]
+          [rs : ReachableState]) : ReachableState
+  (case clauses
+    [(empty) rs]
+    [(cons (variant-case-clause _ _ body) rest)
+     (collect-variant-clause-refs rest prim-set (collect-expr-refs body prim-set rs))]))
+
+(define (collect-expr-refs
+          [e : Expression]
+          [prim-set : (Set TopLevelName)]
+          [rs : ReachableState]) : ReachableState
+  (case e
+    [(int-literal _) rs]
+    [(boolean-literal _) rs]
+    [(local-var-expr _) rs]
+    [(global-var-expr name) (mark-const-ref name rs)]
+    [(if-expr c t el)
+     (collect-expr-refs el prim-set
+       (collect-expr-refs t prim-set
+         (collect-expr-refs c prim-set rs)))]
+    [(begin-expr exprs last-e)
+     (collect-expr-refs last-e prim-set (collect-expr-list-refs exprs prim-set rs))]
+    [(let-expr _ expr body)
+     (collect-expr-refs body prim-set (collect-expr-refs expr prim-set rs))]
+    [(join-point-expr _ expr body)
+     (collect-expr-refs body prim-set (collect-expr-refs expr prim-set rs))]
+    [(join-expr _) rs]
+    [(create-closure-expr fun-name args)
+     (collect-expr-list-refs args prim-set (mark-func-ref fun-name prim-set rs))]
+    [(call-function-expr _ fun-name args)
+     (collect-expr-list-refs args prim-set (mark-func-ref fun-name prim-set rs))]
+    [(call-closure-expr _ op args)
+     (collect-expr-list-refs args prim-set (collect-expr-refs op prim-set rs))]
+    [(make-variant-expr (variant-construction-info _ desc-name _) fields)
+     (collect-expr-list-refs fields prim-set (mark-const-ref desc-name rs))]
+    [(variant-field-ref-expr expr _ _)
+     (collect-expr-refs expr prim-set rs)]
+    [(variant-case-expr expr clauses default-clause)
+     (match-define rs1 (collect-variant-clause-refs clauses prim-set (collect-expr-refs expr prim-set rs)))
+     (case default-clause
+       [(nothing) rs1]
+       [(just (default-case-clause d)) (collect-expr-refs d prim-set rs1)])]
+    [(int-case-expr expr (int-case-clause _ body) (default-case-clause d))
+     (collect-expr-refs d prim-set
+       (collect-expr-refs body prim-set
+         (collect-expr-refs expr prim-set rs)))]
+    [(bytes-case-expr expr (bytes-case-clause cname body) (default-case-clause d))
+     (collect-expr-refs d prim-set
+       (collect-expr-refs body prim-set
+         (mark-const-ref cname
+           (collect-expr-refs expr prim-set rs))))]
+    [(bytes-length-expr b) (collect-expr-refs b prim-set rs)]
+    [(bytes-ref-expr b off)
+     (collect-expr-refs off prim-set (collect-expr-refs b prim-set rs))]
+    [(bytes-set!-expr b off val)
+     (collect-expr-refs val prim-set
+       (collect-expr-refs off prim-set
+         (collect-expr-refs b prim-set rs)))]
+    [(prim-numeric-bin-op _ l r)
+     (collect-expr-refs r prim-set (collect-expr-refs l prim-set rs))]
+    [(prim-comparison-bin-op _ l r)
+     (collect-expr-refs r prim-set (collect-expr-refs l prim-set rs))]
+    [(prim-logical-bin-op _ l r)
+     (collect-expr-refs r prim-set (collect-expr-refs l prim-set rs))]
+    [(prim-logical-unary-op _ expr) (collect-expr-refs expr prim-set rs)]
+    [(no-op-cast-op _ _ v) (collect-expr-refs v prim-set rs)]
+    [(halt-expr) rs]))
+
+(define (propagate-reachability
+          [func-dict : (Dict TopLevelName i:FunctionDefinition)]
+          [const-dict : (Dict TopLevelName i:ConstantDefinition)]
+          [prim-set : (Set TopLevelName)]
+          [rs : ReachableState]) : ReachableState
+  (case rs
+    [(reachable-state funcs consts (cons fname frest) cwork)
+     (match-define rs1 (reachable-state funcs consts frest cwork))
+     (case (dict-ref func-dict fname)
+       [(nothing) (propagate-reachability func-dict const-dict prim-set rs1)]
+       [(just (function-definition _ _ _ _ _ body))
+        (propagate-reachability func-dict const-dict prim-set
+          (collect-expr-refs body prim-set rs1))])]
+    [(reachable-state funcs consts (empty) (cons cname crest))
+     (match-define rs1 (reachable-state funcs consts (empty) crest))
+     (case (dict-ref const-dict cname)
+       [(nothing) (propagate-reachability func-dict const-dict prim-set rs1)]
+       [(just cdef)
+        (match-define next-rs
+          (case cdef
+            [(bytes-constant _ _) rs1]
+            [(variant-descriptor-constant _ vname-const _ _)
+             (mark-const-ref vname-const rs1)]
+            [(trivial-variant-constant _ desc-name _)
+             (mark-const-ref desc-name rs1)]
+            [(closure-constant _ fun-name)
+             (mark-func-ref fun-name prim-set rs1)]))
+        (propagate-reachability func-dict const-dict prim-set next-rs)])]
+    [(reachable-state _ _ (empty) (empty)) rs]))
+
 (define (compile-intermediate-parts->wasm
           [consts : (List i:ConstantDefinition)]
           [funcs : (List i:FunctionDefinition)]
           [main-top-level : TopLevelName]) : Module
   (match-define prim-mod (prim-intermediate-module))
-  (match-define all-consts
+  (match-define raw-consts
     (append (wasm-runtime-constants)
             (append (module-constants prim-mod) consts)))
-  (match-define all-user-funcs
+  (match-define raw-user-funcs
     (append (module-definitions prim-mod) funcs))
   (match-define prim-specs (wasm-runtime-prim-specs))
+
+  (match-define prim-set
+    (set-add-all
+      (make-set top-level-name-cmp)
+      (map prim-function-spec-name prim-specs)))
+  (match-define func-dict
+    (build-func-dict raw-user-funcs prim-set (make-dict top-level-name-cmp)))
+  (match-define const-dict
+    (build-const-dict raw-consts (make-dict top-level-name-cmp)))
+
+  (match-define main-closure-name
+    (case main-top-level
+      [(top-level-name m l)
+       (top-level-name m (bytes-append (varargs list l #"_closure")))]))
+
+  (match-define init-rs
+    (reachable-state
+      (make-set top-level-name-cmp)
+      (make-set top-level-name-cmp)
+      (empty)
+      (empty)))
+  (match-define init-rs
+    (mark-func-ref main-top-level prim-set init-rs))
+  (match-define init-rs
+    (mark-const-ref (bytes-variant-descriptor-name) init-rs))
+  (match-define init-rs
+    (mark-const-ref (trivial-closure-variant-descriptor-name) init-rs))
+  (match-define init-rs
+    (case (dict-ref const-dict main-closure-name)
+      [(just _) (mark-const-ref main-closure-name init-rs)]
+      [(nothing) init-rs]))
+
+  (match-define (reachable-state live-func-set live-const-set _ _)
+    (propagate-reachability func-dict const-dict prim-set init-rs))
+
+  (match-define all-consts
+    (filter
+      (lambda ([c : i:ConstantDefinition]) : Boolean
+        (set-member? live-const-set (constant-def-name c)))
+      raw-consts))
+  (match-define all-user-funcs
+    (filter
+      (lambda ([f : i:FunctionDefinition]) : Boolean
+        (case f [(function-definition name _ _ _ _ _) (set-member? live-func-set name)]))
+      raw-user-funcs))
 
   ;; 1. Static data layout starting at (static-data-start)
   (match-define (const-layout const-addrs heap-start)
@@ -160,13 +383,9 @@
   (match-define make-bytes-func-idx
     (lookup-top-level-int func-indices #"function" (prim-name #"make_bytes")))
   (match-define main-closure-addr
-    (let ([clos-name
-            (case main-top-level
-              [(top-level-name m l)
-               (top-level-name m (bytes-append (varargs list l #"_closure")))])])
-      (case (dict-ref const-addrs clos-name)
-        [(just (lifted-int addr)) addr]
-        [(nothing) 0])))
+    (case (dict-ref const-addrs main-closure-name)
+      [(just (lifted-int addr)) addr]
+      [(nothing) 0]))
 
   (match-define rt-ctx
     (runtime-build-context

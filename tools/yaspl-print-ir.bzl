@@ -30,7 +30,7 @@ yaspl_print_ir = aspect(
     "_ir_printer": attr.label(
        default=Label("//tools:ir-printer"),
        executable=True,
-       cfg="host",
+       cfg="exec",
     )
   }
 )
