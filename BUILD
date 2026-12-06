@@ -4,6 +4,7 @@ package(
 
 ALL_PACKAGES = [
     "//bootstrap",
+    "//bootstrap/racketize",
     "//examples",
     "//examples/snake",
     "//libraries",

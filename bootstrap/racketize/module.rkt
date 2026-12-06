@@ -198,10 +198,15 @@
      (define body-env
        (for/fold ([env env]) ([var (in-list vars)] [id (in-list body-vars)])
          (environment-set/value env var id)))
-     #`(let ([val #,(racketize-expr env expr)]
-             [succ (lambda (#,@body-vars) #,(racketize-block body-env defs body))])
-         (#,(racketize-pattern pattern (environment-patterns env) vars)
-          val succ (lambda () (error 'match))))]))
+     (define temp-env
+       (for/hash ([var (in-list vars)] [id (in-list body-vars)])
+         (values var id)))
+     (define val-id (generate-temporary 'val))
+     #`(let ([#,val-id #,(racketize-expr env expr)])
+         #,(racketize-pattern-match
+             pattern (environment-patterns env) temp-env val-id
+             #'(error 'match)
+             (racketize-block body-env defs body)))]))
 
 ;; env is hash table to expressions which evaluate to the value
 (define (racketize-expr env expr)
@@ -265,6 +270,7 @@
 
      #`(lambda (#,@ids) #,(racketize-block new-env defs body))]
     [(case& expr clauses)
+     (define val-id (generate-temporary 'val))
      (define form
        (for/fold ([form #'(error 'end-of-case)]) ([clause (in-list (reverse clauses))])
          (match-define (case-clause& pattern (block& defs expr)) clause)
@@ -273,13 +279,18 @@
          (define body-env
            (for/fold ([env env]) ([var (in-list vars)] [id (in-list body-vars)])
              (environment-set/value env var id)))
+         (define temp-env
+           (for/hash ([var (in-list vars)] [id (in-list body-vars)])
+             (values var id)))
          (define body (racketize-block body-env defs expr))
-         #`(#,(racketize-pattern pattern (environment-patterns env) vars)
-            val
-            (lambda (#,@body-vars) #,body)
-            (lambda () #,form))))
+         (define fail-id (generate-temporary 'fail))
+         #`(let ([#,fail-id (lambda () #,form)])
+             #,(racketize-pattern-match
+                 pattern (environment-patterns env) temp-env val-id
+                 #`(#,fail-id)
+                 body))))
 
-     #`(let ([val #,(racketize-expr env expr)]) #,form)]))
+     #`(let ([#,val-id #,(racketize-expr env expr)]) #,form)]))
 
 (define (pattern-variables p)
   (define (recur p acc)
