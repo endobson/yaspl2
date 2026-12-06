@@ -12,6 +12,7 @@ ALL_PACKAGES = [
     "//libraries/core-language/examples",
     "//libraries/data",
     "//libraries/database",
+    "//libraries/formats",
     "//libraries/os",
     "//libraries/prim-language",
     "//libraries/prim-language/examples",
@@ -30,6 +31,7 @@ ALL_PACKAGES = [
     "//tools/shell",
     "//tools/web-calculator",
     "//web-assembly",
+    "//web-assembly/e2e",
 ]
 
 test_suite(

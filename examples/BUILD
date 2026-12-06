@@ -1,4 +1,4 @@
-load("//libraries:yaspl.bzl", "yaspl_binary")
+load("//libraries:yaspl.bzl", "yaspl_binary", "yaspl_wasm_binary", "yaspl_wasm_test")
 
 package(
     default_visibility = ["//visibility:public"],
@@ -65,6 +65,47 @@ yaspl_binary(
     ],
 )
 
+yaspl_wasm_binary(
+    name = "hello-world-wasm",
+    srcs = ["hello-world.yaspl"],
+    deps = [],
+)
+
+yaspl_wasm_test(
+    name = "hello-world-wasm-test",
+    size = "small",
+    expected_stdout = "hello world\n",
+    lib = ":hello-world-wasm_mainlib",
+)
+
+yaspl_wasm_binary(
+    name = "true-wasm",
+    srcs = ["true.yaspl"],
+    deps = [],
+)
+
+yaspl_wasm_test(
+    name = "true-wasm-test",
+    size = "small",
+    expected_stdout = "",
+    lib = ":true-wasm_mainlib",
+)
+
+yaspl_wasm_binary(
+    name = "wc-wasm",
+    srcs = ["wc.yaspl"],
+    deps = [
+        "//libraries/data:numbers",
+    ],
+)
+
+yaspl_wasm_test(
+    name = "wc-wasm-test",
+    size = "small",
+    expected_stdout = "123",
+    lib = ":wc-wasm_mainlib",
+)
+
 test_suite(
     name = "package_tests",
     testonly = 0,
@@ -74,10 +115,13 @@ filegroup(
     name = "package_binaries",
     srcs = [
         ":hello-world",
+        ":hello-world-wasm",
         ":http-echo-server",
         ":thread-example",
         ":true",
+        ":true-wasm",
         ":udp-echo-server",
         ":wc",
+        ":wc-wasm",
     ],
 )
