@@ -118,6 +118,7 @@ racket_test(
     name = "compression-test_test",
     testonly = 0,
     main_module = "compression-test.rkt",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":compression-test",
     ],
@@ -131,6 +132,7 @@ core_library(
     signatures = [
         "msabi-runtime.sig",
     ],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":write_serial",
     ],
@@ -142,6 +144,7 @@ core_library(
     signatures = [
         "msabi-runtime.sig",
     ],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":efi",
         ":read_serial",
@@ -156,6 +159,7 @@ core_library(
     signatures = [
         "msabi-runtime.sig",
     ],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":scheduler",
     ],
@@ -167,6 +171,7 @@ core_library(
     signatures = [
         "msabi-runtime.sig",
     ],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [":write_serial"],
 )
 
@@ -174,6 +179,7 @@ core_library(
     name = "write_serial",
     srcs = ["write_serial.core"],
     signatures = ["msabi-runtime.sig"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 yaspl_library(

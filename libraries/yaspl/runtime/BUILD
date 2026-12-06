@@ -11,21 +11,25 @@ package(
 prim_library(
     name = "read-memory",
     srcs = ["read-memory.prim"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 prim_library(
     name = "variant-descriptor",
     srcs = ["variant-descriptor.prim"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 core_library(
     name = "fill-stack",
     srcs = ["fill-stack.core"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 core_library(
     name = "initialize-heap",
     srcs = ["initialize-heap.core"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 yaspl_test(

@@ -133,6 +133,8 @@ yaspl_test(
     data = [
         ":buffered-port-test-data",
     ],
+    # Requires open-input-file (not yet implemented in WASI runtime).
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":buffered-port",
         ":io",
