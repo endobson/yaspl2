@@ -123,7 +123,7 @@ Refresh `prebuilt/saved/` afterwards so future incremental builds pick up the up
 For fast smoke checks while iterating:
 
 ```bash
-bazel test //libraries/os:compression-test_test
+bazel test //bootstrap/... //libraries/os:compression-test_test
 bazel build //bootstrap:bootstrapper
 ```
 

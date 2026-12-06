@@ -73,7 +73,6 @@ racket_library(
         ":topo-sort",
         ":utils",
         "//bootstrap/racketize:module",
-        "//bootstrap/racketize:pattern",
     ],
 )
 
