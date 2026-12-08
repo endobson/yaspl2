@@ -119,7 +119,7 @@ yaspl_bootstrap_library(
     ],
 )
 
-yaspl_library(
+yaspl_bootstrap_library(
     name = "intermediate-object-serialization",
     srcs = ["intermediate-object-serialization.yaspl"],
     deps = [
