@@ -36,10 +36,10 @@
                  [(ignore-pattern&) succ]
                  [(variable-pattern& var)
                   (define var-temp (hash-ref temp-env var))
-                  #`(let ([#,var-temp (vector-ref (variant-val-fields #,val) '#,index)])
+                  #`(let ([#,var-temp (variant-val-field-ref #,val #,index)])
                       #,succ)]
                  [_
                   (define field-temp (generate-temporary 'field))
-                  #`(let ([#,field-temp (vector-ref (variant-val-fields #,val) '#,index)])
+                  #`(let ([#,field-temp (variant-val-field-ref #,val #,index)])
                       #,(racketize-pattern-match pat pat-env temp-env field-temp fail succ))]))
            #,fail)]))
