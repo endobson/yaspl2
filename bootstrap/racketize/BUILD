@@ -29,6 +29,7 @@ racket_library(
 racket_library(
     name = "pattern-test",
     srcs = ["pattern-test.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":pattern",
         "//bootstrap:compiler",
@@ -42,6 +43,7 @@ racket_test(
     name = "pattern-test_test",
     testonly = 0,
     main_module = "pattern-test.rkt",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":pattern-test",
     ],

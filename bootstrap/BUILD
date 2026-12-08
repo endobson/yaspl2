@@ -75,10 +75,8 @@ racket_library(
     target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":machine-structs",
-        ":parser-structs",
         ":primitives",
         ":topo-sort",
-        ":utils",
         "//bootstrap/racketize:module",
     ],
 )
