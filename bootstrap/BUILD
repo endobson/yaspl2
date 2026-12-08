@@ -85,17 +85,59 @@ racket_library(
 )
 
 racket_library(
+    name = "racketize-compiler-main",
+    srcs = ["racketize-compiler-main.rkt"],
+    data = [
+        "//libraries:compiler_library_files",
+    ],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    deps = [
+        ":compiler",
+        ":libraries",
+        ":primitives",
+    ],
+)
+
+racket_binary(
+    name = "racketize-compiler",
+    main_module = "racketize-compiler-main.rkt",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    deps = [
+        ":racketize-compiler-main",
+    ],
+)
+
+genrule(
+    name = "gen_compiler_racketized",
+    srcs = [
+        "//libraries:compiler_library_files",
+    ],
+    outs = ["compiler-racketized.rkt"],
+    cmd = "$(execpath :racketize-compiler) $@",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    tools = [":racketize-compiler"],
+)
+
+racket_library(
+    name = "compiler-racketized",
+    srcs = ["compiler-racketized.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    deps = [
+        ":machine-structs",
+    ],
+)
+
+racket_library(
     name = "bootstrap-compiler",
     srcs = ["bootstrap-compiler.rkt"],
     data = [
-        "//libraries:compiler_library_files",
         "//libraries/yaspl/runtime:runtime-sources",
         "//libraries/yaspl/runtime:runtime-sources.list",
     ],
     target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":compiler",
-        ":libraries",
+        ":compiler-racketized",
     ],
 )
 

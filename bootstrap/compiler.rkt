@@ -12,6 +12,7 @@
 (provide
   run-program
   run-compiled-program
+  racketize-modules
   (struct-out program-result))
 
 
@@ -63,6 +64,6 @@
     (get-output-bytes stderr)))
 
 
-(define (racketize-modules modules signatures)
+(define (racketize-modules modules signatures #:submodule-ref? [submodule-ref? #f])
   (for/list ([module (topo-sort (set->list modules))])
-    (racketize-module module signatures)))
+    (racketize-module module signatures #:submodule-ref? submodule-ref?)))

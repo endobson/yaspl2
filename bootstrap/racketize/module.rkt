@@ -32,7 +32,7 @@
   (hash-ref (environment-statics env) var f))
 
 
-(define (racketize-module module signatures)
+(define (racketize-module module signatures #:submodule-ref? [submodule-ref? #f])
   (parameterize ([current-fresh-id-counter (box 0)])
     ;;mapping to identifiers
     (define local-env (make-hash))
@@ -55,7 +55,10 @@
     ;; Import forms use no lexical context as it is much faster.
     (define (null-context v) (datum->syntax #f v))
     (define (quoted-mod-name mod-name)
-      (null-context `(,#'quote ,(mod-name->racket-mod-name mod-name))))
+      (define rkt-name (mod-name->racket-mod-name mod-name))
+      (if submodule-ref?
+          (null-context `(submod ".." ,rkt-name))
+          (null-context `(,#'quote ,rkt-name))))
     (define module-import-forms
       (for/list ([imports (in-list (module&-imports module))])
         (match imports
@@ -111,14 +114,16 @@
               (hash-set! local-env variant-name constructor-id)
               (hash-set! local-pattern-env variant-name variant-name)
 
+              (define vs
+                (for/list ([f (in-list (variant&-fields variant))])
+                  (fresh-id (variant-field&-name f))))
               (cons
-                (with-syntax ([vs (fresh-ids (map variant-field&-name (variant&-fields variant)))])
-                  (if (zero? (length (syntax->list #'vs)))
-                      #`(define #,constructor-id
-                          (let ([v (vector-immutable '#,variant-name)])
-                            (lambda () v)))
-                      #`(define (#,constructor-id #,@#'vs)
-                          (vector-immutable '#,variant-name #,@#'vs))))
+                (if (null? vs)
+                    #`(define #,constructor-id
+                        (let ([v (vector-immutable '#,variant-name)])
+                          (lambda () v)))
+                    #`(define (#,constructor-id #,@vs)
+                        (vector-immutable '#,variant-name #,@vs)))
                 (for/list ([field (variant&-fields variant)] [index (in-naturals)])
                   (define field-name (variant-field&-name field))
                   (define field-id (fresh-id field-name))
@@ -156,26 +161,31 @@
              (define temporaries (fresh-ids args))
              (define (add-name stx)
                (syntax-property stx 'inferred-name name))
-             #`(define #,(hash-ref local-env name)
-                 (#%expression
-                   #,(add-name
-                       #`(lambda (#,@temporaries)
-                           #,(racketize-block
-                               (environment
-                                 immutable-local-pattern-env
-                                 (for/fold ([env immutable-local-env])
-                                           ([a (in-list args)] [t (in-list temporaries)])
-                                   (hash-set env a t))
-                                 immutable-local-static-env)
-                               defs
-                               body)))))]))))
+             (define env
+               (environment
+                 immutable-local-pattern-env
+                 (for/fold ([env immutable-local-env])
+                           ([a (in-list args)] [t (in-list temporaries)])
+                   (hash-set env a t))
+                 immutable-local-static-env))
+             (if submodule-ref?
+                 #`(define #,(hash-ref local-env name)
+                     (lambda (#,@temporaries)
+                       #,(racketize-block env defs body)))
+                 #`(define #,(hash-ref local-env name)
+                     (#%expression
+                       #,(add-name
+                           #`(lambda (#,@temporaries)
+                               #,(racketize-block env defs body))))))]))))
 
     (define racket-mod-name (mod-name->racket-mod-name (module&-name module)))
     (define racket-module
       #`(module #,racket-mod-name racket/base
           (require
-            ;; Ensure that the machine-structs module is instantiated.
-            (only-in (file #,(path->string machine-structs-path)))
+            #,@(if submodule-ref?
+                   empty
+                   ;; Ensure that the machine-structs module is instantiated.
+                   (list #`(only-in (file #,(path->string machine-structs-path)))))
             #,@module-import-forms
             #,@static-import-forms)
 
