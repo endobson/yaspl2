@@ -14,6 +14,8 @@ On a fresh checkout, populate `prebuilt/saved/` once:
 
 **When to re-run `./scripts/prebuild-binaries.sh`:** Only when `prebuilt/saved/` is missing, or after modifying (or pulling upstream changes to) the compiler, linker, runtime, bootstrapper, or the prebuilt aspect binaries. Do **not** re-run it for ordinary non-compiler PRs.
 
+If you pull upstream changes that add compiler primitives or update the language/compiler without refreshing `prebuilt/saved/`, incremental checks such as `//meta:lint-test` can fail with unbound-value errors until you re-run `./scripts/prebuild-binaries.sh` or pass `--define yaspl_bootstrap=true`.
+
 ## Testing Before Submitting a PR
 
 Match your test scope to the files you changed so simple and non-compiler changes stay fast.
@@ -122,10 +124,10 @@ Refresh `prebuilt/saved/` afterwards so future incremental builds pick up the up
 
 See [`bootstrap/README.md`](bootstrap/README.md) for the bootstrap compiler architecture, design invariants, and debugging/inspection recipes.
 
-For fast smoke checks while iterating:
+For fast smoke checks while iterating (`--build_tests_only` avoids rebuilding the 5 slow `bootstrap_binary` genrules during Racket unit-test iteration):
 
 ```bash
-bazel test //bootstrap/... //libraries/os:compression-test_test
+bazel test --build_tests_only //bootstrap/... //libraries/os:compression-test_test
 bazel build //bootstrap:bootstrapper
 ```
 
@@ -146,6 +148,7 @@ Note: `cloudbuild/cloudbuild.yaml` uses Bazelisk (via pinned `gcr.io/bazel-publi
   ./scripts/check-exhaustive-tests-and-binaries.sh
   ```
   On a clean tree, this script should output only `//meta:lint-test` and `//meta:validate-ir-test`.
+- **Host-only `target_compatible_with`:** New x86-64/host-only targets—such as `racket_library`, `racket_binary`, `racket_test`, or `genrule` targets in `bootstrap/` (and subpackages), as well as `core_library`, `prim_library`, or native-only tests—must set `target_compatible_with = ["@platforms//cpu:x86_64"]` so `--platforms=//constraints/platforms:wasm32_wasi //...` skips them cleanly instead of failing toolchain resolution.
 
 ## Helper Scripts (`scripts/`)
 

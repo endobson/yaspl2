@@ -182,7 +182,7 @@ If non-empty, keep the file compatible with these `bootstrap/` restrictions and 
 ### Fast Smoke Checks
 
 ```bash
-bazel test --nocache_test_results //bootstrap/... //libraries/os:compression-test_test
+bazel test --build_tests_only --nocache_test_results //bootstrap/... //libraries/os:compression-test_test
 bazel build //bootstrap:bootstrapper
 bazel build --platforms=//constraints/platforms:wasm32_wasi //bootstrap/...
 ./scripts/check-exhaustive-tests-and-binaries.sh
