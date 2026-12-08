@@ -9,7 +9,6 @@ racket_library(
     srcs = ["pattern.rkt"],
     target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
-        "//bootstrap:machine-structs",
         "//bootstrap:parser-structs",
     ],
 )

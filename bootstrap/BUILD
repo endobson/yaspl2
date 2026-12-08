@@ -38,7 +38,6 @@ racket_library(
     srcs = ["primitives.rkt"],
     target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
-        ":machine-structs",
         ":parser-structs",
         ":signature-structs",
         ":type-structs",
@@ -85,17 +84,33 @@ racket_library(
 )
 
 racket_library(
+    name = "compiler-racketized",
+    srcs = ["compiler-racketized.rkt"],
+    for_syntax_data = [
+        "//libraries:compiler_library_files",
+    ],
+    for_syntax_deps = [
+        ":compiler",
+        ":libraries",
+        ":primitives",
+    ],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    deps = [
+        ":machine-structs",
+    ],
+)
+
+racket_library(
     name = "bootstrap-compiler",
     srcs = ["bootstrap-compiler.rkt"],
     data = [
-        "//libraries:compiler_library_files",
         "//libraries/yaspl/runtime:runtime-sources",
         "//libraries/yaspl/runtime:runtime-sources.list",
     ],
     target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":compiler",
-        ":libraries",
+        ":compiler-racketized",
     ],
 )
 
@@ -180,6 +195,30 @@ racket_test(
     target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":topo-sort-test",
+    ],
+)
+
+racket_library(
+    name = "compiler-racketized-test",
+    srcs = ["compiler-racketized-test.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    deps = [
+        ":compiler",
+        ":compiler-racketized",
+        ":libraries",
+        ":machine-structs",
+        ":parser-structs",
+        ":primitives",
+    ],
+)
+
+racket_test(
+    name = "compiler-racketized-test_test",
+    testonly = 0,
+    main_module = "compiler-racketized-test.rkt",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    deps = [
+        ":compiler-racketized-test",
     ],
 )
 

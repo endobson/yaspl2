@@ -2,7 +2,6 @@
 
 (require
   "pattern.rkt"
-  "../machine-structs.rkt"
   "../parser-structs.rkt"
   "../signature-structs.rkt"
   "../utils.rkt"
@@ -20,12 +19,12 @@
 ;; patterns is a (Hash Symbol Symbol)
 ;; values is a (Hash Symbol Identifier)
 ;; statics is a (Hash Symbol varargs-bindings)
-(struct environment (patterns values statics))
+(struct environment (patterns values statics variant-name-id variant-field-ref-id))
 (struct varargs-bindings (cons-id empty-id))
 
 (define (environment-set/value env var id)
-  (match-define (environment pats vals statics) env)
-  (environment pats (hash-set vals var id) statics))
+  (match-define (environment pats vals statics variant-name-id field-ref-id) env)
+  (environment pats (hash-set vals var id) statics variant-name-id field-ref-id))
 
 (define (environment-ref/value env var f)
   (hash-ref (environment-values env) var f))
@@ -34,7 +33,10 @@
   (hash-ref (environment-statics env) var f))
 
 
-(define (racketize-module module signatures)
+(define (racketize-module module signatures
+                          #:submodule-ref? [submodule-ref? #f]
+                          #:machine-structs-require-spec
+                          [machine-structs-require-spec #`(file #,(path->string machine-structs-path))])
   ;;mapping to identifiers
   (define local-env (make-hash))
   (define local-pattern-env (make-hash))
@@ -56,7 +58,13 @@
   ;; Import forms use no lexical context as it is much faster.
   (define (null-context v) (datum->syntax #f v))
   (define (quoted-mod-name mod-name)
-    (null-context `(,#'quote ,(mod-name->racket-mod-name mod-name))))
+    (define rkt-name (mod-name->racket-mod-name mod-name))
+    (if submodule-ref?
+        #`(submod ".." #,(null-context rkt-name))
+        (null-context `(,#'quote ,rkt-name))))
+  (define make-variant-val-id (generate-temporary 'make-variant-val))
+  (define variant-val-variant-name-id (generate-temporary 'variant-val-variant-name))
+  (define variant-val-field-ref-id (generate-temporary 'variant-val-field-ref))
   (define module-import-forms
     (for/list ([imports (in-list (module&-imports module))])
       (match imports
@@ -116,10 +124,10 @@
               (let ([vs (generate-temporaries (variant&-fields variant))])
                 (if (null? vs)
                     #`(define #,constructor-id
-                        (let ([v (make-variant-val '#,variant-name)])
+                        (let ([v (#,make-variant-val-id '#,variant-name)])
                           (lambda () v)))
                     #`(define (#,constructor-id #,@vs)
-                        (make-variant-val '#,variant-name #,@vs))))
+                        (#,make-variant-val-id '#,variant-name #,@vs))))
               (for/list ([field (variant&-fields variant)] [index (in-naturals)])
                 (define field-name (variant-field&-name field))
                 (define field-id (generate-temporary field-name))
@@ -127,7 +135,7 @@
                   (string->symbol (format "~a-~a" variant-name field-name))
                   field-id)
                 #`(define (#,field-id v)
-                    (variant-val-field-ref v #,index)))))))))
+                    (#,variant-val-field-ref-id v #,index)))))))))
 
 
   (for ([(name _) (in-hash (module&-definitions module))])
@@ -165,7 +173,9 @@
                                (for/fold ([env immutable-local-env])
                                          ([a (in-list args)] [t (in-list temporaries)])
                                  (hash-set env a t))
-                               immutable-local-static-env)
+                               immutable-local-static-env
+                               variant-val-variant-name-id
+                               variant-val-field-ref-id)
                              defs
                              body)))))]))))
 
@@ -173,12 +183,10 @@
   (define racket-module
     #`(module #,racket-mod-name racket/base
         (require
-          ;; Ensure that the machine-structs module is instantiated and its variant
-          ;; helpers are in scope even if syntax context is later stripped.
-          (only-in (file #,(path->string machine-structs-path))
-            make-variant-val
-            variant-val-variant-name
-            variant-val-field-ref)
+          (only-in #,machine-structs-require-spec
+            [make-variant-val #,make-variant-val-id]
+            [variant-val-variant-name #,variant-val-variant-name-id]
+            [variant-val-field-ref #,variant-val-field-ref-id])
           #,@module-import-forms
           #,@static-import-forms)
 
@@ -210,7 +218,9 @@
          #,(racketize-pattern-match
              pattern (environment-patterns env) temp-env val-id
              #'(error 'match)
-             (racketize-block body-env defs body)))]))
+             (racketize-block body-env defs body)
+             #:variant-name-id (environment-variant-name-id env)
+             #:variant-field-ref-id (environment-variant-field-ref-id env)))]))
 
 ;; env is hash table to expressions which evaluate to the value
 (define (racketize-expr env expr)
@@ -292,7 +302,9 @@
              #,(racketize-pattern-match
                  pattern (environment-patterns env) temp-env val-id
                  #`(#,fail-id)
-                 body))))
+                 body
+                 #:variant-name-id (environment-variant-name-id env)
+                 #:variant-field-ref-id (environment-variant-field-ref-id env)))))
 
      #`(let ([#,val-id #,(racketize-expr env expr)]) #,form)]))
 
