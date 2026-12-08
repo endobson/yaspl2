@@ -225,6 +225,29 @@ racket_test(
     ],
 )
 
+racket_library(
+    name = "racketize-test",
+    srcs = ["racketize-test.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    deps = [
+        ":compiler",
+        ":libraries",
+        ":machine-structs",
+        ":parser-structs",
+        ":primitives",
+    ],
+)
+
+racket_test(
+    name = "racketize-test_test",
+    testonly = 0,
+    main_module = "racketize-test.rkt",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    deps = [
+        ":racketize-test",
+    ],
+)
+
 test_suite(
     name = "package_tests",
     testonly = 0,
