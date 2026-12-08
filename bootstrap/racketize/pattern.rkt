@@ -2,10 +2,25 @@
 
 (require
   "../parser-structs.rkt"
-  racket/syntax
   racket/match)
 
-(provide racketize-pattern-match)
+(provide
+  racketize-pattern-match
+  current-fresh-id-counter
+  fresh-id
+  fresh-ids)
+
+(define current-fresh-id-counter (make-parameter (box 0)))
+
+(define (fresh-id [base 'g])
+  (define b (current-fresh-id-counter))
+  (define n (add1 (unbox b)))
+  (set-box! b n)
+  (datum->syntax #f (string->symbol (format "y~a_~a" n base))))
+
+(define (fresh-ids bases)
+  (for/list ([b (in-list bases)])
+    (fresh-id (if (symbol? b) b 'g))))
 
 ;; Pattern (Hash Symbol Symbol) (Hash Symbol Identifier) Identifier Syntax Syntax -> Syntax
 ;; Compiles a pattern match against `val` in direct style, evaluating `succ` with pattern
@@ -39,7 +54,7 @@
                   #`(let ([#,var-temp (vector-ref #,val #,field-idx)])
                       #,succ)]
                  [_
-                  (define field-temp (generate-temporary 'field))
+                  (define field-temp (fresh-id 'field))
                   #`(let ([#,field-temp (vector-ref #,val #,field-idx)])
                       #,(racketize-pattern-match pat pat-env temp-env field-temp fail succ))]))
            #,fail)]))
