@@ -43,7 +43,9 @@
     (namespace-require 'racket/base))
   (eval-syntax
     #`(module pat-unit racket/base
-        (require (only-in (file #,(path->string machine-structs-path))))
+        (require (only-in (file #,(path->string machine-structs-path))
+                   variant-val-variant-name
+                   variant-val-field-ref))
         (provide run-match)
         (define (run-match #,val-id fail-fn succ-fn)
           (let ([#,fail-id (lambda () (fail-fn))])
@@ -93,8 +95,9 @@
   (let ([c (make-array 1 0)])
     (match-define (pair a _) (make-pair-once c 20 #"ignored"))
     (match-define (wrap (pair b s)) (wrap (pair 7 #"ok")))
-    (let ([total (+ v (+ a (+ b (array-ref c 0))))])
-      (if (and (= total 43) (= (write-bytes s stdout 0 2) 2)) 0 1))))
+    (let ([p (pair 12 #"xy")])
+      (let ([total (+ v (+ a (+ b (+ (array-ref c 0) (+ (pair-fst p) (bytes-length (pair-snd p)))))))])
+        (if (and (= total 57) (= (write-bytes s stdout 0 2) 2)) 0 1)))))
 YASPL
   )
 
@@ -259,7 +262,9 @@ YASPL
     (define all-ignored-datum (syntax->datum all-ignored-stx))
     (check-equal! "abstraction tag check uses eq?" (count-symbol-in-datum 'eq? all-ignored-datum) 1)
     (check-equal! "abstraction tag check avoids equal?" (count-symbol-in-datum 'equal? all-ignored-datum) 0)
-    (check-equal! "ignored fields emit zero vector-refs" (count-symbol-in-datum 'vector-ref all-ignored-datum) 0)
+    (check-equal! "ignored fields emit zero variant-val-field-refs"
+                  (count-symbol-in-datum 'variant-val-field-ref all-ignored-datum)
+                  0)
 
     (define var-and-ignore-stx
       (racketize-pattern-match
@@ -270,13 +275,13 @@ YASPL
         #'fail-expr
         #'succ-expr))
     (define var-and-ignore-datum (syntax->datum var-and-ignore-stx))
-    (check-equal! "partial ignore emits only non-ignored vector-ref"
-                  (count-symbol-in-datum 'vector-ref var-and-ignore-datum)
+    (check-equal! "partial ignore emits only non-ignored variant-val-field-ref"
+                  (count-symbol-in-datum 'variant-val-field-ref var-and-ignore-datum)
                   1)
     (check-equal! "variable field binds directly without extra let"
                   var-and-ignore-datum
                   '(if (eq? (variant-val-variant-name val) 'pair)
-                       (let ([x_bound (vector-ref (variant-val-fields val) '0)])
+                       (let ([x_bound (variant-val-field-ref val 0)])
                          succ-expr)
                        fail-expr)))
 
@@ -335,13 +340,13 @@ YASPL
                     'failed)
       (check-equal! (format "eval bytes mismatch fail count ~s" target) fails 1)))
 
-  ;; 2d. abstraction-pattern& (0-field, ignored field skips vector-ref, nested match, pattern rename)
+  ;; 2d. abstraction-pattern& (0-field, ignored field skips field ref, nested match, pattern rename)
   (let ([fails 0])
     (check-equal! "eval 0-field match"
                   (eval-pattern-match (abstraction-pattern& 'empty-box '())
                                       (hash 'empty-box 'empty-box)
                                       '()
-                                      (variant-val 'empty-box (vector))
+                                      (make-variant-val 'empty-box)
                                       (lambda () (set! fails (+ fails 1)) 'failed)
                                       (lambda () 'matched))
                   'matched)
@@ -349,19 +354,19 @@ YASPL
                   (eval-pattern-match (abstraction-pattern& 'empty-box '())
                                       (hash 'empty-box 'empty-box)
                                       '()
-                                      (variant-val 'other (vector))
+                                      (make-variant-val 'other)
                                       (lambda () (set! fails (+ fails 1)) 'failed)
                                       (lambda () 'matched))
                   'failed)
     (check-equal! "eval 0-field mismatch fail count" fails 1))
 
-  ;; Dynamically verify ignore-pattern& skips vector-ref (second slot absent in 1-element vector)
-  (check-equal! "eval ignored field does not vector-ref"
+  ;; Dynamically verify ignore-pattern& skips field ref (second field omitted from test value)
+  (check-equal! "eval ignored field does not read field"
                 (eval-pattern-match
                   (abstraction-pattern& 'pair (list (variable-pattern& 'x) (ignore-pattern&)))
                   (hash 'pair 'pair)
                   '(x)
-                  (variant-val 'pair (vector 10))
+                  (make-variant-val 'pair 10)
                   (lambda () 'failed)
                   (lambda (x) x))
                 10)
@@ -380,11 +385,11 @@ YASPL
       (check-equal! "eval nested abstraction match"
                     (eval-pattern-match
                       nested-pat pat-env '(x)
-                      (variant-val 'branch
-                                   (vector (variant-val 'leaf (vector 42))
-                                           (variant-val 'branch
-                                                        (vector (variant-val 'leaf (vector 7))
-                                                                (variant-val 'empty-box (vector))))))
+                      (make-variant-val 'branch
+                                        (make-variant-val 'leaf 42)
+                                        (make-variant-val 'branch
+                                                          (make-variant-val 'leaf 7)
+                                                          (make-variant-val 'empty-box)))
                       (lambda () (set! fails (+ fails 1)) 'failed)
                       (lambda (x) x))
                     7)
@@ -393,19 +398,19 @@ YASPL
     (for ([bad-case
            (in-list
              (list
-               (cons "outer tag mismatch" (variant-val 'leaf (vector 42)))
+               (cons "outer tag mismatch" (make-variant-val 'leaf 42))
                (cons "inner literal mismatch"
-                     (variant-val 'branch
-                                  (vector (variant-val 'leaf (vector 99))
-                                          (variant-val 'branch
-                                                       (vector (variant-val 'leaf (vector 7))
-                                                               (variant-val 'empty-box (vector)))))))
+                     (make-variant-val 'branch
+                                       (make-variant-val 'leaf 99)
+                                       (make-variant-val 'branch
+                                                         (make-variant-val 'leaf 7)
+                                                         (make-variant-val 'empty-box))))
                (cons "nested inner tag mismatch"
-                     (variant-val 'branch
-                                  (vector (variant-val 'leaf (vector 42))
-                                          (variant-val 'branch
-                                                       (vector (variant-val 'empty-box (vector))
-                                                               (variant-val 'empty-box (vector)))))))))])
+                     (make-variant-val 'branch
+                                       (make-variant-val 'leaf 42)
+                                       (make-variant-val 'branch
+                                                         (make-variant-val 'empty-box)
+                                                         (make-variant-val 'empty-box))))))])
       (let ([fails 0])
         (check-equal! (car bad-case)
                       (eval-pattern-match
@@ -421,7 +426,7 @@ YASPL
                   (abstraction-pattern& 'local-leaf (list (variable-pattern& 'x)))
                   (hash 'local-leaf 'exported-leaf)
                   '(x)
-                  (variant-val 'exported-leaf (vector 55))
+                  (make-variant-val 'exported-leaf 55)
                   (lambda () 'failed)
                   (lambda (x) x))
                 55)
@@ -430,10 +435,26 @@ YASPL
                   (abstraction-pattern& 'local-leaf (list (variable-pattern& 'x)))
                   (hash 'local-leaf 'exported-leaf)
                   '(x)
-                  (variant-val 'local-leaf (vector 55))
+                  (make-variant-val 'local-leaf 55)
                   (lambda () 'failed)
                   (lambda (x) x))
                 'failed)
+
+  ;; 2e. variant-val runtime helpers (encapsulated representation in machine-structs.rkt)
+  (let ([v0 (make-variant-val 'empty)]
+        [v1 (make-variant-val 'single 42)]
+        [v2 (make-variant-val 'pair 'left 'right)])
+    (check-equal! "0-field variant tag" (variant-val-variant-name v0) 'empty)
+    (check-equal! "1-field variant tag" (variant-val-variant-name v1) 'single)
+    (check-equal! "1-field variant field 0" (variant-val-field-ref v1 0) 42)
+    (check-equal! "2-field variant tag" (variant-val-variant-name v2) 'pair)
+    (check-equal! "2-field variant field 0" (variant-val-field-ref v2 0) 'left)
+    (check-equal! "2-field variant field 1" (variant-val-field-ref v2 1) 'right)
+    (for ([idx (in-list '(0 1))]
+          [expected (in-list '(left right))])
+      (check-equal! (format "2-field variant dynamic index ~a" idx)
+                    (variant-val-field-ref v2 idx)
+                    expected)))
 
   ;; 3. End-to-end YASPL tests via load-modules + run-program
   ;;    (Combined into a single run-program call because upstream bootstrap/compiler.rkt
