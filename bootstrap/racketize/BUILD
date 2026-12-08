@@ -21,6 +21,7 @@ racket_library(
         ":pattern",
         "//bootstrap:machine-structs",
         "//bootstrap:parser-structs",
+        "//bootstrap:primitives",
         "//bootstrap:signature-structs",
         "//bootstrap:utils",
     ],

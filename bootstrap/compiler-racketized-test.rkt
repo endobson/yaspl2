@@ -6,11 +6,13 @@
   "libraries.rkt"
   "machine-structs.rkt"
   "parser-structs.rkt"
-  "primitives.rkt"
+  (only-in (submod "primitives.rkt" prim))
   racket/file
   racket/runtime-path)
 
 (define-runtime-path machine-structs-path "machine-structs.rkt")
+(define-runtime-path primitives-path "primitives.rkt")
+(define prim-mod-path `(submod (file ,(path->string primitives-path)) prim))
 (define-namespace-anchor test-anchor)
 
 (define (check-equal! label actual expected)
@@ -43,7 +45,70 @@
 (types)
 
 (define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
-  (panic #"expected-boom"))
+  (let ([_ (write-bytes #"before-panic" stdout 0 12)])
+    (panic #"expected-boom")))
+YASPL
+  )
+
+(define post-panic-source
+  #<<YASPL
+#:module (test-panic)
+#:import {
+  (prim)
+}
+(export
+  (#:values main))
+(types)
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (let ([_ (write-bytes #"recovered" stdout 0 9)])
+    7))
+YASPL
+  )
+
+(define prim-shadow-source
+  #<<YASPL
+#:module (test-prim-shadow)
+#:import {
+  (prim)
+}
+(export
+  (#:values main))
+(types)
+
+(define (bytes-equal-loop [a : Bytes] [b : Bytes] [idx : Int] [len : Int]) : Boolean
+  (if (= idx len)
+      #t
+      (if (= (u8->s64 (bytes-ref a idx)) (u8->s64 (bytes-ref b idx)))
+          (bytes-equal-loop a b (+ idx 1) len)
+          #f)))
+
+(define (bytes-equal? [a : Bytes] [b : Bytes]) : Boolean
+  (if (= (bytes-length a) (bytes-length b))
+      (bytes-equal-loop a b 0 (bytes-length a))
+      #f))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (let ([buf (make-bytes 3)])
+    (let ([n (read-bytes buf stdin 0 3)])
+      (let ([arr (make-array 2 0)])
+        (begin
+          (array-set! arr 0 (- (* 6 7) 42))
+          (array-set! arr 1 (+ (array-ref arr 0) (array-length arr)))
+          (let ([ok (and (and (= n 3)
+                              (bytes-equal? args #"/binary-path\0foo\0bar\0"))
+                         (and (or #f (< 1 2))
+                              (and (not (= 1 2))
+                                   (and (<= 2 2)
+                                        (and (>= 3 2)
+                                             (and (> 3 2)
+                                                  (= (array-ref arr 1) 2)))))))])
+            (if ok
+                (begin
+                  (bytes-set! buf 0 (u8 (+ (u8->s64 (bytes-ref buf 0)) 1)))
+                  (let ([_ (write-bytes buf stdout 0 3)])
+                    0))
+                1)))))))
 YASPL
   )
 
@@ -138,14 +203,14 @@ YASPL
 
 (define (compile-submodule-bundle modules signatures)
   (define ms-spec #`(file #,(path->string machine-structs-path)))
-  (define prim-mod (make-prim-module-syntax ms-spec))
+  (define prims-spec #`(file #,(path->string primitives-path)))
   (define racket-modules
     (racketize-modules modules signatures
                        #:submodule-ref? #t
-                       #:machine-structs-require-spec ms-spec))
+                       #:machine-structs-require-spec ms-spec
+                       #:primitives-require-spec prims-spec))
   (define bundle-stx
     #`(module test-bundle racket/base
-        #,prim-mod
         #,@racket-modules
         (require (only-in (submod "." test-main) [main compiled-main]))
         (provide compiled-main)))
@@ -154,6 +219,7 @@ YASPL
   (define host-ns (namespace-anchor->namespace test-anchor))
   (namespace-attach-module host-ns 'racket/base compile-ns)
   (namespace-attach-module host-ns machine-structs-path compile-ns)
+  (namespace-attach-module host-ns prim-mod-path compile-ns)
   (parameterize ([current-namespace compile-ns])
     (namespace-require 'racket/base)
     (define compiled (compile-syntax (namespace-syntax-introduce bundle-stx)))
@@ -174,16 +240,32 @@ YASPL
                   (program-result-stderr res)
                   #"No abi supplied.\n"))
 
-  ;; 3. run-program handles panic cleanly without 3D syntax namespace mismatch
+  ;; 3. run-program handles panic cleanly via static prim submodule and recovers on module reuse
   (let-values ([(modules signatures) (load-sources (list (cons "panic.yaspl" panic-source)))])
     (define res (run-program modules signatures (module-name& '(test-panic)) 'main #:stdin #""))
     (check-equal! "run-program panic exit code" (program-result-exit-code res) 255)
     (check-equal! "run-program panic error-sentinal?" (error-sentinal? (program-result-error-info res)) #t)
     (check-equal! "run-program panic message"
                   (exn-message (program-result-error-info res))
-                  "expected-boom"))
+                  "expected-boom")
+    (check-equal! "run-program panic partial stdout" (program-result-stdout res) #"before-panic"))
 
-  ;; 4. run-program isolates namespaces across repeated invocations with identical module names
+  (let-values ([(modules signatures) (load-sources (list (cons "post-panic.yaspl" post-panic-source)))])
+    (define ok-res (run-program modules signatures (module-name& '(test-panic)) 'main #:stdin #""))
+    (check-equal! "post-panic reuse exit code" (program-result-exit-code ok-res) 7)
+    (check-equal! "post-panic reuse error-info" (program-result-error-info ok-res) #f)
+    (check-equal! "post-panic reuse stdout" (program-result-stdout ok-res) #"recovered"))
+
+  ;; 4. Static prim submodule covers racket/base-shadowed primitives, stdin/stdout, and args
+  (let-values ([(modules sigs) (load-sources (list (cons "shadow.yaspl" prim-shadow-source)))])
+    (define shadow-res
+      (run-program modules sigs (module-name& '(test-prim-shadow)) 'main
+                   #:stdin #"abc"
+                   #:args (list #"foo" #"bar")))
+    (check-equal! "prim shadow exit code" (program-result-exit-code shadow-res) 0)
+    (check-equal! "prim shadow stdout" (program-result-stdout shadow-res) #"bbc"))
+
+  ;; 5. run-program isolates namespaces across repeated invocations with identical module names
   (let-values ([(mods1 sigs1) (load-sources (list (cons "dup1.yaspl" (make-dup-source 11))))]
                [(mods2 sigs2) (load-sources (list (cons "dup2.yaspl" (make-dup-source 22))))])
     (define res1 (run-program mods1 sigs1 (module-name& '(test-dup)) 'main #:stdin #""))
@@ -191,7 +273,7 @@ YASPL
     (check-equal! "first isolated run-program exit code" (program-result-exit-code res1) 11)
     (check-equal! "second isolated run-program exit code" (program-result-exit-code res2) 22))
 
-  ;; 5. Hygienic submodule-ref? bytecode round-trip handles colliding names, preserves
+  ;; 6. Hygienic submodule-ref? bytecode round-trip handles colliding names, preserves
   ;;    inferred-name, and handles panic cleanly
   (let-values ([(modules signatures)
                 (load-sources (list (cons "lib.yaspl" collision-lib-source)
@@ -201,6 +283,7 @@ YASPL
     (define host-ns (namespace-anchor->namespace test-anchor))
     (namespace-attach-module host-ns 'racket/base run-ns)
     (namespace-attach-module host-ns machine-structs-path run-ns)
+    (namespace-attach-module host-ns prim-mod-path run-ns)
     (parameterize ([current-namespace run-ns]
                    [read-accept-compiled #t])
       (namespace-require 'racket/base)
@@ -219,4 +302,42 @@ YASPL
     (check-equal! "submodule-ref panic error-sentinal?" (error-sentinal? (program-result-error-info panic-res)) #t)
     (check-equal! "submodule-ref panic message"
                   (exn-message (program-result-error-info panic-res))
-                  "submod-boom")))
+                  "submod-boom"))
+
+  ;; 7. Direct run-compiled-program tests (args, stdin/stdout/stderr, exit-parameter panic)
+  (define ok-compiled-res
+    (run-compiled-program
+      (lambda (args stdin stdout stderr)
+        (check-equal! "compiled args" args #"/binary-path\0alpha\0beta\0")
+        (check-equal! "compiled stdin" (read-bytes 16 stdin) #"in-data")
+        (write-bytes #"out-data" stdout)
+        (write-bytes #"err-data" stderr)
+        42)
+      #:stdin #"in-data"
+      #:args (list #"alpha" #"beta")))
+  (check-equal! "compiled ok exit code" (program-result-exit-code ok-compiled-res) 42)
+  (check-equal! "compiled ok error-info" (program-result-error-info ok-compiled-res) #f)
+  (check-equal! "compiled ok stdout" (program-result-stdout ok-compiled-res) #"out-data")
+  (check-equal! "compiled ok stderr" (program-result-stderr ok-compiled-res) #"err-data")
+
+  (define default-args-res
+    (run-compiled-program
+      (lambda (args stdin stdout stderr)
+        (check-equal! "compiled default args" args #"/binary-path\0")
+        0)
+      #:stdin #""))
+  (check-equal! "compiled default args exit code" (program-result-exit-code default-args-res) 0)
+
+  (define panic-compiled-res
+    (run-compiled-program
+      (lambda (args stdin stdout stderr)
+        (write-bytes #"partial-out" stdout)
+        (write-bytes #"partial-err" stderr)
+        ((exit-parameter)
+         (error-sentinal "compiled-boom" (current-continuation-marks))))
+      #:stdin #""))
+  (check-equal! "compiled panic exit code" (program-result-exit-code panic-compiled-res) 255)
+  (check-equal! "compiled panic error-sentinal?" (error-sentinal? (program-result-error-info panic-compiled-res)) #t)
+  (check-equal! "compiled panic message" (exn-message (program-result-error-info panic-compiled-res)) "compiled-boom")
+  (check-equal! "compiled panic stdout" (program-result-stdout panic-compiled-res) #"partial-out")
+  (check-equal! "compiled panic stderr" (program-result-stderr panic-compiled-res) #"partial-err"))

@@ -5,15 +5,14 @@
   "type-structs.rkt"
   "signature-structs.rkt"
   racket/list
-  racket/syntax
   (for-syntax
     racket/base
+    racket/syntax
     syntax/stx
     syntax/parse
     syntax/parse/experimental/template))
 
 (provide
-  make-prim-module-syntax
   primitive-module-signature)
 
 (begin-for-syntax
@@ -63,25 +62,26 @@
 
 
   (define-syntax-class primitive-clause
-    #:attributes (name impl ty)
+    #:attributes (name impl-name impl ty)
     (pattern ((name:id (args:id (~datum :) types:prim-ty) ...)
               (~datum :) result-type:prim-ty body:expr ...+)
-      #:with impl #'(lambda (_exit-id _err-id) #'(lambda (args ...) body ...))
-
+      #:with impl-name (format-id #'name "prim:~a" #'name)
+      #:with impl #'(lambda (args ...) body ...)
       #:with ty #'(fun-ty empty (list types.ty ...) result-type.ty))
     (pattern ((type-vars:id ...)
               (name:id (args:id (~datum :) types:prim-ty) ...)
               (~datum :) result-type:prim-ty body:expr ...+)
-      #:with impl #'(lambda (_exit-id _err-id) #'(lambda (args ...) body ...))
+      #:with impl-name (format-id #'name "prim:~a" #'name)
+      #:with impl #'(lambda (args ...) body ...)
       #:with ty #'(fun-ty (list 'type-vars ...) (list types.ty ...) result-type.ty))
     (pattern ((type-vars:id ...)
               (name:id (args:id (~datum :) types:prim-ty) ...)
               (~datum :) result-type:prim-ty #:error message:expr)
+      #:with impl-name (format-id #'name "prim:~a" #'name)
       #:with impl
-        #'(lambda (exit-id err-id)
-            #`(lambda (args ...)
-                ((#,exit-id)
-                 (#,err-id (bytes->string/utf-8 message) (current-continuation-marks)))))
+        #'(lambda (args ...)
+            ((exit-parameter)
+             (error-sentinal (bytes->string/utf-8 message) (current-continuation-marks))))
       #:with ty #'(fun-ty (list 'type-vars ...) (list types.ty ...) result-type.ty))))
 
 (define prim-types
@@ -107,14 +107,15 @@
 
 (define-syntax define-primitives
   (syntax-parser
-    [(_ (supported:id module-sig:id)
+    [(_ (prim-submod:id module-sig:id)
         clauses:primitive-clause ...)
      (template
        (begin
-         (define supported
-           (hash
-             (?@ 'clauses.name clauses.impl)
-             ...))
+         (module* prim-submod #f
+           (require (only-in "machine-structs.rkt" exit-parameter error-sentinal))
+           (provide (rename-out [clauses.impl-name clauses.name] ...))
+           (define clauses.impl-name clauses.impl)
+           ...)
          (define module-sig
            (module-signature (module-name& '(prim))
               (hash (?@ 'clauses.name clauses.ty) ...)
@@ -123,7 +124,7 @@
               (hash)))))]))
 
 (define-primitives
-  (supported-primitives primitive-module-signature)
+  (prim primitive-module-signature)
 
   [(or [x : Boolean] [y : Boolean]) : Boolean (or x y)]
   [(and [x : Boolean] [y : Boolean]) : Boolean (and x y)]
@@ -250,23 +251,3 @@
    (case (system-type 'os)
      [(macosx) 1]
      [(unix) 2])])
-
-(define (make-prim-module-syntax machine-structs-require-spec)
-  (define exit-id (generate-temporary 'exit-parameter))
-  (define err-id (generate-temporary 'error-sentinal))
-  (define prim-entries
-    (for/list ([prim-name (in-list (sort (hash-keys supported-primitives) symbol<?))])
-      (list prim-name
-            (generate-temporary prim-name)
-            ((hash-ref supported-primitives prim-name) exit-id err-id))))
-  #`(module prim racket/base
-      (require
-        (only-in #,machine-structs-require-spec
-          [exit-parameter #,exit-id]
-          [error-sentinal #,err-id]))
-      (provide
-        (rename-out
-          #,@(for/list ([entry (in-list prim-entries)])
-               #`[#,(cadr entry) #,(car entry)])))
-      #,@(for/list ([entry (in-list prim-entries)])
-           #`(define #,(cadr entry) #,(caddr entry)))))

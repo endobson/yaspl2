@@ -15,6 +15,7 @@
   mod-name->racket-mod-name)
 
 (define-runtime-path machine-structs-path "../machine-structs.rkt")
+(define-runtime-path primitives-path "../primitives.rkt")
 
 ;; patterns is a (Hash Symbol Symbol)
 ;; values is a (Hash Symbol Identifier)
@@ -35,8 +36,12 @@
 
 (define (racketize-module module signatures
                           #:submodule-ref? [submodule-ref? #f]
-                          #:machine-structs-require-spec
-                          [machine-structs-require-spec #`(file #,(path->string machine-structs-path))])
+                          #:machine-structs-require-spec [machine-structs-require-spec #f]
+                          #:primitives-require-spec [primitives-require-spec #f])
+  (define ms-require-spec
+    (or machine-structs-require-spec #`(file #,(path->string machine-structs-path))))
+  (define prims-require-spec
+    (or primitives-require-spec #`(file #,(path->string primitives-path))))
   ;;mapping to identifiers
   (define local-env (make-hash))
   (define local-pattern-env (make-hash))
@@ -58,10 +63,13 @@
   ;; Import forms use no lexical context as it is much faster.
   (define (null-context v) (datum->syntax #f v))
   (define (quoted-mod-name mod-name)
-    (define rkt-name (mod-name->racket-mod-name mod-name))
-    (if submodule-ref?
-        #`(submod ".." #,(null-context rkt-name))
-        (null-context `(,#'quote ,rkt-name))))
+    (cond
+      [(equal? mod-name (module-name& '(prim)))
+       #`(submod #,prims-require-spec #,(null-context 'prim))]
+      [submodule-ref?
+       #`(submod ".." #,(null-context (mod-name->racket-mod-name mod-name)))]
+      [else
+       (null-context `(,#'quote ,(mod-name->racket-mod-name mod-name)))]))
   (define make-variant-val-id (generate-temporary 'make-variant-val))
   (define variant-val-variant-name-id (generate-temporary 'variant-val-variant-name))
   (define variant-val-field-ref-id (generate-temporary 'variant-val-field-ref))
@@ -186,7 +194,7 @@
   (define racket-module
     #`(module #,racket-mod-name racket/base
         (require
-          (only-in #,machine-structs-require-spec
+          (only-in #,ms-require-spec
             [make-variant-val #,make-variant-val-id]
             [variant-val-variant-name #,variant-val-variant-name-id]
             [variant-val-field-ref #,variant-val-field-ref-id])
