@@ -2,7 +2,6 @@
 
 (require
   "pattern.rkt"
-  "../machine-structs.rkt"
   "../parser-structs.rkt"
   "../signature-structs.rkt"
   "../utils.rkt"
@@ -116,10 +115,10 @@
               (with-syntax ([vs (generate-temporaries (variant&-fields variant))])
                 (if (zero? (length (syntax->list #'vs)))
                     #`(define #,constructor-id
-                        (let ([v (variant-val '#,variant-name (vector))])
+                        (let ([v (vector-immutable '#,variant-name)])
                           (lambda () v)))
-                    #`(define (#,constructor-id . vs)
-                        (variant-val '#,variant-name (vector . vs)))))
+                    #`(define (#,constructor-id #,@#'vs)
+                        (vector-immutable '#,variant-name #,@#'vs))))
               (for/list ([field (variant&-fields variant)] [index (in-naturals)])
                 (define field-name (variant-field&-name field))
                 (define field-id (generate-temporary field-name))
@@ -127,7 +126,7 @@
                   (string->symbol (format "~a-~a" variant-name field-name))
                   field-id)
                 #`(define (#,field-id v)
-                    (vector-ref (variant-val-fields v) #,index)))))))))
+                    (vector-ref v #,(add1 index))))))))))
 
 
   (for ([(name _) (in-hash (module&-definitions module))])

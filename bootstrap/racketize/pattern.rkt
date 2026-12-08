@@ -1,7 +1,6 @@
 #lang racket/base
 
 (require
-  "../machine-structs.rkt"
   "../parser-structs.rkt"
   racket/syntax
   racket/match)
@@ -30,16 +29,17 @@
     [(ignore-pattern&)
      succ]
     [(abstraction-pattern& pattern-binding pats)
-     #`(if (eq? (variant-val-variant-name #,val) '#,(hash-ref pat-env pattern-binding))
+     #`(if (eq? (vector-ref #,val 0) '#,(hash-ref pat-env pattern-binding))
            #,(for/fold ([succ succ]) ([pat (in-list pats)] [index (in-naturals)])
+               (define field-idx (add1 index))
                (match pat
                  [(ignore-pattern&) succ]
                  [(variable-pattern& var)
                   (define var-temp (hash-ref temp-env var))
-                  #`(let ([#,var-temp (vector-ref (variant-val-fields #,val) '#,index)])
+                  #`(let ([#,var-temp (vector-ref #,val #,field-idx)])
                       #,succ)]
                  [_
                   (define field-temp (generate-temporary 'field))
-                  #`(let ([#,field-temp (vector-ref (variant-val-fields #,val) '#,index)])
+                  #`(let ([#,field-temp (vector-ref #,val #,field-idx)])
                       #,(racketize-pattern-match pat pat-env temp-env field-temp fail succ))]))
            #,fail)]))

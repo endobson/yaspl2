@@ -4,13 +4,10 @@
   "pattern.rkt"
   "../compiler.rkt"
   "../libraries.rkt"
-  "../machine-structs.rkt"
   "../parser-structs.rkt"
   racket/file
-  racket/runtime-path
   racket/syntax)
 
-(define-runtime-path machine-structs-path "../machine-structs.rkt")
 (define-namespace-anchor test-anchor)
 
 (define (check-equal! label actual expected)
@@ -38,12 +35,10 @@
   (define ns (make-empty-namespace))
   (define host-ns (namespace-anchor->namespace test-anchor))
   (namespace-attach-module host-ns 'racket/base ns)
-  (namespace-attach-module host-ns machine-structs-path ns)
   (parameterize ([current-namespace ns])
     (namespace-require 'racket/base))
   (eval-syntax
     #`(module pat-unit racket/base
-        (require (only-in (file #,(path->string machine-structs-path))))
         (provide run-match)
         (define (run-match #,val-id fail-fn succ-fn)
           (let ([#,fail-id (lambda () (fail-fn))])
@@ -259,7 +254,7 @@ YASPL
     (define all-ignored-datum (syntax->datum all-ignored-stx))
     (check-equal! "abstraction tag check uses eq?" (count-symbol-in-datum 'eq? all-ignored-datum) 1)
     (check-equal! "abstraction tag check avoids equal?" (count-symbol-in-datum 'equal? all-ignored-datum) 0)
-    (check-equal! "ignored fields emit zero vector-refs" (count-symbol-in-datum 'vector-ref all-ignored-datum) 0)
+    (check-equal! "ignored fields emit only tag vector-ref" (count-symbol-in-datum 'vector-ref all-ignored-datum) 1)
 
     (define var-and-ignore-stx
       (racketize-pattern-match
@@ -270,13 +265,13 @@ YASPL
         #'fail-expr
         #'succ-expr))
     (define var-and-ignore-datum (syntax->datum var-and-ignore-stx))
-    (check-equal! "partial ignore emits only non-ignored vector-ref"
+    (check-equal! "partial ignore emits tag and non-ignored vector-refs"
                   (count-symbol-in-datum 'vector-ref var-and-ignore-datum)
-                  1)
+                  2)
     (check-equal! "variable field binds directly without extra let"
                   var-and-ignore-datum
-                  '(if (eq? (variant-val-variant-name val) 'pair)
-                       (let ([x_bound (vector-ref (variant-val-fields val) '0)])
+                  '(if (eq? (vector-ref val 0) 'pair)
+                       (let ([x_bound (vector-ref val 1)])
                          succ-expr)
                        fail-expr)))
 
@@ -341,7 +336,7 @@ YASPL
                   (eval-pattern-match (abstraction-pattern& 'empty-box '())
                                       (hash 'empty-box 'empty-box)
                                       '()
-                                      (variant-val 'empty-box (vector))
+                                      (vector-immutable 'empty-box)
                                       (lambda () (set! fails (+ fails 1)) 'failed)
                                       (lambda () 'matched))
                   'matched)
@@ -349,19 +344,19 @@ YASPL
                   (eval-pattern-match (abstraction-pattern& 'empty-box '())
                                       (hash 'empty-box 'empty-box)
                                       '()
-                                      (variant-val 'other (vector))
+                                      (vector-immutable 'other)
                                       (lambda () (set! fails (+ fails 1)) 'failed)
                                       (lambda () 'matched))
                   'failed)
     (check-equal! "eval 0-field mismatch fail count" fails 1))
 
-  ;; Dynamically verify ignore-pattern& skips vector-ref (second slot absent in 1-element vector)
+  ;; Dynamically verify ignore-pattern& skips vector-ref (second slot absent in 1-field vector)
   (check-equal! "eval ignored field does not vector-ref"
                 (eval-pattern-match
                   (abstraction-pattern& 'pair (list (variable-pattern& 'x) (ignore-pattern&)))
                   (hash 'pair 'pair)
                   '(x)
-                  (variant-val 'pair (vector 10))
+                  (vector-immutable 'pair 10)
                   (lambda () 'failed)
                   (lambda (x) x))
                 10)
@@ -380,11 +375,11 @@ YASPL
       (check-equal! "eval nested abstraction match"
                     (eval-pattern-match
                       nested-pat pat-env '(x)
-                      (variant-val 'branch
-                                   (vector (variant-val 'leaf (vector 42))
-                                           (variant-val 'branch
-                                                        (vector (variant-val 'leaf (vector 7))
-                                                                (variant-val 'empty-box (vector))))))
+                      (vector-immutable 'branch
+                                        (vector-immutable 'leaf 42)
+                                        (vector-immutable 'branch
+                                                          (vector-immutable 'leaf 7)
+                                                          (vector-immutable 'empty-box)))
                       (lambda () (set! fails (+ fails 1)) 'failed)
                       (lambda (x) x))
                     7)
@@ -393,19 +388,19 @@ YASPL
     (for ([bad-case
            (in-list
              (list
-               (cons "outer tag mismatch" (variant-val 'leaf (vector 42)))
+               (cons "outer tag mismatch" (vector-immutable 'leaf 42))
                (cons "inner literal mismatch"
-                     (variant-val 'branch
-                                  (vector (variant-val 'leaf (vector 99))
-                                          (variant-val 'branch
-                                                       (vector (variant-val 'leaf (vector 7))
-                                                               (variant-val 'empty-box (vector)))))))
+                     (vector-immutable 'branch
+                                       (vector-immutable 'leaf 99)
+                                       (vector-immutable 'branch
+                                                         (vector-immutable 'leaf 7)
+                                                         (vector-immutable 'empty-box))))
                (cons "nested inner tag mismatch"
-                     (variant-val 'branch
-                                  (vector (variant-val 'leaf (vector 42))
-                                          (variant-val 'branch
-                                                       (vector (variant-val 'empty-box (vector))
-                                                               (variant-val 'empty-box (vector)))))))))])
+                     (vector-immutable 'branch
+                                       (vector-immutable 'leaf 42)
+                                       (vector-immutable 'branch
+                                                         (vector-immutable 'empty-box)
+                                                         (vector-immutable 'empty-box))))))])
       (let ([fails 0])
         (check-equal! (car bad-case)
                       (eval-pattern-match
@@ -421,7 +416,7 @@ YASPL
                   (abstraction-pattern& 'local-leaf (list (variable-pattern& 'x)))
                   (hash 'local-leaf 'exported-leaf)
                   '(x)
-                  (variant-val 'exported-leaf (vector 55))
+                  (vector-immutable 'exported-leaf 55)
                   (lambda () 'failed)
                   (lambda (x) x))
                 55)
@@ -430,7 +425,7 @@ YASPL
                   (abstraction-pattern& 'local-leaf (list (variable-pattern& 'x)))
                   (hash 'local-leaf 'exported-leaf)
                   '(x)
-                  (variant-val 'local-leaf (vector 55))
+                  (vector-immutable 'local-leaf 55)
                   (lambda () 'failed)
                   (lambda (x) x))
                 'failed)
