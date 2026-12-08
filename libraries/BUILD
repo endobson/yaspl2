@@ -454,6 +454,25 @@ yaspl_bootstrap_library(
     ],
 )
 
+yaspl_test(
+    name = "structured-elf-test",
+    size = "small",
+    srcs = ["structured-elf-test.yaspl"],
+    deps = [
+        ":structured-elf",
+        ":structured-native-code",
+        ":yunit",
+        "//libraries/data:aligned-bytes",
+        "//libraries/data:bytes",
+        "//libraries/data:either",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:numbers",
+        "//libraries/formats:elf",
+        "//libraries/formats:elf-writer",
+    ],
+)
+
 yaspl_bootstrap_library(
     name = "structured-mach-o",
     srcs = ["structured-mach-o.yaspl"],

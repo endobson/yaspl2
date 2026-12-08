@@ -1,0 +1,268 @@
+#:module (structured-elf-test)
+#:import {
+  (aligned-bytes)
+  (bytes)
+  (either)
+  (formats elf)
+  (formats elf-writer)
+  (list)
+  (maybe)
+  (numbers)
+  (prim)
+  (structured-elf)
+  (structured-native-code)
+  (yunit)
+}
+(export
+  (#:values main))
+(types)
+
+(define (make-numbered-symbols [prefix : Bytes] [idx : Int] [remaining : Int])
+  : (List DefinedSymbol)
+  (if (<= remaining 0)
+      (empty)
+      (cons
+        (defined-symbol
+          (bytes-append (varargs list prefix (integer->decimal-bytes idx)))
+          (* idx 8))
+        (make-numbered-symbols prefix (+ idx 1) (- remaining 1)))))
+
+(define (make-numbered-names [prefix : Bytes] [idx : Int] [remaining : Int])
+  : (List Bytes)
+  (if (<= remaining 0)
+      (empty)
+      (cons
+        (bytes-append (varargs list prefix (integer->decimal-bytes idx)))
+        (make-numbered-names prefix (+ idx 1) (- remaining 1)))))
+
+(define (build-text-relocations [names : (List Bytes)] [offset : Int])
+  : (List (Relocation AbstractRelocationKind))
+  (case names
+    [(empty) (empty)]
+    [(cons name rest)
+     (cons
+       (relocation (call-relocation) offset name)
+       (build-text-relocations rest (+ offset 8)))]))
+
+(define (build-const-relocations [names : (List Bytes)] [offset : Int] [use-pc32 : Boolean])
+  : (List (Relocation AbstractRelocationKind))
+  (case names
+    [(empty) (empty)]
+    [(cons name rest)
+     (let ([kind (if use-pc32 (load-relocation) (address-relocation (+ offset 16)))])
+       (cons
+         (relocation kind offset name)
+         (build-const-relocations rest (+ offset 8) (not use-pc32))))]))
+
+(define (expected-elf-relocations [relocs : (List (Relocation AbstractRelocationKind))])
+  : (List (Relocation ElfRelocationKind))
+  (map
+    (lambda ([r : (Relocation AbstractRelocationKind)]) : (Relocation ElfRelocationKind)
+      (match-define (relocation kind offset sym) r)
+      (relocation (abstract-relocation->elf-relocation kind) offset sym))
+    relocs))
+
+(define (check-relocation-kind
+          [actual : ElfRelocationKind]
+          [expected : ElfRelocationKind]) : (Maybe FailedAssertion)
+  (case actual
+    [(elf-pc32-relocation)
+     (case expected
+       [(elf-pc32-relocation) (nothing)]
+       [(elf-64-relocation _) (just (failure #"Expected elf-64-relocation, got elf-pc32-relocation"))])]
+    [(elf-64-relocation actual-addend)
+     (case expected
+       [(elf-pc32-relocation) (just (failure #"Expected elf-pc32-relocation, got elf-64-relocation"))]
+       [(elf-64-relocation expected-addend)
+        (expect-equal/int actual-addend expected-addend)])]))
+
+(define (check-relocations
+          [actual : (List (Relocation ElfRelocationKind))]
+          [expected : (List (Relocation ElfRelocationKind))]) : (Maybe FailedAssertion)
+  (case actual
+    [(empty)
+     (case expected
+       [(empty) (nothing)]
+       [(cons _ _) (just (failure #"Fewer relocations than expected"))])]
+    [(cons (relocation a-kind a-off a-sym) a-rest)
+     (case expected
+       [(empty) (just (failure #"More relocations than expected"))]
+       [(cons (relocation e-kind e-off e-sym) e-rest)
+        ((and-check
+           (varargs list
+             (lambda () (check-relocation-kind a-kind e-kind))
+             (lambda () (expect-equal/int a-off e-off))
+             (lambda () (expect-equal/bytes a-sym e-sym))
+             (lambda () (check-relocations a-rest e-rest)))))])]))
+
+(define (test-round-trip-relocations
+          [text-local-n : Int]
+          [text-global-n : Int]
+          [const-local-n : Int]
+          [const-global-n : Int]
+          [bss-n : Int]
+          [undef-n : Int])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (let ([text-local (make-numbered-symbols #"tloc_" 0 text-local-n)])
+      (let ([text-global (make-numbered-symbols #"tglob_" 0 text-global-n)])
+        (let ([const-local (make-numbered-symbols #"cloc_" 0 const-local-n)])
+          (let ([const-global (make-numbered-symbols #"cglob_" 0 const-global-n)])
+            (let ([bss-syms (make-numbered-symbols #"bss_" 0 bss-n)])
+              (let ([undef-names (make-numbered-names #"undef_" 0 undef-n)])
+                (let ([all-names
+                       (append*
+                         (varargs list
+                           (map defined-symbol-name text-local)
+                           (map defined-symbol-name text-global)
+                           (map defined-symbol-name const-local)
+                           (map defined-symbol-name const-global)
+                           (map defined-symbol-name bss-syms)
+                           undef-names))])
+                  (let ([text-relocs (build-text-relocations all-names 0)])
+                    (let ([const-relocs (build-const-relocations all-names 0 #t)])
+                      (let ([raw-elf
+                             (serialize-elf-library
+                               (program-section
+                                 (aligned-bytes (make-bytes (+ 64 (* 8 (length all-names)))) 4)
+                                 text-relocs
+                                 text-global
+                                 text-local)
+                               (program-section
+                                 (aligned-bytes (make-bytes (+ 64 (* 8 (length all-names)))) 3)
+                                 const-relocs
+                                 const-global
+                                 const-local)
+                               (zero-data-section (* 8 (+ 1 bss-n)) 3 bss-syms))])
+                        (case (read-elf-bytes raw-elf)
+                          [(left err) (just (failure err))]
+                          [(right elf)
+                           (case (parse-elf elf)
+                             [(left err) (just (failure err))]
+                             [(right (parsed-elf
+                                       (program-section _ parsed-text-relocs _ _)
+                                       (program-section _ parsed-const-relocs _ _)
+                                       _))
+                              ((and-check
+                                 (varargs list
+                                   (lambda ()
+                                     (check-relocations
+                                       parsed-text-relocs
+                                       (expected-elf-relocations text-relocs)))
+                                   (lambda ()
+                                     (check-relocations
+                                       parsed-const-relocs
+                                       (expected-elf-relocations const-relocs))))))])])))))))))))))
+
+(define (find-section [elf : ElfFile] [target-name : Bytes]) : (Either Bytes SectionHeader)
+  (match-define (elf-file sections section-name-index raw-contents) elf)
+  (case (list-ref sections section-name-index)
+    [(nothing) (left #"Missing section name table")]
+    [(just shstrtab)
+     (let ([names-offset (section-header-section-offset shstrtab)])
+       (case (findf
+               (lambda ([h : SectionHeader]) : Boolean
+                 (bytes=?
+                   (read-null-terminated-bytes
+                     raw-contents
+                     (+ names-offset (section-header-name-offset h)))
+                   target-name))
+               sections)
+         [(nothing) (left (bytes-append (varargs list #"Section not found: " target-name)))]
+         [(just h) (right h)]))]))
+
+(define (patch-first-reloc-symbol-index
+          [raw : Bytes]
+          [section-name : Bytes]
+          [bad-index : Int]) : (Either Bytes (Either Bytes ParsedElf))
+  (case (read-elf-bytes raw)
+    [(left err) (left err)]
+    [(right elf)
+     (case (find-section elf section-name)
+       [(left err) (left err)]
+       [(right rela-hdr)
+        (let ([patched (make-bytes (bytes-length raw))])
+          (begin
+            (bytes-copy! raw 0 (bytes-length raw) patched 0)
+            (bytes-set!/quad-le patched (+ (section-header-section-offset rela-hdr) 12) (u32 bad-index))
+            (case (read-elf-bytes patched)
+              [(left err) (left err)]
+              [(right patched-elf) (right (parse-elf patched-elf))])))])]))
+
+(define (expect-bad-symbol-index
+          [raw : Bytes]
+          [section-name : Bytes]
+          [bad-index : Int]
+          [expected-error : Bytes]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (patch-first-reloc-symbol-index raw section-name bad-index)
+      [(left setup-err) (just (failure setup-err))]
+      [(right (right _)) (just (failure #"Expected parse-elf to fail for bad symbol index"))]
+      [(right (left actual-err)) (expect-equal/bytes actual-err expected-error)])))
+
+(define (make-sample-elf
+          [text-relocs : (List (Relocation AbstractRelocationKind))]
+          [const-relocs : (List (Relocation AbstractRelocationKind))]) : Bytes
+  (serialize-elf-library
+    (program-section
+      (aligned-bytes (make-bytes 32) 4)
+      text-relocs
+      (varargs list (defined-symbol #"fn_main" 0))
+      (empty))
+    (program-section
+      (aligned-bytes (make-bytes 32) 3)
+      const-relocs
+      (varargs list (defined-symbol #"const_a" 0))
+      (empty))
+    (zero-data-section 8 3 (empty))))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  ;; 5 section symbols + fn_main + const_a = 7 symbols total
+  (let ([sample-text-rela-elf
+         (make-sample-elf (varargs list (relocation (call-relocation) 4 #"fn_main")) (empty))])
+    (let ([sample-const-pc32-elf
+           (make-sample-elf (empty) (varargs list (relocation (load-relocation) 4 #"const_a")))])
+      (let ([sample-const-64-elf
+             (make-sample-elf
+               (empty)
+               (varargs list (relocation (address-relocation 42) 8 #"fn_main")))])
+        (yunit/main stderr
+          (varargs list
+            (test-case #"round-trip: 0 extra symbols (5 total)"
+              (test-round-trip-relocations 0 0 0 0 0 0))
+            (test-case #"round-trip: 1 symbol (6 total)"
+              (test-round-trip-relocations 0 1 0 0 0 0))
+            (test-case #"round-trip: 2 symbols (7 total)"
+              (test-round-trip-relocations 1 1 0 0 0 0))
+            (test-case #"round-trip: 3 symbols (8 total, power of 2)"
+              (test-round-trip-relocations 1 1 0 1 0 0))
+            (test-case #"round-trip: 7 symbols (12 total, all symbol kinds)"
+              (test-round-trip-relocations 1 1 1 1 1 2))
+            (test-case #"round-trip: 11 symbols (16 total, power of 2)"
+              (test-round-trip-relocations 2 2 2 2 1 2))
+            (test-case #"round-trip: 26 symbols (31 total, deep tree)"
+              (test-round-trip-relocations 5 5 4 4 4 4))
+            (test-case #"bad symbol index in .rela.text at exact size boundary"
+              (expect-bad-symbol-index
+                sample-text-rela-elf
+                #".rela.text"
+                7
+                #"Bad symbol index: 7, list size: 7"))
+            (test-case #"bad symbol index in .rela.text far past end"
+              (expect-bad-symbol-index
+                sample-text-rela-elf
+                #".rela.text"
+                100
+                #"Bad symbol index: 100, list size: 7"))
+            (test-case #"bad symbol index in .rela.rodata pc32"
+              (expect-bad-symbol-index
+                sample-const-pc32-elf
+                #".rela.rodata"
+                7
+                #"Bad symbol index: 7, list size: 7"))
+            (test-case #"bad symbol index in .rela.rodata elf-64"
+              (expect-bad-symbol-index
+                sample-const-64-elf
+                #".rela.rodata"
+                7
+                #"Bad symbol index: 7, list size: 7"))))))))
