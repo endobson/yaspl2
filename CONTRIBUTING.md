@@ -92,7 +92,7 @@ bazel query 'rdeps(//bootstrap:all, //path/to/pkg:file.yaspl) intersect //bootst
 
 If this prints empty results, the file is **not** a bootstrap library and Tier 3 applies.
 
-Because the Racket bootstrapper compiles bootstrap libraries under a restricted subset of YASPL, verify bootstrap compatibility alongside standard tests and linting:
+Because the Racket bootstrapper compiles bootstrap libraries under a restricted subset of YASPL (see [`bootstrap/README.md`](bootstrap/README.md)), verify bootstrap compatibility alongside standard tests and linting:
 
 ```bash
 bazel test //:all_tests //meta:lint-test
@@ -119,6 +119,8 @@ Refresh `prebuilt/saved/` afterwards so future incremental builds pick up the up
 ```
 
 ### 6. Bootstrapper (`bootstrap/`), Bazel Rules (`.bzl`), `MODULE.bazel`, or Toolchain Changes
+
+See [`bootstrap/README.md`](bootstrap/README.md) for the bootstrap compiler architecture, design invariants, and debugging/inspection recipes.
 
 For fast smoke checks while iterating:
 
