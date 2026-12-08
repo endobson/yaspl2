@@ -70,7 +70,7 @@
          #`(only-in #,(quoted-mod-name mod-name)
              #,@(match (hash-ref signatures mod-name)
                   [(module-signature _ values _ _ _)
-                   (for/list ([export (in-hash-keys values)])
+                   (for/list ([export (in-list (sort (hash-keys values) symbol<?))])
                      (define id (generate-temporary export))
                      (hash-set! local-env export id)
                      `[,(null-context export) ,id])]))])))
@@ -83,7 +83,7 @@
             [(full-imports& mod-name)
              (match (hash-ref signatures mod-name)
                [(module-signature _ _ _ _ statics)
-                (for/list ([export (in-hash-keys statics)])
+                (for/list ([export (in-list (sort (hash-keys statics) symbol<?))])
                   (import& export export))])]))
 
         (define mod-name (imports&-module-name imports))
@@ -130,7 +130,10 @@
                     (variant-val-field-ref v #,index)))))))))
 
 
-  (for ([(name _) (in-hash (module&-definitions module))])
+  (define sorted-def-names
+    (sort (hash-keys (module&-definitions module)) symbol<?))
+
+  (for ([name (in-list sorted-def-names)])
     (define temporary (generate-temporary name))
     (hash-set! local-env name temporary))
 
@@ -149,8 +152,8 @@
       (define immutable-local-env (hash-copy/immutable local-env))
       (define immutable-local-pattern-env (hash-copy/immutable local-pattern-env))
       (define immutable-local-static-env (hash-copy/immutable local-static-env))
-      (for/list ([(name def) (in-hash (module&-definitions module))])
-        (match def
+      (for/list ([name (in-list sorted-def-names)])
+        (match (hash-ref (module&-definitions module) name)
           [(definition& _ args (block& defs body))
            (define temporaries (generate-temporaries args))
            (define (add-name stx)

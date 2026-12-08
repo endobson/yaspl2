@@ -48,6 +48,28 @@ racket_test(
     ],
 )
 
+racket_library(
+    name = "module-test",
+    srcs = ["module-test.rkt"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    deps = [
+        ":module",
+        "//bootstrap:parser-structs",
+        "//bootstrap:signature-structs",
+        "//bootstrap:type-structs",
+    ],
+)
+
+racket_test(
+    name = "module-test_test",
+    testonly = 0,
+    main_module = "module-test.rkt",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    deps = [
+        ":module-test",
+    ],
+)
+
 test_suite(
     name = "package_tests",
     testonly = 0,
