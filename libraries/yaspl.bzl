@@ -18,37 +18,22 @@ def _lib_impl(ctx):
   output_signature = ctx.actions.declare_file("%s.sig" % ctx.attr.name)
   output_module_name = ctx.actions.declare_file("%s.module_name" % ctx.attr.name)
 
-  if toolchain.backend == "wasm":
-    output_object = ctx.actions.declare_file("%s.imod" % ctx.attr.name)
-    args = ctx.actions.args()
-    args.add(output_object)
-    args.add(output_signature)
-    args.add(src_file)
-    args.add_all(input_signatures)
+  output_object = ctx.actions.declare_file(
+      "%s.%s" % (ctx.attr.name, "imod" if toolchain.backend == "wasm" else "o"))
+  args = ctx.actions.args()
+  args.add(toolchain.platform)
+  args.add(output_object)
+  args.add(output_signature)
+  args.add(src_file)
+  args.add_all(input_signatures)
 
-    ctx.actions.run(
-      inputs = input_signatures + ctx.files.srcs,
-      outputs = [output_object, output_signature],
-      mnemonic = "YasplCompileWasmLib",
-      executable = toolchain.wasm_library_compiler,
-      arguments = [args],
-    )
-  else:
-    output_object = ctx.actions.declare_file("%s.o" % ctx.attr.name)
-    args = ctx.actions.args()
-    args.add(toolchain.platform)
-    args.add(output_object)
-    args.add(output_signature)
-    args.add(src_file)
-    args.add_all(input_signatures)
-
-    ctx.actions.run(
-      inputs = input_signatures + ctx.files.srcs,
-      outputs = [output_object, output_signature],
-      mnemonic = "YasplCompile",
-      executable = toolchain.library_compiler,
-      arguments = [args],
-    )
+  ctx.actions.run(
+    inputs = input_signatures + ctx.files.srcs,
+    outputs = [output_object, output_signature],
+    mnemonic = "YasplCompile",
+    executable = toolchain.library_compiler,
+    arguments = [args],
+  )
 
   ctx.actions.run_shell(
     inputs = ctx.files.srcs,
@@ -348,7 +333,7 @@ def _yaspl_wasm_toolchain_impl(ctx):
     platform_common.ToolchainInfo(
       backend = "wasm",
       platform = "wasm",
-      wasm_library_compiler = ctx.attr.wasm_library_compiler[DefaultInfo].files_to_run,
+      library_compiler = ctx.attr.library_compiler[DefaultInfo].files_to_run,
       wasm_linker = ctx.attr.wasm_linker[DefaultInfo].files_to_run,
       wasm_runner = ctx.file.wasm_runner,
       node = node_info.node,
@@ -360,11 +345,7 @@ yaspl_wasm_toolchain = rule(
   implementation = _yaspl_wasm_toolchain_impl,
   toolchains = ["@rules_nodejs//nodejs:toolchain_type"],
   attrs = {
-    "wasm_library_compiler": attr.label(
-      default = Label("//libraries:wasm-library-compiler"),
-      executable = True,
-      cfg = "exec",
-    ),
+    "library_compiler": _bootstrap_library_compiler,
     "wasm_linker": attr.label(
       default = Label("//libraries:wasm-linker"),
       executable = True,

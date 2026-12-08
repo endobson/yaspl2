@@ -42,13 +42,16 @@ yaspl_bootstrap_binary(
     srcs = ["library-compiler-main.yaspl"],
     deps = [
         ":compiler_lib",
+        ":intermediate-to-module-signature",
         ":io",
         ":machine-code-writer",
+        ":module-signature-serialization",
         ":system-abi",
         "//libraries/data:bytes",
         "//libraries/data:either",
         "//libraries/data:list",
         "//libraries/data:maybe",
+        "//libraries/yaspl:intermediate-object-serialization",
         "//libraries/yaspl:parser",
         "//libraries/yaspl/frontend:errors",
     ],
@@ -1144,28 +1147,6 @@ yaspl_library(
 )
 
 yaspl_binary(
-    name = "wasm-library-compiler",
-    srcs = ["wasm-library-compiler-main.yaspl"],
-    deps = [
-        ":compiler_lib",
-        ":intermediate-to-module-signature",
-        ":io",
-        ":module-name",
-        ":module-signature",
-        ":module-signature-serialization",
-        ":prim-implementation",
-        "//libraries/data:bytes",
-        "//libraries/data:either",
-        "//libraries/data:indexed-set",
-        "//libraries/data:list",
-        "//libraries/data:maybe",
-        "//libraries/yaspl:intermediate-object-serialization",
-        "//libraries/yaspl:parser",
-        "//libraries/yaspl/frontend:errors",
-    ],
-)
-
-yaspl_binary(
     name = "wasm-linker",
     srcs = ["wasm-linker-main.yaspl"],
     deps = [
@@ -1196,7 +1177,6 @@ filegroup(
         ":library-compiler",
         ":linker",
         ":main-stub",
-        ":wasm-library-compiler",
         ":wasm-linker",
     ],
 )
