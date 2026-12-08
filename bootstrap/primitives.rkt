@@ -1,13 +1,13 @@
 #lang racket/base
 
 (require
-  "machine-structs.rkt"
   "parser-structs.rkt"
   "type-structs.rkt"
   "signature-structs.rkt"
   racket/match
   racket/hash
   racket/list
+  racket/syntax
   (for-syntax
     racket/base
     syntax/stx
@@ -15,7 +15,7 @@
     syntax/parse/experimental/template))
 
 (provide
-  supported-primitives
+  make-prim-module-syntax
   primitive-module-signature)
 
 (begin-for-syntax
@@ -68,21 +68,22 @@
     #:attributes (name impl ty)
     (pattern ((name:id (args:id (~datum :) types:prim-ty) ...)
               (~datum :) result-type:prim-ty body:expr ...+)
-      #:with impl #'#'(lambda (args ...) body ...)
+      #:with impl #'(lambda (_exit-id _err-id) #'(lambda (args ...) body ...))
 
       #:with ty #'(fun-ty empty (list types.ty ...) result-type.ty))
     (pattern ((type-vars:id ...)
               (name:id (args:id (~datum :) types:prim-ty) ...)
               (~datum :) result-type:prim-ty body:expr ...+)
-      #:with impl #'#'(lambda (args ...) body ...)
+      #:with impl #'(lambda (_exit-id _err-id) #'(lambda (args ...) body ...))
       #:with ty #'(fun-ty (list 'type-vars ...) (list types.ty ...) result-type.ty))
     (pattern ((type-vars:id ...)
               (name:id (args:id (~datum :) types:prim-ty) ...)
               (~datum :) result-type:prim-ty #:error message:expr)
       #:with impl
-        #'#`(lambda (args ...)
-              ((#,exit-parameter)
-               (#,error-sentinal (bytes->string/utf-8 message) (current-continuation-marks))))
+        #'(lambda (exit-id err-id)
+            #`(lambda (args ...)
+                ((#,exit-id)
+                 (#,err-id (bytes->string/utf-8 message) (current-continuation-marks)))))
       #:with ty #'(fun-ty (list 'type-vars ...) (list types.ty ...) result-type.ty))))
 
 (define prim-types
@@ -251,3 +252,23 @@
    (case (system-type 'os)
      [(macosx) 1]
      [(unix) 2])])
+
+(define (make-prim-module-syntax machine-structs-require-spec)
+  (define exit-id (generate-temporary 'exit-parameter))
+  (define err-id (generate-temporary 'error-sentinal))
+  (define prim-entries
+    (for/list ([prim-name (in-list (sort (hash-keys supported-primitives) symbol<?))])
+      (list prim-name
+            (generate-temporary prim-name)
+            ((hash-ref supported-primitives prim-name) exit-id err-id))))
+  #`(module prim racket/base
+      (require
+        (only-in #,machine-structs-require-spec
+          [exit-parameter #,exit-id]
+          [error-sentinal #,err-id]))
+      (provide
+        (rename-out
+          #,@(for/list ([entry (in-list prim-entries)])
+               #`[#,(cadr entry) #,(car entry)])))
+      #,@(for/list ([entry (in-list prim-entries)])
+           #`(define #,(cadr entry) #,(caddr entry)))))

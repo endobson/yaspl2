@@ -34,7 +34,9 @@
     (racketize-pattern-match
       pat pat-env temp-env val-id
       #`(#,fail-id)
-      #`(succ-fn #,@(for/list ([v (in-list vars)]) (hash-ref temp-env v)))))
+      #`(succ-fn #,@(for/list ([v (in-list vars)]) (hash-ref temp-env v)))
+      #:variant-name-id #'variant-val-variant-name
+      #:variant-field-ref-id #'variant-val-field-ref))
   (define ns (make-empty-namespace))
   (define host-ns (namespace-anchor->namespace test-anchor))
   (namespace-attach-module host-ns 'racket/base ns)
@@ -238,16 +240,25 @@ YASPL
   (let ([val-id #'val]
         [x-id #'x_bound])
     (define ignore-stx
-      (racketize-pattern-match (ignore-pattern&) (hash) (hash) val-id #'fail-expr #'succ-expr))
+      (racketize-pattern-match
+        (ignore-pattern&) (hash) (hash) val-id #'fail-expr #'succ-expr
+        #:variant-name-id #'variant-val-variant-name
+        #:variant-field-ref-id #'variant-val-field-ref))
     (check-equal! "ignore-pattern emits succ directly" (syntax->datum ignore-stx) 'succ-expr)
 
     (define bytes-stx
-      (racketize-pattern-match (bytes-pattern& #"abc") (hash) (hash) val-id #'fail-expr #'succ-expr))
+      (racketize-pattern-match
+        (bytes-pattern& #"abc") (hash) (hash) val-id #'fail-expr #'succ-expr
+        #:variant-name-id #'variant-val-variant-name
+        #:variant-field-ref-id #'variant-val-field-ref))
     (check-equal! "bytes-pattern uses bytes=?" (count-symbol-in-datum 'bytes=? (syntax->datum bytes-stx)) 1)
     (check-equal! "bytes-pattern avoids equal?" (count-symbol-in-datum 'equal? (syntax->datum bytes-stx)) 0)
 
     (define byte-stx
-      (racketize-pattern-match (byte-pattern& 42) (hash) (hash) val-id #'fail-expr #'succ-expr))
+      (racketize-pattern-match
+        (byte-pattern& 42) (hash) (hash) val-id #'fail-expr #'succ-expr
+        #:variant-name-id #'variant-val-variant-name
+        #:variant-field-ref-id #'variant-val-field-ref))
     (check-equal! "byte-pattern uses eqv?" (count-symbol-in-datum 'eqv? (syntax->datum byte-stx)) 1)
     (check-equal! "byte-pattern avoids equal?" (count-symbol-in-datum 'equal? (syntax->datum byte-stx)) 0)
 
@@ -258,7 +269,9 @@ YASPL
         (hash)
         val-id
         #'fail-expr
-        #'succ-expr))
+        #'succ-expr
+        #:variant-name-id #'variant-val-variant-name
+        #:variant-field-ref-id #'variant-val-field-ref))
     (define all-ignored-datum (syntax->datum all-ignored-stx))
     (check-equal! "abstraction tag check uses eq?" (count-symbol-in-datum 'eq? all-ignored-datum) 1)
     (check-equal! "abstraction tag check avoids equal?" (count-symbol-in-datum 'equal? all-ignored-datum) 0)
@@ -273,7 +286,9 @@ YASPL
         (hash 'x x-id)
         val-id
         #'fail-expr
-        #'succ-expr))
+        #'succ-expr
+        #:variant-name-id #'variant-val-variant-name
+        #:variant-field-ref-id #'variant-val-field-ref))
     (define var-and-ignore-datum (syntax->datum var-and-ignore-stx))
     (check-equal! "partial ignore emits only non-ignored variant-val-field-ref"
                   (count-symbol-in-datum 'variant-val-field-ref var-and-ignore-datum)
@@ -457,8 +472,6 @@ YASPL
                     expected)))
 
   ;; 3. End-to-end YASPL tests via load-modules + run-program
-  ;;    (Combined into a single run-program call because upstream bootstrap/compiler.rkt
-  ;;     uses namespace-anchor->empty-namespace, which shares the module registry across calls.)
   (let-values ([(modules signatures)
                 (load-sources (list (cons "match-define.yaspl" match-define-source)
                                     (cons "case-matching.yaspl" case-matching-source)
