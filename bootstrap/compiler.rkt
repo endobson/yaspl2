@@ -2,7 +2,7 @@
 
 (require
   "machine-structs.rkt"
-  "primitives.rkt"
+  (only-in (submod "primitives.rkt" prim))
   "racketize/module.rkt"
   "topo-sort.rkt"
   racket/list
@@ -18,6 +18,8 @@
 (struct program-result (exit-code error-info stdout stderr))
 (define-namespace-anchor anchor)
 (define-runtime-path machine-structs-path "machine-structs.rkt")
+(define-runtime-path primitives-path "primitives.rkt")
+(define prim-mod-path `(submod (file ,(path->string primitives-path)) prim))
 
 (define (run-program modules signatures module-name main-name #:stdin stdin-bytes
                      #:args [supplied-args empty])
@@ -26,14 +28,10 @@
   (define host-ns (namespace-anchor->namespace anchor))
   (namespace-attach-module host-ns 'racket/base ns)
   (namespace-attach-module host-ns machine-structs-path ns)
+  (namespace-attach-module host-ns prim-mod-path ns)
   (parameterize ([current-namespace ns])
     (namespace-require 'racket/base))
-  (define ms-spec #`(file #,(path->string machine-structs-path)))
-  (eval-syntax
-    #`(begin
-        #,(make-prim-module-syntax ms-spec)
-        #,@racket-modules)
-    ns)
+  (eval-syntax #`(begin #,@racket-modules) ns)
   (define main-fun
     (eval
       `(begin
@@ -66,11 +64,10 @@
 
 (define (racketize-modules modules signatures
                            #:submodule-ref? [submodule-ref? #f]
-                           #:machine-structs-require-spec [machine-structs-require-spec #f])
+                           #:machine-structs-require-spec [machine-structs-require-spec #f]
+                           #:primitives-require-spec [primitives-require-spec #f])
   (for/list ([module (topo-sort (set->list modules))])
-    (if machine-structs-require-spec
-        (racketize-module module signatures
-                          #:submodule-ref? submodule-ref?
-                          #:machine-structs-require-spec machine-structs-require-spec)
-        (racketize-module module signatures
-                          #:submodule-ref? submodule-ref?))))
+    (racketize-module module signatures
+                      #:submodule-ref? submodule-ref?
+                      #:machine-structs-require-spec machine-structs-require-spec
+                      #:primitives-require-spec primitives-require-spec)))

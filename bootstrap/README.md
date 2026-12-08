@@ -19,11 +19,12 @@ Bootstrapping happens in three stages across Bazel and Racket:
 ```text
 1. Bazel Compile Time (for-syntax AOT .zo)
    //libraries:compiler_library_files (compiler.src.list + ~140 .yaspl files)
-       │   (for_syntax_data + for_syntax_deps = [:compiler, :libraries, :primitives])
+       │   (for_syntax_data + for_syntax_deps = [:compiler, :libraries])
        ▼
-   compiler-racketized.rkt ──(phase 1: load-modules → racketize-modules → make-prim-module-syntax)──▶ compiler-racketized_rkt.zo
-       │                                                                                             (140 compiler submods + prim,
-       │                                                                                              shifted to phase 0)
+   compiler-racketized.rkt ──(phase 1: load-modules → racketize-modules)──▶ compiler-racketized_rkt.zo
+       │                                                                    (140 compiler submods importing
+       │                                                                     (submod "primitives.rkt" prim),
+       │                                                                     shifted to phase 0)
        ▼
 2. Bootstrap Binary Generation (gen_bootstrap_*)
    //bootstrap:bootstrapper (bootstrapper-main.rkt → bootstrap-compiler.rkt)
@@ -72,7 +73,7 @@ Before [`compiler-racketized.rkt`](compiler-racketized.rkt), every `bootstrap_bi
   - Emits one `(module <mod-name> racket/base ...)` syntax object per YASPL module (e.g., `(yaspl parser)` → `yaspl_parser`).
   - **Hygienic identifiers & stack-trace names:** Binds every imported symbol, local binding, variant constructor/accessor, and top-level function via `generate-temporary` / `generate-temporaries`. Top-level definitions are wrapped as `(#%expression (syntax-property (lambda (...) ...) 'inferred-name name))` so Racket CS retains YASPL function names in `object-name` and stack traces.
   - **Deterministic emission:** Sorts `full-imports&` (`values` and `statics`) and `module&-definitions` keys with `symbol<?` so generated syntax and bytecode order are independent of Racket hash iteration order.
-  - **Module import modes (`#:submodule-ref?`):** When `#f` (used by dynamic `run-program`), imports reference top-level quoted modules `'<mod-name>`. When `#t` (used for AOT submodules), imports emit `#`(submod ".." #,(null-context rkt-name))` so `submod` retains its `racket/base` `require`-transformer binding while the module symbol carries no extra lexical scopes.
+  - **Module import modes (`#:submodule-ref?` & `#:primitives-require-spec`):** When `#f` (used by dynamic `run-program`), non-`(prim)` imports reference top-level quoted modules `'<mod-name>`. When `#t` (used for AOT submodules), non-`(prim)` imports emit `#`(submod ".." #,(null-context rkt-name))` so `submod` retains its `racket/base` `require`-transformer binding while the module symbol carries no extra lexical scopes. `(prim)` always resolves to `#`(submod #,prims-require-spec #,(null-context 'prim))`, defaulting to `(file <primitives-path>)` dynamically or `(datum->syntax #f "primitives.rkt")` for AOT submodules.
   - **Variant helper isolation (`#:machine-structs-require-spec`):** Each generated module imports `make-variant-val`, `variant-val-variant-name`, and `variant-val-field-ref` through local `only-in` temporary identifiers and forwards `#:variant-name-id` and `#:variant-field-ref-id` explicitly into `racketize-pattern-match`.
 - [`racketize/pattern.rkt`](racketize/pattern.rkt) (`racketize-pattern-match`):
   - Compiles patterns in **direct style** (`if` / `let`) rather than CPS closures.
@@ -82,9 +83,9 @@ Before [`compiler-racketized.rkt`](compiler-racketized.rkt), every `bootstrap_bi
 
 ### 6. Primitives & Runtime Representation
 
-- [`primitives.rkt`](primitives.rkt) (`define-primitives`, `primitive-module-signature`, `make-prim-module-syntax`):
-  - Defines both the type signatures (`primitive-module-signature`) and Racket implementations of `(prim)`.
-  - `make-prim-module-syntax` takes `machine-structs-require-spec` and builds `#`(module prim racket/base ...)` binding `[exit-parameter exit-id]` and `[error-sentinal err-id]` via `only-in`—avoiding 3D syntax (embedded live values) in `panic` so the module can compile cleanly to `.zo` bytecode.
+- [`primitives.rkt`](primitives.rkt) (`define-primitives`, `primitive-module-signature`):
+  - Defines both the type signatures (`primitive-module-signature`) and Racket implementations of `(prim)` in one table.
+  - `define-primitives` emits a static `(module* prim #f ...)` submodule compiled directly into `primitives_rkt.zo`, prefixing internal bindings as `prim:<name>` + `rename-out` to avoid shadowing `racket/base` and importing `exit-parameter` and `error-sentinal` via `(only-in "machine-structs.rkt" ...)` (avoiding 3D syntax in `panic`).
 - [`machine-structs.rkt`](machine-structs.rkt):
   - Defines the runtime variant macros (`make-variant-val`, `variant-val-variant-name`, `variant-val-field-ref`) backed by unboxed immutable vectors `#(tag field ...)`, avoiding wrapper struct allocation and extra field indirection.
   - Defines `error-sentinal` (`exn:fail` struct) and `exit-parameter` used to trap `(panic ...)` inside Racket.
@@ -92,12 +93,12 @@ Before [`compiler-racketized.rkt`](compiler-racketized.rkt), every `bootstrap_bi
 ### 7. Precompilation (`compiler-racketized`) vs. Dynamic Execution (`run-program`)
 
 - **AOT precompilation path (used by `bootstrapper`):**
-  - [`compiler-racketized.rkt`](compiler-racketized.rkt) (`define-racketized-compiler`): At phase 1 (`for-syntax`), reads `../libraries/compiler.src.list`, calls `load-modules`, generates `(prim)` via `make-prim-module-syntax` and the 140 compiler submodules via `racketize-modules` with `#:submodule-ref? #t` and `#:machine-structs-require-spec (datum->syntax #f "machine-structs.rkt")`, shifts every submodule to phase 0 via `(syntax-shift-phase-level mod -1)`, and exports `main-fun` from `(submod "." compiler-main)`.
+  - [`compiler-racketized.rkt`](compiler-racketized.rkt) (`define-racketized-compiler`): At phase 1 (`for-syntax`), reads `../libraries/compiler.src.list`, calls `load-modules`, generates the 140 compiler submodules via `racketize-modules` with `#:submodule-ref? #t`, `#:machine-structs-require-spec (datum->syntax #f "machine-structs.rkt")`, and `#:primitives-require-spec (datum->syntax #f "primitives.rkt")`, shifts every submodule to phase 0 via `(syntax-shift-phase-level mod -1)`, and exports `main-fun` from `(submod "." compiler-main)`.
   - [`bootstrapper-main.rkt`](bootstrapper-main.rkt) parses `--source-list`, `--main`, and positional args (`<os> <out.o> <out>`) and calls `run-bootstrap-compiler` in [`bootstrap-compiler.rkt`](bootstrap-compiler.rkt).
   - [`bootstrap-compiler.rkt`](bootstrap-compiler.rkt) reads `../libraries/yaspl/runtime/runtime-sources.list` and the target `.src.list`, then runs `(run-compiled-program main-fun ...)` directly with zero compile-time Racketization.
 - **Dynamic evaluation path (used by tests):**
   - [`compiler.rkt`](compiler.rkt) exports `run-program`, `run-compiled-program`, `racketize-modules`, and `(struct-out program-result)`.
-  - `run-program` creates an isolated `(make-empty-namespace)` per call (attaching `'racket/base` and `machine-structs.rkt`), `eval-syntax`-evaluates `prim` + `racket-modules`, and delegates execution to `run-compiled-program`.
+  - `run-program` creates an isolated `(make-empty-namespace)` per call (attaching `'racket/base`, `machine-structs.rkt`, and `(submod (file <primitives-path>) prim)`), `eval-syntax`-evaluates `racket-modules`, and delegates execution to `run-compiled-program`.
   - `run-compiled-program` merges `#"/binary-path"` + args into NUL-separated bytes, sets up in-memory `stdin`/`stdout`/`stderr` ports, installs an escape continuation via `let/ec` + `exit-parameter`, invokes `main-fun`, and returns a `program-result` (exit code `255` on `error-sentinal?`).
 
 ---
@@ -110,7 +111,7 @@ Before [`compiler-racketized.rkt`](compiler-racketized.rkt), every `bootstrap_bi
 | [`BUILD`](BUILD) | `//bootstrap:gen_bootstrap_*`, `:bootstrapper`, `package_tests` | Defines Racket targets, `bootstrapper`, and the 5 `bootstrap_binary` genrules |
 | [`bootstrapper-main.rkt`](bootstrapper-main.rkt) | `:bootstrapper-main`, `:bootstrapper` | CLI entry point parsing `--source-list`, `--main`, and compiler args |
 | [`bootstrap-compiler.rkt`](bootstrap-compiler.rkt) | `:bootstrap-compiler` | Feeds runtime + target `.yaspl` paths into `compiler-racketized`'s `main-fun` |
-| [`compiler-racketized.rkt`](compiler-racketized.rkt) | `:compiler-racketized` | Phase-1 macro precompiling all ~140 compiler modules + `prim` to `.zo` |
+| [`compiler-racketized.rkt`](compiler-racketized.rkt) | `:compiler-racketized` | Phase-1 macro precompiling all ~140 compiler modules to `.zo` (referencing `(submod "primitives.rkt" prim)`) |
 | [`compiler.rkt`](compiler.rkt) | `:compiler` | Isolated `run-program`, `run-compiled-program`, and `racketize-modules` |
 | [`libraries.rkt`](libraries.rkt) | `:libraries` | Reads `.yaspl` files, runs `parse-module`, `topo-sort`, and `validator` |
 | [`parser.rkt`](parser.rkt) | `:parser` | S-expression parser for the bootstrap YASPL subset |
@@ -119,14 +120,14 @@ Before [`compiler-racketized.rkt`](compiler-racketized.rkt), every `bootstrap_bi
 | [`validator.rkt`](validator.rkt) | `:validator` | Scope check, type inference/checking, pattern exhaustiveness, signatures |
 | [`signature-structs.rkt`](signature-structs.rkt) | `:signature-structs` | Cross-module `module-signature` / `varargs-signature` structs |
 | [`type-structs.rkt`](type-structs.rkt) | `:type-structs` | Internal type AST structs for `validator.rkt` |
-| [`primitives.rkt`](primitives.rkt) | `:primitives` | `prim` signatures and `make-prim-module-syntax` (non-3D `#:error`) |
+| [`primitives.rkt`](primitives.rkt) | `:primitives` | `prim` signatures and static `(module* prim #f ...)` submodule (non-3D `#:error`) |
 | [`machine-structs.rkt`](machine-structs.rkt) | `:machine-structs` | Runtime unboxed-vector variant macros, `error-sentinal`, `exit-parameter` |
 | [`utils.rkt`](utils.rkt) | `:utils` | `hash-copy/immutable` helper |
 | [`racketize/BUILD`](racketize/BUILD) | `//bootstrap/racketize:*` | Racketize library & test targets (all `x86_64`-guarded) |
 | [`racketize/module.rkt`](racketize/module.rkt) | `//bootstrap/racketize:module` | Compiles validated `module&` ASTs into hygienic Racket modules |
 | [`racketize/pattern.rkt`](racketize/pattern.rkt) | `//bootstrap/racketize:pattern` | Direct-style pattern-match syntax compiler |
 | [`topo-sort-test.rkt`](topo-sort-test.rkt) | `:topo-sort-test_test` | Unit tests for `topo-sort` determinism, cycles, and errors |
-| [`compiler-racketized-test.rkt`](compiler-racketized-test.rkt) | `:compiler-racketized-test_test` | Tests `'inferred-name`, `main-fun`, isolated `run-program`, submodule `.zo` |
+| [`compiler-racketized-test.rkt`](compiler-racketized-test.rkt) | `:compiler-racketized-test_test` | Tests `'inferred-name`, `main-fun`, isolated `run-program`, `prim`, `run-compiled-program`, submodule `.zo` |
 | [`racketize/pattern-test.rkt`](racketize/pattern-test.rkt) | `//bootstrap/racketize:pattern-test_test` | Syntax, runtime, and YASPL end-to-end tests for pattern matching |
 | [`racketize/module-test.rkt`](racketize/module-test.rkt) | `//bootstrap/racketize:module-test_test` | Tests `symbol<?` hash-key sorting and `generate-temporary` hygiene |
 
@@ -139,20 +140,20 @@ Keep these invariants intact when changing `bootstrap/`:
 1. **Never serialize racketized modules via `syntax->datum` for AOT:**
    Keeping live syntax objects through `for-syntax` + `syntax-shift-phase-level` preserves `generate-temporary` macro scopes (so printed-name collisions like `a1` vs `a` cannot occur) and keeps `#%expression` + `'inferred-name` stack-trace metadata intact.
 2. **Never embed 3D syntax in generated Racket code:**
-   Compiled `.zo` bytecode cannot marshal live procedures, struct types, or parameters. Primitives that need `exit-parameter` or `error-sentinal` (and generated modules needing variant macros) must import them via `only-in` on `machine-structs-require-spec`.
+   Compiled `.zo` bytecode cannot marshal live procedures, struct types, or parameters. In [`primitives.rkt`](primitives.rkt), the static `(module* prim #f ...)` submodule imports `exit-parameter` and `error-sentinal` from `"machine-structs.rkt"` directly via `only-in`, and generated modules import variant macros via `only-in` on `machine-structs-require-spec`.
 3. **Avoid cross-phase relative `module-path-index` leaks & sandbox paths in AOT submodules:**
-   When a phase-1 helper (`compiler.rkt`, `primitives.rkt`, `racketize/module.rkt`) constructs a phase-0 submodule for `compiler-racketized.rkt`:
-   - Pass `(datum->syntax #f "machine-structs.rkt")` as `#:machine-structs-require-spec` (never an absolute `define-runtime-path` sandbox path, which breaks relocatability).
-   - Reference imported bindings (`exit-parameter`, `error-sentinal`, `make-variant-val`, `variant-val-variant-name`, `variant-val-field-ref`) solely through local `only-in` temporary identifiers created inside the generated submodule—never from phase-1 lexical scope of `primitives.rkt` / `racketize/module.rkt` / `racketize/pattern.rkt` (otherwise Racket attaches the phase-1 module's `'|expanded module|` path index, failing at runtime when `.zo` runs without phase-1 dependencies).
+   When a phase-1 helper (`compiler.rkt`, `racketize/module.rkt`) constructs a phase-0 submodule for `compiler-racketized.rkt`:
+   - Pass `(datum->syntax #f "machine-structs.rkt")` as `#:machine-structs-require-spec` and `(datum->syntax #f "primitives.rkt")` as `#:primitives-require-spec` (never an absolute `define-runtime-path` sandbox path, which breaks relocatability).
+   - Reference imported variant bindings (`make-variant-val`, `variant-val-variant-name`, `variant-val-field-ref`) solely through local `only-in` temporary identifiers created inside the generated submodule—never from phase-1 lexical scope of `racketize/module.rkt` / `racketize/pattern.rkt` (otherwise Racket attaches the phase-1 module's `'|expanded module|` path index, failing at runtime when `.zo` runs without phase-1 dependencies).
    - Pass `#:variant-name-id` and `#:variant-field-ref-id` explicitly to `racketize-pattern-match` (they are required keyword arguments so callers cannot accidentally capture phase-1 bindings).
 4. **Preserve `racket/base`'s `submod` binding in `quoted-mod-name`:**
-   In [`racketize/module.rkt`](racketize/module.rkt), emit `#`(submod ".." #,(null-context rkt-name))` rather than stripping lexical context from `submod`; Racket's `require` matches `submod` by identifier binding (`free-identifier=?`), whereas `null-context` should only strip scopes from module name symbols.
+   In [`racketize/module.rkt`](racketize/module.rkt), emit `#`(submod ".." #,(null-context rkt-name))` and `#`(submod #,prims-require-spec #,(null-context 'prim))` rather than stripping lexical context from `submod`; Racket's `require` matches `submod` by identifier binding (`free-identifier=?`), whereas `null-context` should only strip scopes from module name symbols.
 5. **Keep `target_compatible_with = ["@platforms//cpu:x86_64"]` on every `bootstrap/` and `bootstrap/racketize/` target:**
    `@minimal_racket` only registers x86-64/host Racket toolchains, so omitting this constraint breaks wildcard builds under `--platforms=//constraints/platforms:wasm32_wasi`.
-6. **Keep `//bootstrap:machine-structs` in `//bootstrap/racketize:module`'s `deps`:**
-   Even though `racketize/module.rkt` does not `require` `machine-structs.rkt` at phase 0, dynamic `eval-syntax` callers (`run-program`, `module-test`) rely on `machine-structs-path` (`define-runtime-path "../machine-structs.rkt"`) being present in runfiles.
+6. **Keep `//bootstrap:machine-structs` and `//bootstrap:primitives` in `//bootstrap/racketize:module`'s `deps`:**
+   Even though `racketize/module.rkt` does not `require` `machine-structs.rkt` or `primitives.rkt` at phase 0, dynamic `eval-syntax` callers (`run-program`, `module-test`) rely on `machine-structs-path` (`define-runtime-path "../machine-structs.rkt"`) and `primitives-path` (`define-runtime-path "../primitives.rkt"`) being present in runfiles.
 7. **Keep `run-program` namespaces isolated:**
-   Always construct a fresh `(make-empty-namespace)` and `namespace-attach-module` `'racket/base` and `machine-structs-path`. Do **not** use `namespace-anchor->empty-namespace`, which shares the host module registry across calls and breaks when multiple tests define the same YASPL module name.
+   Always construct a fresh `(make-empty-namespace)` and `namespace-attach-module` `'racket/base`, `machine-structs-path`, and `prim-mod-path` (`(submod (file <primitives-path>) prim)`). Do **not** use `namespace-anchor->empty-namespace`, which shares the host module registry across calls and breaks when multiple tests define the same YASPL module name.
 
 ### Restricted Bootstrap YASPL Subset
 
@@ -208,7 +209,7 @@ bazel build --define yaspl_bootstrap=true //:all_binaries
 - **Verify `compiler-racketized_rkt.zo` portability and runfiles separation:**
   ```bash
   bazel build //bootstrap:bootstrapper
-  # Check that all 142 submodules import only relative "machine-structs.rkt" / (submod ".." ...)
+  # Check that compiler-racketized submodules import only relative "machine-structs.rkt", (submod "primitives.rkt" prim), and (submod ".." ...)
   bazel run @minimal_racket//linux/v9.3:bin/racket -- --no-user-path -e '
     (parameterize ([read-accept-compiled #t])
       (define c (call-with-input-file "bazel-bin/bootstrap/compiled/compiler-racketized_rkt.zo" read))

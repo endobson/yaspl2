@@ -38,6 +38,7 @@ racket_library(
     srcs = ["primitives.rkt"],
     target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
+        ":machine-structs",
         ":parser-structs",
         ":signature-structs",
         ":type-structs",
@@ -90,11 +91,11 @@ racket_library(
     for_syntax_deps = [
         ":compiler",
         ":libraries",
-        ":primitives",
     ],
     target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":machine-structs",
+        ":primitives",
     ],
 )
 
