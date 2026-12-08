@@ -431,8 +431,6 @@ YASPL
                 'failed)
 
   ;; 3. End-to-end YASPL tests via load-modules + run-program
-  ;;    (Combined into a single run-program call because upstream bootstrap/compiler.rkt
-  ;;     uses namespace-anchor->empty-namespace, which shares the module registry across calls.)
   (let-values ([(modules signatures)
                 (load-sources (list (cons "match-define.yaspl" match-define-source)
                                     (cons "case-matching.yaspl" case-matching-source)

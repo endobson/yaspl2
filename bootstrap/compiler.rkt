@@ -6,28 +6,31 @@
   "racketize/module.rkt"
   "topo-sort.rkt"
   racket/list
+  racket/runtime-path
   racket/set
   racket/hash)
 (provide
   run-program
+  run-compiled-program
   (struct-out program-result))
 
 
 (struct program-result (exit-code error-info stdout stderr))
 (define-namespace-anchor anchor)
+(define-runtime-path machine-structs-path "machine-structs.rkt")
 
 (define (run-program modules signatures module-name main-name #:stdin stdin-bytes
                      #:args [supplied-args empty])
   (define racket-modules (racketize-modules modules signatures))
-  (define ns (namespace-anchor->empty-namespace anchor))
+  (define ns (make-empty-namespace))
+  (define host-ns (namespace-anchor->namespace anchor))
+  (namespace-attach-module host-ns 'racket/base ns)
+  (namespace-attach-module host-ns machine-structs-path ns)
   (parameterize ([current-namespace ns])
     (namespace-require 'racket/base))
+  (eval (make-prim-module-datum `(file ,(path->string machine-structs-path))) ns)
   (eval-syntax
     #`(begin
-        (module prim racket/base
-          (provide (all-defined-out))
-          #,@(for/list ([(prim-name prim-val) (in-hash supported-primitives)])
-              `(define ,prim-name ,prim-val)))
         #,@racket-modules)
     ns)
   (define main-fun
@@ -38,7 +41,9 @@
              [,main-name main-fun]))
          main-fun)
       ns))
+  (run-compiled-program main-fun #:stdin stdin-bytes #:args supplied-args))
 
+(define (run-compiled-program main-fun #:stdin stdin-bytes #:args [supplied-args empty])
   (define process-args (cons #"/binary-path" supplied-args))
   (define merged-process-args
     (apply bytes-append (map (lambda (arg) (bytes-append arg #"\0")) process-args)))
