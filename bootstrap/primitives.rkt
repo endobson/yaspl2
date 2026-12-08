@@ -4,8 +4,6 @@
   "parser-structs.rkt"
   "type-structs.rkt"
   "signature-structs.rkt"
-  racket/match
-  racket/hash
   racket/list
   racket/syntax
   (for-syntax

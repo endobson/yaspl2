@@ -7,8 +7,7 @@
   "topo-sort.rkt"
   racket/list
   racket/runtime-path
-  racket/set
-  racket/hash)
+  racket/set)
 (provide
   run-program
   run-compiled-program
