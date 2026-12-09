@@ -1,0 +1,1090 @@
+#:module (yaspl wasm-linker-test)
+#:import {
+  (bytes)
+  (data lifted-primitives)
+  (either)
+  (formats web-assembly)
+  (formats web-assembly-object)
+  (list)
+  (maybe)
+  (prim)
+  (tuples)
+  (yaspl wasm-linker)
+  (yunit)
+}
+(export
+  (#:values main))
+(types)
+
+(define (expect-signed-leb128-at [buf : Bytes] [pos : Int] [expected : Int])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (read-signed-leb128 buf pos (bytes-length buf))
+      [(left err) (just (failure err))]
+      [(right (tuple2 (lifted-int v) _)) (expect-equal/int v expected)])))
+
+(define (expect-unsigned-leb128-at [buf : Bytes] [pos : Int] [expected : Int])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (read-unsigned-leb128 buf pos (bytes-length buf))
+      [(left err) (just (failure err))]
+      [(right (tuple2 (lifted-int v) _)) (expect-equal/int v expected)])))
+
+(define (make-env-func-import [type-idx : Int] [name : Bytes]) : Import
+  (import #"env" name (function-import type-idx)))
+
+(define (linear-mem-import) : Import
+  (import #"env" #"__linear_memory" (memory-import (limits-min 0))))
+
+(define (indirect-table-import) : Import
+  (import #"env" #"__indirect_function_table" (table-import (funcref-reftype) (limits-min 0))))
+
+(define (make-fn [type-idx : Int] [locals : (List ValueType)] [insts : (List Instruction)])
+  : WasmObjectFunction
+  (match-define (tuple2 body relocs) (encode-function-body/relocs locals insts))
+  (wasm-object-function type-idx body relocs))
+
+(define (test-cross-call-data-and-indirect) : (Maybe FailedAssertion)
+  ;; Object A:
+  ;;   imports: linear_mem, table, wasi.fd_write (f-imp 0), env.callee (f-imp 1)
+  ;;   func _start (func idx 2, sym 4):
+  ;;     calls callee (sym 1), calls indirect callee via table_idx (sym 1, type 1),
+  ;;     loads address of msg + addend 3 (sym 2, addend 3), calls wasi.fd_write (sym 0)
+  ;;   dead function dead_func (func idx 3, sym 5) -> should be GC'd
+  ;;   data segment ".data.dead" (seg 0, sym 6): 8 bytes magic -> should be GC'd
+  (match-define t-wasi (function-type (varargs list (i32) (i32) (i32) (i32)) (varargs list (i32))))
+  (match-define t-callee (function-type (varargs list (i64)) (varargs list (i64))))
+  (match-define t-start (function-type (empty) (empty)))
+  (match-define f-start
+    (make-fn 2 (empty)
+      (varargs list
+        (const-i64-inst 10)
+        (reloc-call-inst 1 1)
+        (drop-inst)
+        (const-i64-inst 20)
+        (reloc-const-i64-table-index-inst 1)
+        (wrap-i64-i32-inst)
+        (reloc-call-indirect-inst 1 0)
+        (drop-inst)
+        (reloc-const-i64-memory-addr-inst 2 3)
+        (drop-inst)
+        (const-i32-inst 1)
+        (const-i32-inst 0)
+        (const-i32-inst 0)
+        (const-i32-inst 0)
+        (reloc-call-inst 0 0)
+        (drop-inst))))
+  (match-define f-dead
+    (make-fn 2 (empty)
+      (varargs list (const-i64-inst 0) (drop-inst))))
+  (match-define obj-a
+    (wasm-object
+      (varargs list t-wasi t-callee t-start)
+      (varargs list
+        (linear-mem-import)
+        (indirect-table-import)
+        (import #"wasi_snapshot_preview1" #"fd_write" (function-import 0))
+        (make-env-func-import 1 #"callee"))
+      (varargs list f-start f-dead)
+      (empty)
+      (varargs list
+        (wasm-object-data-segment #".data.dead" 3 0 #"\xDE\xAD\xBE\xEF\xCA\xFE\xBA\xBE" (empty)))
+      (varargs list
+        ;; sym 0: undefined wasi fd_write (import 0)
+        (wasm-func-symbol (wasm-sym-undefined) 0 #"fd_write")
+        ;; sym 1: undefined env.callee (import 1)
+        (wasm-func-symbol
+          (bitwise-ior (wasm-sym-undefined) (wasm-sym-explicit-name))
+          1 #"callee")
+        ;; sym 2: undefined data msg
+        (wasm-data-symbol (wasm-sym-undefined) #"msg" (nothing))
+        ;; sym 3: defined dead_func (def 1 => fidx 3)
+        (wasm-func-symbol (wasm-sym-binding-global) 3 #"dead_func")
+        ;; sym 4: exported _start (def 0 => fidx 2)
+        (wasm-func-symbol (wasm-sym-exported) 2 #"_start")
+        ;; sym 5: dead data sym
+        (wasm-data-symbol (wasm-sym-binding-local) #"dead_data" (just (wasm-data-symbol-def 0 0 8))))
+      (empty)))
+
+  ;; Object B:
+  ;;   imports: linear_mem, table, wasi.fd_write (f-imp 0, should deduplicate!)
+  ;;   data seg 0: "abcdef" (p2align 0) -> lands at 1024
+  ;;   data seg 1: 16 bytes referencing msg (sym 1) + callee table ptr (sym 0) (p2align 8 -> 1280)
+  ;;   func callee (def 0 => fidx 1): returns i64.const 42 after touching wasi fd_write
+  (match-define f-callee
+    (make-fn 1 (empty)
+      (varargs list
+        (const-i32-inst 1)
+        (const-i32-inst 0)
+        (const-i32-inst 0)
+        (const-i32-inst 0)
+        (reloc-call-inst 2 0)
+        (drop-inst)
+        (const-i64-inst 42))))
+  (match-define seg1-with-table
+    (make-bytes 16))
+  (match-define seg1-relocs-full
+    (varargs list
+      (wasm-relocation (r-wasm-memory-addr-i64) 0 1 2)
+      (wasm-relocation (r-wasm-table-index-i64) 8 0 0)))
+  (match-define obj-b
+    (wasm-object
+      (varargs list t-wasi t-callee)
+      (varargs list
+        (linear-mem-import)
+        (indirect-table-import)
+        (import #"wasi_snapshot_preview1" #"fd_write" (function-import 0)))
+      (varargs list f-callee)
+      (empty)
+      (varargs list
+        (wasm-object-data-segment #".rodata.msg" 0 0 #"abcdef" (empty))
+        ;; sym 3 uses wasm-sym-no-strip so it stays alive even if unreferenced.
+        (wasm-object-data-segment #".data.ptr" 8 0 seg1-with-table seg1-relocs-full))
+      (varargs list
+        ;; sym 0: callee (def 0 => fidx 1)
+        (wasm-func-symbol (wasm-sym-binding-global) 1 #"callee")
+        ;; sym 1: msg at seg 0 off 0 size 6 (no-strip before ptr_table so seg 0 lands at 1024)
+        (wasm-data-symbol (wasm-sym-no-strip) #"msg" (just (wasm-data-symbol-def 0 0 6)))
+        ;; sym 2: wasi fd_write (imp 0)
+        (wasm-func-symbol (wasm-sym-undefined) 0 #"fd_write")
+        ;; sym 3: seg 1 no-strip so it stays alive even if not referenced
+        (wasm-data-symbol
+          (wasm-sym-no-strip)
+          #"ptr_table"
+          (just (wasm-data-symbol-def 1 0 16))))
+      (empty)))
+  (case (serialize-wasm-object obj-b)
+    [(left err) (just (failure err))]
+    [(right obj-b-bytes)
+     (case (deserialize-wasm-object obj-b-bytes)
+       [(left err) (just (failure err))]
+       [(right roundtrip-b)
+        (case (serialize-wasm-object obj-a)
+          [(left err) (just (failure err))]
+          [(right obj-a-bytes)
+           (case (serialize-wasm-object roundtrip-b)
+             [(left err) (just (failure err))]
+             [(right roundtrip-b-bytes)
+              (case (link-wasm-object-files (varargs list obj-a-bytes roundtrip-b-bytes))
+                [(left err) (just (failure err))]
+                [(right wasm-bytes)
+                 (case (parse-wasm-sections wasm-bytes)
+                   [(left err) (just (failure err))]
+                   [(right secs)
+                    (match-define data-sec
+                      (case (find-wasm-section secs 11)
+                        [(just p) p]
+                        [(nothing) #""]))
+                    (match-define table-sec
+                      (case (find-wasm-section secs 4)
+                        [(just p) p]
+                        [(nothing) #""]))
+                    (match-define elem-sec
+                      (case (find-wasm-section secs 9)
+                        [(just p) p]
+                        [(nothing) #""]))
+                    (match-define imp-sec
+                      (case (find-wasm-section secs 2)
+                        [(just p) p]
+                        [(nothing) #""]))
+                    (match-define func-sec
+                      (case (find-wasm-section secs 3)
+                        [(just p) p]
+                        [(nothing) #""]))
+                    (match-define exp-sec
+                      (case (find-wasm-section secs 7)
+                        [(just p) p]
+                        [(nothing) #""]))
+                    ((and-check
+                       (varargs list
+                         ;; Dead segment was stripped!
+                         (lambda ()
+                           (expect-equal/boolean
+                             (bytes-contains? wasm-bytes #"\xDE\xAD\xBE\xEF\xCA\xFE\xBA\xBE")
+                             #f))
+                         ;; Dead func was stripped -> only 2 defined funcs (_start, callee)!
+                         (lambda ()
+                           (expect-equal/int (u8->s64 (bytes-ref func-sec 0)) 2))
+                         ;; WASI fd_write was deduplicated -> 1 import total!
+                         (lambda ()
+                           (expect-equal/int (u8->s64 (bytes-ref imp-sec 0)) 1))
+                         ;; Table has limits min=2 max=2 (slot 0 null, slot 1 callee)!
+                         (lambda ()
+                           (expect-equal/bytes table-sec #"\x01\x70\x01\x02\x02"))
+                         ;; Element segment starts at i32.const 1!
+                         (expect-signed-leb128-at elem-sec 3 1)
+                         ;; Exports include memory + _start (2 exports)
+                         (lambda ()
+                           (expect-equal/int (u8->s64 (bytes-ref exp-sec 0)) 2))
+                         ;; Active data prefix checks: count=1, i32.const 1024
+                         (lambda ()
+                           (expect-equal/int (u8->s64 (bytes-ref data-sec 0)) 1))
+                         (expect-signed-leb128-at data-sec 3 1024)
+                         ;; Data[8..14] == "abcdef"
+                         (lambda ()
+                           (expect-equal/bytes (subbytes data-sec 8 14) #"abcdef"))
+                         ;; Data[8+256 .. 8+264] == 1026 (msg + addend 2)
+                         (lambda ()
+                           (expect-equal/int (u64->s64 (bytes-ref/u64-le data-sec (+ 8 256))) 1026))
+                         ;; Data[8+264 .. 8+272] == 1 (table slot 1 for callee!)
+                         (lambda ()
+                           (expect-equal/int (u64->s64 (bytes-ref/u64-le data-sec (+ 8 264))) 1)))))])])])])])]))
+
+(define (test-heap-base-and-globals) : (Maybe FailedAssertion)
+  ;; Object defines:
+  ;;   1 global (mut i64, init 0) at global idx 0 (sym 1 = #"my_global")
+  ;;   1 data segment of 5 bytes (p2align 0) => [1024..1029), heap_base = align8(1029) = 1032!
+  ;;   1 function _start storing __heap_base (sym 0) into my_global, also has a reloc referencing
+  ;;   that data segment (sym 2) so it is retained.
+  (match-define t-start (function-type (empty) (empty)))
+  (match-define (tuple2 body relocs)
+    (encode-function-body/relocs
+      (empty)
+      (varargs list
+        (reloc-const-i64-memory-addr-inst 0 0)
+        (reloc-global-set-inst 1 0)
+        (reloc-const-i64-memory-addr-inst 2 0)
+        (drop-inst))))
+  (match-define obj
+    (wasm-object
+      (varargs list t-start)
+      (varargs list (linear-mem-import) (indirect-table-import))
+      (varargs list (wasm-object-function 0 body relocs))
+      (varargs list (global (global-type #t (i64)) (varargs list (const-i64-inst 0))))
+      (varargs list (wasm-object-data-segment #".rodata.five" 0 0 #"12345" (empty)))
+      (varargs list
+        (wasm-data-symbol (wasm-sym-undefined) #"__heap_base" (nothing))
+        (wasm-global-symbol (wasm-sym-binding-global) 0 #"my_global")
+        (wasm-data-symbol (wasm-sym-binding-global) #"five" (just (wasm-data-symbol-def 0 0 5)))
+        (wasm-func-symbol (wasm-sym-exported) 0 #"_start"))
+      (empty)))
+  (case (link-wasm-objects (varargs list obj))
+    [(left err) (just (failure err))]
+    [(right wasm-bytes)
+     (case (parse-wasm-sections wasm-bytes)
+       [(left err) (just (failure err))]
+       [(right secs)
+        (match-define code-sec
+          (case (find-wasm-section secs 10)
+            [(just p) p]
+            [(nothing) #""]))
+        (match-define global-sec
+          (case (find-wasm-section secs 6)
+            [(just p) p]
+            [(nothing) #""]))
+        (match-define table-sec
+          (case (find-wasm-section secs 4)
+            [(just p) p]
+            [(nothing) #""]))
+        ((and-check
+           (varargs list
+             (lambda () (expect-equal/int (u8->s64 (bytes-ref global-sec 0)) 1))
+             ;; Table emitted with min=1, max=1 even when no indirect calls exist!
+             (lambda () (expect-equal/bytes table-sec #"\x01\x70\x01\x01\x01"))
+             ;; __heap_base patched to align_up(1029, 8) = 1032
+             (expect-signed-leb128-at code-sec 4 1032)
+             ;; "five" patched to 1024 (after 0x42(3) + 10B + 0x24(14) + 5B + 0x42(20) => offset 21)
+             (expect-signed-leb128-at code-sec 21 1024))))])]))
+
+(define (test-local-symbols-no-collision) : (Maybe FailedAssertion)
+  ;; Both objects define a local function #"helper" and local data #"lit".
+  (match-define t-v (function-type (empty) (varargs list (i64))))
+  (match-define t-start (function-type (empty) (empty)))
+  (match-define obj-1-fixed
+    (wasm-object
+      (varargs list t-v t-start)
+      (varargs list (linear-mem-import) (indirect-table-import) (make-env-func-import 0 #"entry2"))
+      (varargs list
+        (make-fn 0 (empty) (varargs list (reloc-const-i64-memory-addr-inst 1 0)))
+        (make-fn 1 (empty) (varargs list (reloc-call-inst 0 1) (drop-inst) (reloc-call-inst 2 0) (drop-inst))))
+      (empty)
+      (varargs list (wasm-object-data-segment #".rodata" 0 0 #"OBJ1" (empty)))
+      (varargs list
+        (wasm-func-symbol (wasm-sym-binding-local) 1 #"helper")
+        (wasm-data-symbol (wasm-sym-binding-local) #"lit" (just (wasm-data-symbol-def 0 0 4)))
+        (wasm-func-symbol (wasm-sym-undefined) 0 #"entry2")
+        (wasm-func-symbol (wasm-sym-exported) 2 #"_start"))
+      (empty)))
+  (match-define obj-2
+    (wasm-object
+      (varargs list t-v)
+      (varargs list (linear-mem-import) (indirect-table-import))
+      (varargs list
+        (make-fn 0 (empty) (varargs list (reloc-const-i64-memory-addr-inst 1 0)))
+        (make-fn 0 (empty) (varargs list (reloc-call-inst 0 0))))
+      (empty)
+      (varargs list (wasm-object-data-segment #".rodata" 0 0 #"OBJ2" (empty)))
+      (varargs list
+        (wasm-func-symbol (wasm-sym-binding-local) 0 #"helper")
+        (wasm-data-symbol (wasm-sym-binding-local) #"lit" (just (wasm-data-symbol-def 0 0 4)))
+        (wasm-func-symbol (wasm-sym-binding-global) 1 #"entry2"))
+      (empty)))
+  (case (link-wasm-objects (varargs list obj-1-fixed obj-2))
+    [(left err) (just (failure err))]
+    [(right wasm-bytes)
+     ((and-check
+        (varargs list
+          (lambda () (expect-equal/boolean (bytes-contains? wasm-bytes #"OBJ1") #t))
+          (lambda () (expect-equal/boolean (bytes-contains? wasm-bytes #"OBJ2") #t)))))]))
+
+(define (test-all-reloc-variants-and-tail-calls) : (Maybe FailedAssertion)
+  ;; Covers remaining memory/table relocation widths, negative data addend,
+  ;; reloc-return-call-inst, and reloc-return-call-indirect-inst.
+  (match-define t-void-i64 (function-type (empty) (varargs list (i64))))
+  (match-define f-start
+    (make-fn 0 (empty)
+      (varargs list
+        (reloc-const-i64-table-index-inst 1)
+        (wrap-i64-i32-inst)
+        (reloc-return-call-indirect-inst 0 0))))
+  (match-define f-helper
+    (make-fn 0 (empty)
+      (varargs list (reloc-return-call-inst 2 1))))
+  (match-define f-leaf
+    (make-fn 0 (empty)
+      (varargs list (const-i64-inst 9))))
+  ;; Data segment payload layout (p2align 0 -> addr 1024, seg len 34):
+  ;;   [0..5)  : "HELLO"
+  ;;   [5..10) : r-wasm-memory-addr-leb    -> 1024 + 5 - 2 = 1027 (sym 0, addend -2)
+  ;;   [10..15): r-wasm-memory-addr-sleb   -> 1029 + 0 = 1029 (sym 0, addend 0)
+  ;;   [15..19): r-wasm-memory-addr-i32    -> 1029 + 1 = 1030 (sym 0, addend 1)
+  ;;   [19..29): r-wasm-memory-addr-leb64  -> 1029 + 3 = 1032 (sym 0, addend 3)
+  ;;   [29..34): r-wasm-table-index-sleb   -> 1 (sym 1 = f-helper)
+  ;;   [34..38): r-wasm-table-index-i32    -> 1 (sym 1 = f-helper)
+  (match-define seg-buf
+    (let ([b (make-bytes 38)])
+      (begin
+        (bytes-copy! #"HELLO" 0 5 b 0)
+        b)))
+  (match-define seg-relocs
+      (varargs list
+        (wasm-relocation (r-wasm-memory-addr-leb) 5 0 (- 0 2))
+        (wasm-relocation (r-wasm-memory-addr-sleb) 10 0 0)
+        (wasm-relocation (r-wasm-memory-addr-i32) 15 0 1)
+        (wasm-relocation (r-wasm-memory-addr-leb64) 19 0 3)
+        (wasm-relocation (r-wasm-table-index-sleb) 29 1 0)
+        (wasm-relocation (r-wasm-table-index-i32) 34 1 0)))
+    (match-define obj
+      (wasm-object
+        (varargs list t-void-i64)
+        (varargs list (linear-mem-import) (indirect-table-import))
+        (varargs list f-start f-helper f-leaf)
+        (empty)
+        (varargs list (wasm-object-data-segment #".data.relocs" 0 0 seg-buf seg-relocs))
+        (varargs list
+          (wasm-data-symbol (wasm-sym-no-strip) #"hello_mid" (just (wasm-data-symbol-def 0 5 0)))
+          (wasm-func-symbol (wasm-sym-binding-global) 1 #"helper")
+          (wasm-func-symbol (wasm-sym-binding-global) 2 #"leaf")
+          (wasm-func-symbol (wasm-sym-exported) 0 #"_start"))
+        (varargs list (wasm-target-feature (feature-used) #"tail-call"))))
+    (case (link-wasm-objects (varargs list obj))
+      [(left err) (just (failure err))]
+      [(right wasm-bytes)
+       (case (parse-wasm-sections wasm-bytes)
+         [(left err) (just (failure err))]
+         [(right secs)
+          (match-define data-sec
+            (case (find-wasm-section secs 11)
+              [(just p) p]
+              [(nothing) #""]))
+          ;; Data payload starts at byte 7 of data-sec:
+          ;;   0x01(count), 0x00(memidx), 0x41 0x80 0x08 (i32.const 1024), 0x0B(end), 0x26(len=38)
+          ((and-check
+             (varargs list
+               (lambda () (expect-equal/bytes (subbytes data-sec 7 12) #"HELLO"))
+               (expect-unsigned-leb128-at data-sec (+ 7 5) 1027)
+               (expect-signed-leb128-at data-sec (+ 7 10) 1029)
+               (lambda () (expect-equal/int (bytes-ref/quad-le data-sec (+ 7 15)) 1030))
+               (expect-unsigned-leb128-at data-sec (+ 7 19) 1032)
+               (expect-signed-leb128-at data-sec (+ 7 29) 1)
+               (lambda () (expect-equal/int (bytes-ref/quad-le data-sec (+ 7 34)) 1)))))])]))
+
+(define (test-globals-init-host-dedup-and-aliases) : (Maybe FailedAssertion)
+  ;; Object A:
+  ;;   global imports: 0 = env.env_g (immutable i64), 1 = host.const_g (immutable i64)
+  ;;   defined global 0 (idx 2): (global (immutable i64) (global-get-inst 1)) -> exported #"exp_host_global"
+  ;;     After linking, env.env_g disappears, so host.const_g becomes final global 0 and
+  ;;     global-get-inst 1 MUST be remapped to global-get-inst 0!
+  ;;   defined func 0: reads env_g (sym 0), exported via TWO symbols #"primary_fn" and #"alias_fn"
+  (match-define t-i64 (function-type (empty) (varargs list (i64))))
+  (match-define g-const-i64 (global-type #f (i64)))
+  (match-define obj-a
+    (wasm-object
+      (varargs list t-i64)
+      (varargs list
+        (linear-mem-import)
+        (indirect-table-import)
+        (import #"env" #"env_g" (global-import g-const-i64))
+        (import #"host" #"const_g" (global-import g-const-i64)))
+      (varargs list (make-fn 0 (empty) (varargs list (reloc-global-get-inst 0 0))))
+      (varargs list (global g-const-i64 (varargs list (global-get-inst 1))))
+      (empty)
+      (varargs list
+        (wasm-global-symbol (wasm-sym-undefined) 0 #"env_g")
+        (wasm-global-symbol (wasm-sym-exported) 2 #"exp_host_global")
+        (wasm-func-symbol (wasm-sym-exported) 0 #"primary_fn")
+        (wasm-func-symbol (wasm-sym-exported) 0 #"alias_fn"))
+      (empty)))
+  ;; Object B:
+  ;;   global import 0: unused host.dead_g (used only by dead global -> MUST be GC'd!)
+  ;;   global import 1: host.const_g (deduplicated with Object A!)
+  ;;   defined global 0 (idx 2): #"env_g" (i64.const 77)
+  ;;   defined global 1 (idx 3): #"dead_g" referencing dead host global import 0 (GC'd!)
+  ;;   defined global 2 (idx 4): #"alive_via_host" referencing host.const_g (idx 1) + no-strip
+  (match-define obj-b
+    (wasm-object
+      (empty)
+      (varargs list
+        (linear-mem-import)
+        (indirect-table-import)
+        (import #"host" #"dead_g" (global-import g-const-i64))
+        (import #"host" #"const_g" (global-import g-const-i64)))
+      (empty)
+      (varargs list
+        (global g-const-i64 (varargs list (const-i64-inst 77)))
+        (global g-const-i64 (varargs list (global-get-inst 0)))
+        (global g-const-i64 (varargs list (global-get-inst 1))))
+      (empty)
+      (varargs list
+        (wasm-global-symbol (wasm-sym-binding-global) 2 #"env_g")
+        (wasm-global-symbol (wasm-sym-binding-local) 3 #"dead_g")
+        (wasm-global-symbol (wasm-sym-no-strip) 4 #"alive_via_host"))
+      (empty)))
+  (case (link-wasm-objects (varargs list obj-a obj-b))
+    [(left err) (just (failure err))]
+    [(right wasm-bytes)
+     (case (parse-wasm-sections wasm-bytes)
+       [(left err) (just (failure err))]
+       [(right secs)
+        (match-define imp-sec
+          (case (find-wasm-section secs 2)
+            [(just p) p]
+            [(nothing) #""]))
+        (match-define global-sec
+          (case (find-wasm-section secs 6)
+            [(just p) p]
+            [(nothing) #""]))
+        (match-define exp-sec
+          (case (find-wasm-section secs 7)
+            [(just p) p]
+            [(nothing) #""]))
+        ((and-check
+           (varargs list
+             ;; Only 1 host import (host.const_g); host.dead_g was GC'd!
+             (lambda () (expect-equal/int (u8->s64 (bytes-ref imp-sec 0)) 1))
+             (lambda () (expect-equal/boolean (bytes-contains? wasm-bytes #"dead_g") #f))
+             ;; 3 live defined globals: exp_host_global (remapped get 0), alive_via_host (remapped get 0), env_g
+             (lambda ()
+               (expect-equal/bytes global-sec
+                 #"\x03\x7E\x00\x23\x00\x0B\x7E\x00\x23\x00\x0B\x7E\x00\x42\xCD\x00\x0B"))
+             ;; Exports: memory + exp_host_global + primary_fn + alias_fn = 4
+             (lambda () (expect-equal/int (u8->s64 (bytes-ref exp-sec 0)) 4))
+             (lambda () (expect-equal/boolean (bytes-contains? exp-sec #"alias_fn") #t))
+             (lambda () (expect-equal/boolean (bytes-contains? exp-sec #"primary_fn") #t)))))])]))
+
+(define (test-host-import-not-hijacked) : (Maybe FailedAssertion)
+  ;; Object A calls explicit host import wasi_snapshot_preview1.fd_write.
+  ;; Object B defines an unrelated global function ALSO named #"fd_write".
+  ;; Linker MUST keep wasi_snapshot_preview1.fd_write as a host import instead of hijacking it.
+  (match-define t-wasi (function-type (varargs list (i32) (i32) (i32) (i32)) (varargs list (i32))))
+  (match-define t-start (function-type (empty) (empty)))
+  (match-define obj-a
+    (wasm-object
+      (varargs list t-wasi t-start)
+      (varargs list
+        (linear-mem-import)
+        (indirect-table-import)
+        (import #"wasi_snapshot_preview1" #"fd_write" (function-import 0)))
+      (varargs list
+        (make-fn 1 (empty)
+          (varargs list
+            (const-i32-inst 1)
+            (const-i32-inst 0)
+            (const-i32-inst 0)
+            (const-i32-inst 0)
+            (reloc-call-inst 0 0)
+            (drop-inst))))
+      (empty)
+      (empty)
+      (varargs list
+        (wasm-func-symbol (wasm-sym-undefined) 0 #"fd_write")
+        (wasm-func-symbol (wasm-sym-exported) 1 #"_start"))
+      (empty)))
+  (match-define obj-b
+    (wasm-object
+      (varargs list t-start)
+      (varargs list (linear-mem-import) (indirect-table-import))
+      (varargs list (make-fn 0 (empty) (varargs list (nop-inst))))
+      (empty)
+      (empty)
+      (varargs list (wasm-func-symbol (wasm-sym-binding-global) 0 #"fd_write"))
+      (empty)))
+  (case (link-wasm-objects (varargs list obj-a obj-b))
+    [(left err) (just (failure err))]
+    [(right wasm-bytes)
+     (case (parse-wasm-sections wasm-bytes)
+       [(left err) (just (failure err))]
+       [(right secs)
+        (match-define imp-sec
+          (case (find-wasm-section secs 2)
+            [(just p) p]
+            [(nothing) #""]))
+        ((and-check
+           (varargs list
+             (lambda () (expect-equal/int (u8->s64 (bytes-ref imp-sec 0)) 1))
+             (lambda ()
+               (expect-equal/boolean (bytes-contains? imp-sec #"wasi_snapshot_preview1") #t)))))])]))
+
+(define (test-target-features-and-env-limits) : (Maybe FailedAssertion)
+  ;; Object A requests min=3 pages, min=2 table slots, requires "sign-ext", uses "tail-call" twice.
+  ;; Object B has max=4 pages, max=5 table slots, enables "sign-ext" and "simd128", plus a p2align 16 seg.
+  (match-define t0 (function-type (empty) (empty)))
+  (match-define obj-a
+    (wasm-object
+      (varargs list t0)
+      (varargs list
+        (import #"env" #"__linear_memory" (memory-import (limits-min 3)))
+        (import #"env" #"__indirect_function_table" (table-import (funcref-reftype) (limits-min 2))))
+      (varargs list (make-fn 0 (empty) (varargs list (nop-inst))))
+      (empty)
+      (empty)
+      (varargs list (wasm-func-symbol (wasm-sym-exported) 0 #"_start"))
+      (varargs list
+        (wasm-target-feature (feature-used) #"tail-call")
+        (wasm-target-feature (feature-required) #"sign-ext")
+        (wasm-target-feature (feature-used) #"tail-call"))))
+  (match-define obj-b
+    (wasm-object
+      (empty)
+      (varargs list
+        (import #"env" #"__linear_memory" (memory-import (limits-min-max 1 4)))
+        (import #"env" #"__indirect_function_table" (table-import (funcref-reftype) (limits-min-max 0 5))))
+      (empty)
+      (empty)
+      ;; p2align=16 aligns to 65536, so heap_base=65544 -> 2 pages (< req min 3 -> mem min is 3)
+      (varargs list (wasm-object-data-segment #".data.aligned" 16 0 #"A" (empty)))
+      (varargs list (wasm-data-symbol (wasm-sym-no-strip) #"big_seg" (just (wasm-data-symbol-def 0 0 1))))
+      (varargs list
+        (wasm-target-feature (feature-used) #"sign-ext")
+        (wasm-target-feature (feature-used) #"simd128"))))
+  (case (link-wasm-objects (varargs list obj-a obj-b))
+    [(left err) (just (failure err))]
+    [(right wasm-bytes)
+     (case (parse-wasm-sections wasm-bytes)
+       [(left err) (just (failure err))]
+       [(right secs)
+        (match-define table-sec
+          (case (find-wasm-section secs 4)
+            [(just p) p]
+            [(nothing) #""]))
+        (match-define mem-sec
+          (case (find-wasm-section secs 5)
+            [(just p) p]
+            [(nothing) #""]))
+        (match-define feat-sec
+          (case (find-wasm-section secs 0)
+            [(just p) p]
+            [(nothing) #""]))
+        ((and-check
+           (varargs list
+             ;; Table honored min=2 -> min=2, max=2
+             (lambda () (expect-equal/bytes table-sec #"\x01\x70\x01\x02\x02"))
+             ;; Memory honored min=3
+             (lambda () (expect-equal/bytes mem-sec #"\x01\x00\x03"))
+             ;; Merged custom "target_features": sign-ext, simd128, tail-call in ascending order
+             (lambda ()
+               (expect-equal/bytes feat-sec
+                 #"\x0Ftarget_features\x03\x2B\x08sign-ext\x2B\x07simd128\x2B\x09tail-call")))))])]))
+
+(define (expect-link-fails [res : (Either Bytes Bytes)] [expected-prefix : Bytes])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case res
+      [(right _) (just (failure #"Expected link error, got success"))]
+      [(left err)
+       (if (starts-with? err expected-prefix)
+           (nothing)
+           (just (failure (bytes-append (varargs list #"Unexpected error: " err)))))])))
+
+(define (make-simple-global-obj [fn-name : Bytes] [data-name : Bytes] [export? : Boolean]) : WasmObject
+  (match-define t (function-type (empty) (empty)))
+  (wasm-object
+    (varargs list t)
+    (varargs list (linear-mem-import) (indirect-table-import))
+    (varargs list (make-fn 0 (empty) (varargs list (nop-inst))))
+    (empty)
+    (varargs list (wasm-object-data-segment #".data" 0 0 #"x" (empty)))
+    (varargs list
+      (wasm-func-symbol (if export? (wasm-sym-exported) (wasm-sym-binding-global)) 0 fn-name)
+      (wasm-data-symbol (wasm-sym-binding-global) data-name (just (wasm-data-symbol-def 0 0 1))))
+    (empty)))
+
+(define (make-global-init-obj [imports : (List Import)] [init : (List Instruction)]) : WasmObject
+  (wasm-object
+    (empty)
+    imports
+    (empty)
+    (varargs list (global (global-type #f (i32)) init))
+    (empty)
+    (varargs list (wasm-global-symbol (wasm-sym-no-strip) (length imports) #"g0"))
+    (empty)))
+
+(define (test-symbol-and-limit-errors) : (List TestCase)
+  (match-define t0 (function-type (empty) (empty)))
+  (match-define t-i32 (function-type (varargs list (i32)) (empty)))
+  (match-define g-const-i64 (global-type #f (i64)))
+  (match-define g-mut-i32 (global-type #t (i32)))
+
+  (match-define obj-weak
+    (wasm-object
+      (varargs list t0)
+      (varargs list (linear-mem-import) (indirect-table-import))
+      (varargs list (make-fn 0 (empty) (varargs list (nop-inst))))
+      (empty)
+      (empty)
+      (varargs list (wasm-func-symbol (wasm-sym-binding-weak) 0 #"weak_fn"))
+      (empty)))
+
+  (match-define obj-common
+    (wasm-object
+      (varargs list t0)
+      (varargs list (linear-mem-import) (indirect-table-import))
+      (varargs list (make-fn 0 (empty) (varargs list (nop-inst))))
+      (empty)
+      (empty)
+      (varargs list (wasm-func-symbol 3 0 #"common_fn"))
+      (empty)))
+
+  (match-define obj-undef-local
+    (wasm-object
+      (varargs list t0)
+      (varargs list (linear-mem-import) (indirect-table-import) (make-env-func-import 0 #"ext_fn"))
+      (empty)
+      (empty)
+      (empty)
+      (varargs list (wasm-func-symbol (bitwise-ior (wasm-sym-undefined) (wasm-sym-binding-local)) 0 #"ext_fn"))
+      (empty)))
+
+  (match-define obj-undef-exported
+    (wasm-object
+      (varargs list t0)
+      (varargs list (linear-mem-import) (indirect-table-import) (make-env-func-import 0 #"ext_fn"))
+      (empty)
+      (empty)
+      (empty)
+      (varargs list (wasm-func-symbol (bitwise-ior (wasm-sym-undefined) (wasm-sym-exported)) 0 #"ext_fn"))
+      (empty)))
+
+  (match-define obj-mem-export-collision (make-simple-global-obj #"memory" #"d_mem" #t))
+  (match-define obj-dup-export-a (make-simple-global-obj #"same_exp" #"d1" #t))
+  (match-define obj-dup-export-b
+    (wasm-object
+      (varargs list t0)
+      (varargs list (linear-mem-import) (indirect-table-import))
+      (varargs list (make-fn 0 (empty) (varargs list (nop-inst))))
+      (empty)
+      (empty)
+      (varargs list
+        (wasm-func-symbol (bitwise-ior (wasm-sym-binding-local) (wasm-sym-exported)) 0 #"same_exp"))
+      (empty)))
+
+  (match-define obj-sig-caller
+    (wasm-object
+      (varargs list t-i32 t0)
+      (varargs list (linear-mem-import) (indirect-table-import) (make-env-func-import 0 #"foo"))
+      (varargs list (make-fn 1 (empty) (varargs list (const-i32-inst 1) (reloc-call-inst 0 0))))
+      (empty)
+      (empty)
+      (varargs list
+        (wasm-func-symbol (wasm-sym-undefined) 0 #"foo")
+        (wasm-func-symbol (wasm-sym-exported) 1 #"_start"))
+      (empty)))
+  (match-define obj-sig-def (make-simple-global-obj #"foo" #"d_foo" #f))
+
+  (match-define obj-glob-mismatch-a
+    (wasm-object
+      (varargs list t0)
+      (varargs list
+        (linear-mem-import)
+        (indirect-table-import)
+        (import #"env" #"g_m" (global-import g-mut-i32)))
+      (varargs list (make-fn 0 (empty) (varargs list (reloc-global-get-inst 0 0) (drop-inst))))
+      (empty)
+      (empty)
+      (varargs list
+        (wasm-global-symbol (wasm-sym-undefined) 0 #"g_m")
+        (wasm-func-symbol (wasm-sym-exported) 0 #"_start"))
+      (empty)))
+  (match-define obj-glob-mismatch-b
+    (wasm-object
+      (empty)
+      (varargs list (linear-mem-import) (indirect-table-import))
+      (empty)
+      (varargs list (global g-const-i64 (varargs list (const-i64-inst 5))))
+      (empty)
+      (varargs list (wasm-global-symbol (wasm-sym-binding-global) 0 #"g_m"))
+      (empty)))
+
+  (match-define obj-host-glob-a
+    (wasm-object
+      (varargs list t0)
+      (varargs list
+        (linear-mem-import)
+        (indirect-table-import)
+        (import #"host" #"hg" (global-import g-const-i64)))
+      (varargs list (make-fn 0 (empty) (varargs list (reloc-global-get-inst 0 0) (drop-inst))))
+      (empty)
+      (empty)
+      (varargs list
+        (wasm-global-symbol (wasm-sym-undefined) 0 #"hg")
+        (wasm-func-symbol (wasm-sym-exported) 0 #"_start"))
+      (empty)))
+  (match-define obj-host-glob-b
+    (wasm-object
+      (varargs list t0)
+      (varargs list
+        (linear-mem-import)
+        (indirect-table-import)
+        (import #"host" #"hg" (global-import g-mut-i32)))
+      (varargs list (make-fn 0 (empty) (varargs list (reloc-global-get-inst 0 0) (drop-inst))))
+      (empty)
+      (empty)
+      (varargs list
+        (wasm-global-symbol (wasm-sym-undefined) 0 #"hg")
+        (wasm-func-symbol (wasm-sym-no-strip) 0 #"keep_b"))
+      (empty)))
+
+  (match-define obj-bad-mem-imp
+    (wasm-object
+      (empty)
+      (varargs list (import #"wasi" #"mem" (memory-import (limits-min 1))))
+      (empty) (empty) (empty) (empty) (empty)))
+  (match-define obj-bad-table-imp
+    (wasm-object
+      (empty)
+      (varargs list (import #"wasi" #"tbl" (table-import (funcref-reftype) (limits-min 1))))
+      (empty) (empty) (empty) (empty) (empty)))
+  (match-define obj-dup-mem-imp
+    (wasm-object
+      (empty)
+      (varargs list (linear-mem-import) (linear-mem-import))
+      (empty) (empty) (empty) (empty) (empty)))
+  (match-define obj-mem-max-zero
+    (wasm-object
+      (empty)
+      (varargs list (import #"env" #"__linear_memory" (memory-import (limits-min-max 0 0))))
+      (empty) (empty) (empty) (empty) (empty)))
+  (match-define obj-table-max-zero
+    (wasm-object
+      (empty)
+      (varargs list (import #"env" #"__indirect_function_table" (table-import (funcref-reftype) (limits-min-max 0 0))))
+      (empty) (empty) (empty) (empty) (empty)))
+
+  (varargs list
+    (test-case #"weak symbol rejected"
+      (expect-link-fails
+        (link-wasm-objects (varargs list obj-weak))
+        #"Unsupported weak symbol binding"))
+    (test-case #"common symbol rejected"
+      (expect-link-fails
+        (link-wasm-objects (varargs list obj-common))
+        #"Unsupported common symbol binding"))
+    (test-case #"undefined local symbol rejected"
+      (expect-link-fails
+        (link-wasm-objects (varargs list obj-undef-local))
+        #"Undefined symbol cannot have local binding"))
+    (test-case #"undefined exported symbol rejected"
+      (expect-link-fails
+        (link-wasm-objects (varargs list obj-undef-exported))
+        #"Undefined symbol cannot be exported"))
+    (test-case #"memory export collision rejected"
+      (expect-link-fails
+        (link-wasm-objects (varargs list obj-mem-export-collision))
+        #"Duplicate export name: memory"))
+    (test-case #"duplicate export name rejected"
+      (expect-link-fails
+        (link-wasm-objects (varargs list obj-dup-export-a obj-dup-export-b))
+        #"Duplicate export name:"))
+    (test-case #"cross-object function signature mismatch"
+      (expect-link-fails
+        (link-wasm-objects (varargs list obj-sig-caller obj-sig-def))
+        #"Function symbol signature mismatch:"))
+    (test-case #"cross-object global type mismatch"
+      (expect-link-fails
+        (link-wasm-objects (varargs list obj-glob-mismatch-a obj-glob-mismatch-b))
+        #"Global symbol type mismatch:"))
+    (test-case #"conflicting host global import type"
+      (expect-link-fails
+        (link-wasm-objects (varargs list obj-host-glob-a obj-host-glob-b))
+        #"Conflicting global import type:"))
+    (test-case #"unsupported non-env memory import"
+      (expect-link-fails
+        (link-wasm-objects (varargs list obj-bad-mem-imp))
+        #"Unsupported memory import:"))
+    (test-case #"unsupported non-env table import"
+      (expect-link-fails
+        (link-wasm-objects (varargs list obj-bad-table-imp))
+        #"Unsupported table import:"))
+    (test-case #"duplicate memory import in object"
+      (expect-link-fails
+        (link-wasm-objects (varargs list obj-dup-mem-imp))
+        #"Duplicate memory import in object"))
+    (test-case #"memory max limit exceeded"
+      (expect-link-fails
+        (link-wasm-objects (varargs list obj-mem-max-zero))
+        #"Linked memory initial pages exceed object memory max limit"))
+    (test-case #"table max limit exceeded"
+      (expect-link-fails
+        (link-wasm-objects (varargs list obj-table-max-zero))
+        #"Linked table size exceeds object table max limit"))))
+
+(define (test-linker-errors) : (List TestCase)
+  (match-define obj-dup-a (make-simple-global-obj #"dup_fn" #"data_a" #t))
+  (match-define obj-dup-b (make-simple-global-obj #"dup_fn" #"data_b" #f))
+
+  (match-define t0 (function-type (empty) (empty)))
+  (match-define t-i32 (function-type (varargs list (i32)) (empty)))
+  (match-define obj-undef-fn
+    (wasm-object
+      (varargs list t0)
+      (varargs list (linear-mem-import) (indirect-table-import) (make-env-func-import 0 #"missing_fn"))
+      (varargs list (make-fn 0 (empty) (varargs list (reloc-call-inst 0 0))))
+      (empty)
+      (empty)
+      (varargs list
+        (wasm-func-symbol (wasm-sym-undefined) 0 #"missing_fn")
+        (wasm-func-symbol (wasm-sym-exported) 1 #"_start"))
+      (empty)))
+
+  (match-define obj-undef-data
+    (wasm-object
+      (varargs list t0)
+      (varargs list (linear-mem-import) (indirect-table-import))
+      (varargs list (make-fn 0 (empty) (varargs list (reloc-const-i64-memory-addr-inst 0 0) (drop-inst))))
+      (empty)
+      (empty)
+      (varargs list
+        (wasm-data-symbol (wasm-sym-undefined) #"missing_data" (nothing))
+        (wasm-func-symbol (wasm-sym-exported) 0 #"_start"))
+      (empty)))
+
+  (match-define obj-kind-mismatch
+    (wasm-object
+      (varargs list t0)
+      (varargs list (linear-mem-import) (indirect-table-import))
+      (varargs list (make-fn 0 (empty) (varargs list (reloc-const-i64-memory-addr-inst 0 0) (drop-inst))))
+      (empty)
+      (empty)
+      (varargs list
+        (wasm-func-symbol (wasm-sym-exported) 0 #"_start"))
+      (empty)))
+
+  (match-define obj-host-a
+    (wasm-object
+      (varargs list t0 t-i32)
+      (varargs list
+        (linear-mem-import)
+        (indirect-table-import)
+        (import #"wasi_snapshot_preview1" #"proc_exit" (function-import 0)))
+      (varargs list (make-fn 0 (empty) (varargs list (reloc-call-inst 0 0))))
+      (empty)
+      (empty)
+      (varargs list
+        (wasm-func-symbol (wasm-sym-undefined) 0 #"proc_exit")
+        (wasm-func-symbol (wasm-sym-exported) 1 #"_start"))
+      (empty)))
+  (match-define obj-host-b
+    (wasm-object
+      (varargs list t-i32)
+      (varargs list
+        (linear-mem-import)
+        (indirect-table-import)
+        (import #"wasi_snapshot_preview1" #"proc_exit" (function-import 0)))
+      (varargs list (make-fn 0 (empty) (varargs list (const-i32-inst 0) (reloc-call-inst 0 0))))
+      (empty)
+      (empty)
+      (varargs list
+        (wasm-func-symbol (wasm-sym-undefined) 0 #"proc_exit")
+        (wasm-func-symbol (wasm-sym-no-strip) 1 #"helper_exit"))
+      (empty)))
+
+  (match-define obj-feat-used
+    (wasm-object
+      (empty) (empty) (empty) (empty) (empty) (empty)
+      (varargs list (wasm-target-feature (feature-used) #"simd128"))))
+  (match-define obj-feat-disallowed
+    (wasm-object
+      (empty) (empty) (empty) (empty) (empty) (empty)
+      (varargs list (wasm-target-feature (feature-disallowed) #"simd128"))))
+  (match-define obj-feat-required
+    (wasm-object
+      (empty) (empty) (empty) (empty) (empty) (empty)
+      (varargs list (wasm-target-feature (feature-required) #"sign-ext"))))
+  (match-define obj-feat-empty
+    (wasm-object (empty) (empty) (empty) (empty) (empty) (empty) (empty)))
+  (match-define obj-feat-intra-conflict
+    (wasm-object
+      (empty) (empty) (empty) (empty) (empty) (empty)
+      (varargs list
+        (wasm-target-feature (feature-used) #"simd128")
+        (wasm-target-feature (feature-disallowed) #"simd128"))))
+
+  (match-define obj-nonzero-addend
+    (wasm-object
+      (varargs list t0)
+      (varargs list (linear-mem-import) (indirect-table-import))
+      (varargs list
+        (wasm-object-function 0 #"\x00\x10\x80\x80\x80\x80\x00\x0B"
+          (varargs list (wasm-relocation (r-wasm-function-index-leb) 2 0 1))))
+      (empty)
+      (empty)
+      (varargs list (wasm-func-symbol (wasm-sym-exported) 0 #"_start"))
+      (empty)))
+  (match-define obj-oob-reloc
+    (wasm-object
+      (varargs list t0)
+      (varargs list (linear-mem-import) (indirect-table-import))
+      (varargs list
+        (wasm-object-function 0 #"\x00\x0B"
+          (varargs list (wasm-relocation (r-wasm-function-index-leb) 1 0 0))))
+      (empty)
+      (empty)
+      (varargs list (wasm-func-symbol (wasm-sym-exported) 0 #"_start"))
+      (empty)))
+  (match-define obj-neg-uleb-reloc
+    (wasm-object
+      (empty) (empty) (empty) (empty)
+      (varargs list
+        (wasm-object-data-segment #".data" 0 0 #"\x00\x00\x00\x00\x00"
+          (varargs list (wasm-relocation (r-wasm-memory-addr-leb) 0 0 (- 0 2000)))))
+      (varargs list
+        (wasm-data-symbol (wasm-sym-no-strip) #"d0" (just (wasm-data-symbol-def 0 0 5))))
+      (empty)))
+  (match-define obj-oob-data-sym
+    (wasm-object
+      (empty) (empty) (empty) (empty)
+      (varargs list (wasm-object-data-segment #".data" 0 0 #"abc" (empty)))
+      (varargs list
+        (wasm-data-symbol (wasm-sym-binding-global) #"bad_slice" (just (wasm-data-symbol-def 0 2 5))))
+      (empty)))
+
+  (append
+    (varargs list
+      (test-case #"duplicate global symbol"
+        (expect-link-fails
+          (link-wasm-objects (varargs list obj-dup-a obj-dup-b))
+          #"Duplicate symbol definition:"))
+      (test-case #"undefined function symbol"
+        (expect-link-fails
+          (link-wasm-objects (varargs list obj-undef-fn))
+          #"Undefined function symbol:"))
+      (test-case #"undefined data symbol"
+        (expect-link-fails
+          (link-wasm-objects (varargs list obj-undef-data))
+          #"Undefined data symbol:"))
+      (test-case #"symbol kind mismatch"
+        (expect-link-fails
+          (link-wasm-objects (varargs list obj-kind-mismatch))
+          #"Expected data symbol"))
+      (test-case #"conflicting host import signature"
+        (expect-link-fails
+          (link-wasm-objects (varargs list obj-host-a obj-host-b))
+          #"Conflicting function import signature:"))
+      (test-case #"short object file bytes"
+        (expect-link-fails
+          (link-wasm-object-files (varargs list #"short"))
+          #"Wasm object too short"))
+      (test-case #"invalid object file header"
+        (expect-link-fails
+          (link-wasm-object-files (varargs list #"not-wasm"))
+          #"Invalid Wasm object magic/version header"))
+      (test-case #"target feature disallowed vs used"
+        (expect-link-fails
+          (link-wasm-objects (varargs list obj-feat-used obj-feat-disallowed))
+          #"Disallowed target feature enabled by object:"))
+      (test-case #"target feature required missing from object"
+        (expect-link-fails
+          (link-wasm-objects (varargs list obj-feat-required obj-feat-empty))
+          #"Required target feature missing from object:"))
+      (test-case #"target feature intra-object conflict"
+        (expect-link-fails
+          (link-wasm-objects (varargs list obj-feat-intra-conflict))
+          #"Conflicting target feature in object:"))
+      (test-case #"empty global init rejected"
+        (expect-link-fails
+          (link-wasm-objects (varargs list (make-global-init-obj (empty) (empty))))
+          #"Global initializer expression cannot be empty"))
+      (test-case #"global init i32.const above INT32_MAX rejected"
+        (expect-link-fails
+          (link-wasm-objects (varargs list (make-global-init-obj (empty) (varargs list (const-i32-inst 2147483648)))))
+          #"i32.const value out of signed 32-bit range in global initializer"))
+      (test-case #"global init i32.const below INT32_MIN rejected"
+        (expect-link-fails
+          ;; Construct -2147483649 via shift so the x86-64 compiler doesn't fold a negative imm64.
+          (link-wasm-objects
+            (varargs list
+              (make-global-init-obj
+                (empty)
+                (varargs list (const-i32-inst (- 0 (+ (logical-shift-left 1 31) 1)))))))
+          #"i32.const value out of signed 32-bit range in global initializer"))
+      (test-case #"global init unsupported instruction rejected"
+        (expect-link-fails
+          (link-wasm-objects (varargs list (make-global-init-obj (empty) (varargs list (nop-inst)))))
+          #"Unsupported instruction in global initializer expression"))
+      (test-case #"global init mutable global.get rejected"
+        (expect-link-fails
+          (link-wasm-objects
+            (varargs list
+              (make-global-init-obj
+                (varargs list (import #"host" #"m" (global-import (global-type #t (i32)))))
+                (varargs list (global-get-inst 0)))))
+          #"Global initializer global.get cannot reference mutable global import"))
+      (test-case #"global init env global.get rejected"
+        (expect-link-fails
+          (link-wasm-objects
+            (varargs list
+              (make-global-init-obj
+                (varargs list (import #"env" #"e" (global-import (global-type #f (i32)))))
+                (varargs list (global-get-inst 0)))))
+          #"Global initializer global.get cannot reference env global import"))
+      (test-case #"global init oob global.get rejected"
+        (expect-link-fails
+          (link-wasm-objects (varargs list (make-global-init-obj (empty) (varargs list (global-get-inst 0)))))
+          #"Global initializer global.get index out of import bounds"))
+      (test-case #"non-zero addend on non-addend reloc"
+        (expect-link-fails
+          (link-wasm-objects (varargs list obj-nonzero-addend))
+          #"Non-zero addend on relocation type without addend"))
+      (test-case #"out-of-bounds reloc offset"
+        (expect-link-fails
+          (link-wasm-objects (varargs list obj-oob-reloc))
+          #"Relocation offset out of bounds of section chunk"))
+      (test-case #"negative uleb memory reloc out of range"
+        (expect-link-fails
+          (link-wasm-objects (varargs list obj-neg-uleb-reloc))
+          #"u32 LEB relocation out of range:"))
+      (test-case #"out-of-bounds data symbol slice"
+        (expect-link-fails
+          (link-wasm-objects (varargs list obj-oob-data-sym))
+          #"Data symbol offset/size exceeds segment length")))
+    (test-symbol-and-limit-errors)))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (yunit/main stderr
+    (append
+      (varargs list
+        (test-case #"cross call, data reloc with addend, indirect table, GC"
+          test-cross-call-data-and-indirect)
+        (test-case #"__heap_base alignment and global reloc"
+          test-heap-base-and-globals)
+        (test-case #"local symbol scoping without collision"
+          test-local-symbols-no-collision)
+        (test-case #"all reloc variants and tail calls"
+          test-all-reloc-variants-and-tail-calls)
+        (test-case #"globals init, host dedup, and aliases"
+          test-globals-init-host-dedup-and-aliases)
+        (test-case #"host import not hijacked by same-named global symbol"
+          test-host-import-not-hijacked)
+        (test-case #"target_features merge and env limits"
+          test-target-features-and-env-limits))
+      (test-linker-errors))))

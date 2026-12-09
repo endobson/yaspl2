@@ -669,6 +669,71 @@
     (test-case #"sleb10 INT64_MIN" (check-sleb10-roundtrip (- 0 (logical-shift-left 1 63))))
     (test-case #"sleb10 INT64_MAX" (check-sleb10-roundtrip 9223372036854775807))))
 
+(define (test-wasm-section-parsing) : (Maybe FailedAssertion)
+  (match-define custom-sec
+    (bytes-append (jl->list (encode-custom-section #"note" (single-jl #"hi")))))
+  (match-define two-sec-mod
+    (bytes-append
+      (varargs list
+        (module->binary-bytes
+          (module
+            (varargs list (function-type (empty) (empty)))
+            (empty) (empty) (empty) (empty) (empty) (empty)
+            (no-start) (empty) (empty)))
+        custom-sec)))
+  ((and-check
+     (varargs list
+       (lambda ()
+         (case (parse-wasm-sections #"\x00asm\x01\x00\x00\x00")
+           [(left err) (just (failure err))]
+           [(right secs)
+            ((and-check
+               (varargs list
+                 (lambda () (expect-equal/int (length secs) 0))
+                 (lambda ()
+                   ((expect-equal (eq/maybe (eq/bytes))) (find-wasm-section secs 1) (nothing))))))]))
+       (lambda ()
+         (case (parse-wasm-sections two-sec-mod)
+           [(left err) (just (failure err))]
+           [(right secs)
+            (case secs
+              [(cons (wasm-section id0 p0) (cons (wasm-section id1 p1) (empty)))
+               ((and-check
+                  (varargs list
+                    (lambda () (expect-equal/int id0 1))
+                    (lambda () (expect-equal/bytes p0 #"\x01\x60\x00\x00"))
+                    (lambda () (expect-equal/int id1 0))
+                    (lambda () (expect-equal/bytes p1 #"\x04notehi"))
+                    (lambda ()
+                      ((expect-equal (eq/maybe (eq/bytes)))
+                       (find-wasm-section secs 1)
+                       (just #"\x01\x60\x00\x00")))
+                    (lambda ()
+                      ((expect-equal (eq/maybe (eq/bytes)))
+                       (find-wasm-section secs 0)
+                       (just #"\x04notehi")))
+                    (lambda ()
+                      ((expect-equal (eq/maybe (eq/bytes)))
+                       (find-wasm-section secs 9)
+                       (nothing))))))]
+              [_ (just (failure #"Expected 2 parsed sections"))])]))
+       (lambda ()
+         (case (parse-wasm-sections #"short")
+           [(left err) (expect-equal/bytes err #"Wasm module too short")]
+           [(right _) (just (failure #"Expected short header failure"))]))
+       (lambda ()
+         (case (parse-wasm-sections #"not-wasm")
+           [(left err) (expect-equal/bytes err #"Invalid Wasm magic/version header")]
+           [(right _) (just (failure #"Expected invalid header failure"))]))
+       (lambda ()
+         (case (parse-wasm-sections #"\x00asm\x01\x00\x00\x00\x01\x80")
+           [(left _) (nothing)]
+           [(right _) (just (failure #"Expected truncated LEB128 section length failure"))]))
+       (lambda ()
+         (case (parse-wasm-sections #"\x00asm\x01\x00\x00\x00\x01\x05\x00")
+           [(left err) (expect-equal/bytes err #"Truncated Wasm section")]
+           [(right _) (just (failure #"Expected truncated section failure"))]))))))
+
 (define (reloc-tests) : (List TestCase)
   (varargs list
     (test-case #"decode LEB128 boundaries and errors" test-decode-leb128-boundaries)
@@ -677,7 +742,8 @@
     (test-case #"reloc type metadata" test-reloc-type-metadata)
     (test-case #"value and type equality" test-value-and-type-equality)
     (test-case #"global and limits equality" test-global-and-limits-equality)
-    (test-case #"import equality" test-import-equality)))
+    (test-case #"import equality" test-import-equality)
+    (test-case #"wasm section parsing" test-wasm-section-parsing)))
 
 (define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
   (yunit/main stderr

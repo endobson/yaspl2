@@ -1,0 +1,1719 @@
+#:module (yaspl wasm-linker)
+#:import {
+  (bytes)
+  (data lifted-primitives)
+  (data ordering)
+  (dict)
+  (either)
+  (formats web-assembly)
+  (formats web-assembly-object)
+  (join-list)
+  (list)
+  (maybe)
+  (numbers)
+  (prim)
+  (set)
+  (tuples)
+}
+(export
+  (#:values link-wasm-object-files link-wasm-objects))
+
+;; Static linker for relocatable WebAssembly `.o` object files (`Linking.md` v2).
+;;
+;; Links a list of relocatable `WasmObject` inputs (or serialized `.o` byte buffers)
+;; into an executable/instantiable Wasm binary module:
+;;   - Validates imports, global initializers, symbol flags, data segment bounds,
+;;     cross-object function/global signatures, and `target_features` compatibility.
+;;   - Supports global (strong) and object-local symbol bindings; explicitly rejects
+;;     `WASM_SYM_BINDING_WEAK` and `WASM_SYM_BINDING_COMMON`.
+;;   - Resolves `"env"` undefined symbols against cross-object definitions (and the
+;;     synthesized `__heap_base` symbol) while preserving non-`"env"` host imports.
+;;   - Performs relocation-driven reachability GC rooted at exported and
+;;     `WASM_SYM_NO_STRIP` functions, segments, and globals, plus type/import deduplication.
+;;   - Reserves indirect function table slot 0 as a null sentinel and places
+;;     address-taken functions starting at index 1.
+;;   - Packs live data segments starting at linear memory offset 1024, exports
+;;     `"memory"`, and sets 8-byte-aligned `__heap_base` past static data.
+;;   - Emits a merged `"target_features"` custom section when any feature is enabled.
+(types
+  (define-type ObjItem
+    (obj-item [obj-idx : Int] [idx : Int]))
+
+  (define-type HostImportKey
+    (host-import-key [mod : Bytes] [name : Bytes]))
+
+  (define-type IndexedObject
+    (indexed-object
+      [types : (Dict LiftedInt Type)]
+      [num-types : Int]
+      [func-imports : (Dict LiftedInt Import)]
+      [num-func-imports : Int]
+      [def-funcs : (Dict LiftedInt WasmObjectFunction)]
+      [num-def-funcs : Int]
+      [global-imports : (Dict LiftedInt Import)]
+      [num-global-imports : Int]
+      [def-globals : (Dict LiftedInt Global)]
+      [num-def-globals : Int]
+      [segments : (Dict LiftedInt WasmObjectDataSegment)]
+      [num-segments : Int]
+      [symbols : (Dict LiftedInt WasmSymbol)]
+      [num-symbols : Int]
+      [mem-limits : (Maybe Limits)]
+      [table-limits : (Maybe Limits)]))
+
+  (define-type GlobalDef
+    (global-func-def [obj-idx : Int] [def-idx : Int])
+    (global-data-def [obj-idx : Int] [seg-idx : Int] [offset : Int])
+    (global-global-def [obj-idx : Int] [def-idx : Int]))
+
+  (define-type ResolvedFunc
+    (resolved-def-func [item : ObjItem])
+    (resolved-host-func [key : HostImportKey] [type : Type]))
+
+  (define-type ResolvedData
+    (resolved-def-data [seg : ObjItem] [offset : Int])
+    (resolved-heap-base))
+
+  (define-type ResolvedGlobal
+    (resolved-def-global [item : ObjItem])
+    (resolved-host-global [key : HostImportKey] [type : GlobalType]))
+
+  (define-type ResolvedSymbol
+    (resolved-sym-func [f : ResolvedFunc])
+    (resolved-sym-data [d : ResolvedData])
+    (resolved-sym-global [g : ResolvedGlobal]))
+
+  (define-type WorkItem
+    (work-func [item : ObjItem])
+    (work-seg [item : ObjItem])
+    (work-global [item : ObjItem]))
+
+  (define-type IndexedImports
+    (indexed-imports
+      [f-imps : (Dict LiftedInt Import)]
+      [n-f-imps : Int]
+      [g-imps : (Dict LiftedInt Import)]
+      [n-g-imps : Int]
+      [mem-lim : (Maybe Limits)]
+      [table-lim : (Maybe Limits)]))
+
+  (define-type EnvLimits
+    (env-limits
+      [min-mem : Int]
+      [max-mem : (Maybe LiftedInt)]
+      [min-table : Int]
+      [max-table : (Maybe LiftedInt)]))
+
+  (define-type SymbolCollectionState
+    (symbol-collection-state
+      [defs : (Dict Bytes GlobalDef)]
+      [seen-exports : (Set Bytes)]
+      [rev-exports : (List ExportTarget)]
+      [rev-root-funcs : (List ObjItem)]
+      [rev-root-segs : (List ObjItem)]
+      [rev-root-globals : (List ObjItem)]))
+
+  (define-type CollectedSymbols
+    (collected-symbols
+      [defs : (Dict Bytes GlobalDef)]
+      [exports : (List ExportTarget)]
+      [root-funcs : (List ObjItem)]
+      [root-segs : (List ObjItem)]
+      [root-globals : (List ObjItem)]))
+
+  (define-type ExportTarget
+    (export-func-target [item : ObjItem] [name : Bytes])
+    (export-global-target [item : ObjItem] [name : Bytes]))
+
+  (define-type GcState
+    (gc-state
+      [type-dict : (Dict Bytes LiftedInt)]
+      [rev-types : (List Type)]
+      [next-type-idx : Int]
+      [live-def-funcs : (Set ObjItem)]
+      [rev-live-def-funcs : (List ObjItem)]
+      [host-func-imports : (Dict HostImportKey Type)]
+      [rev-host-func-keys : (List HostImportKey)]
+      [table-funcs : (Set ResolvedFunc)]
+      [rev-table-funcs : (List ResolvedFunc)]
+      [live-def-globals : (Set ObjItem)]
+      [rev-live-def-globals : (List ObjItem)]
+      [host-global-imports : (Dict HostImportKey GlobalType)]
+      [rev-host-global-keys : (List HostImportKey)]
+      [live-segs : (Set ObjItem)]
+      [rev-live-segs : (List ObjItem)]
+      [work-front : (List WorkItem)]
+      [work-back : (List WorkItem)]))
+
+  (define-type ObjFeatures
+    (obj-features
+      [enabled : (Set Bytes)]
+      [required : (Set Bytes)]
+      [disallowed : (Set Bytes)]))
+
+  (define-type FeatureMergeState
+    (feature-merge-state
+      [enabled-counts : (Dict Bytes LiftedInt)]
+      [enabled : (Set Bytes)]
+      [required : (Set Bytes)]
+      [disallowed : (Set Bytes)]))
+
+  (define-type PatchContext
+    (patch-context
+      [objs : (Dict LiftedInt IndexedObject)]
+      [global-defs : (Dict Bytes GlobalDef)]
+      [type-dict : (Dict Bytes LiftedInt)]
+      [host-func-idx : (Dict HostImportKey LiftedInt)]
+      [def-func-idx : (Dict ObjItem LiftedInt)]
+      [host-global-idx : (Dict HostImportKey LiftedInt)]
+      [def-global-idx : (Dict ObjItem LiftedInt)]
+      [table-dict : (Dict ResolvedFunc LiftedInt)]
+      [seg-addrs : (Dict ObjItem LiftedInt)]
+      [heap-base : Int])))
+
+;; Runtime layout constants matching (yaspl wasm-runtime)
+(define (wasm-static-data-start) : Int 1024)
+(define (wasm-page-size) : Int 65536)
+(define (wasm-max-memory-pages) : Int 65536)
+(define (wasm-max-memory-bytes) : Int 4294967296)
+(define (wasm-u32-max) : Int 4294967295)
+
+(define (obj-item-cmp [a : ObjItem] [b : ObjItem]) : Ordering
+  (case (tuple2 a b)
+    [(tuple2 (obj-item ao ai) (obj-item bo bi))
+     (case (int-cmp ao bo)
+       [(less-than) (less-than)]
+       [(greater-than) (greater-than)]
+       [(equal-to) (int-cmp ai bi)])]))
+
+(define (host-import-key-cmp [a : HostImportKey] [b : HostImportKey]) : Ordering
+  (case (tuple2 a b)
+    [(tuple2 (host-import-key am an) (host-import-key bm bn))
+     (case (bytes-cmp am bm)
+       [(less-than) (less-than)]
+       [(greater-than) (greater-than)]
+       [(equal-to) (bytes-cmp an bn)])]))
+
+(define (resolved-func-cmp [a : ResolvedFunc] [b : ResolvedFunc]) : Ordering
+  (case (tuple2 a b)
+    [(tuple2 (resolved-def-func ia) (resolved-def-func ib))
+     (obj-item-cmp ia ib)]
+    [(tuple2 (resolved-def-func _) (resolved-host-func _ _))
+     (less-than)]
+    [(tuple2 (resolved-host-func _ _) (resolved-def-func _))
+     (greater-than)]
+    [(tuple2 (resolved-host-func ka _) (resolved-host-func kb _))
+     (host-import-key-cmp ka kb)]))
+
+(define (min [a : Int] [b : Int]) : Int
+  (if (< a b) a b))
+
+;; Phase 1: Deserialize & index input objects
+
+;; Deserializes a list of `.o` byte buffers and statically links them into a Wasm module.
+(define (link-wasm-object-files [file-bytes : (List Bytes)]) : (Either Bytes Bytes)
+  (case (map/failure deserialize-wasm-object file-bytes)
+    [(left err) (left err)]
+    [(right objs) (link-wasm-objects objs)]))
+
+(define [A] (index-list [xs : (List A)]) : (Tuple2 (Dict LiftedInt A) LiftedInt)
+  (index-list/loop xs 0 (make-dict lifted-int-cmp)))
+
+(define [A] (index-list/loop [xs : (List A)] [idx : Int] [acc : (Dict LiftedInt A)])
+  : (Tuple2 (Dict LiftedInt A) LiftedInt)
+  (case xs
+    [(empty) (tuple2 acc (lifted-int idx))]
+    [(cons x rest)
+     (index-list/loop rest (+ idx 1) (dict-set acc (lifted-int idx) x))]))
+
+(define (valid-limits? [lim : Limits] [limit-max : Int]) : Boolean
+  (case lim
+    [(limits-min mn)
+     (and (>= mn 0) (<= mn limit-max))]
+    [(limits-min-max mn mx)
+     (and (>= mn 0) (and (<= mn mx) (<= mx limit-max)))]))
+
+(define (index-imports
+          [imps : (List Import)]
+          [num-types : Int]
+          [f-idx : Int]
+          [f-acc : (Dict LiftedInt Import)]
+          [g-idx : Int]
+          [g-acc : (Dict LiftedInt Import)]
+          [mem-lim : (Maybe Limits)]
+          [table-lim : (Maybe Limits)])
+  : (Either Bytes IndexedImports)
+  (case imps
+    [(empty)
+     (right (indexed-imports f-acc f-idx g-acc g-idx mem-lim table-lim))]
+    [(cons imp rest)
+     (case imp
+       [(import _ _ (function-import tidx))
+        (if (or (< tidx 0) (>= tidx num-types))
+            (left #"Import function type index out of bounds")
+            (index-imports
+              rest num-types
+              (+ f-idx 1) (dict-set f-acc (lifted-int f-idx) imp)
+              g-idx g-acc
+              mem-lim table-lim))]
+       [(import _ _ (global-import _))
+        (index-imports
+          rest num-types
+          f-idx f-acc
+          (+ g-idx 1) (dict-set g-acc (lifted-int g-idx) imp)
+          mem-lim table-lim)]
+       [(import mod name (memory-import lim))
+        (if (not (and (bytes=? mod #"env") (bytes=? name #"__linear_memory")))
+            (left (bytes-append (varargs list #"Unsupported memory import: " mod #"." name)))
+            (case mem-lim
+              [(just _) (left #"Duplicate memory import in object")]
+              [(nothing)
+               (if (not (valid-limits? lim (wasm-max-memory-pages)))
+                   (left #"Memory import limits out of range")
+                   (index-imports
+                     rest num-types f-idx f-acc g-idx g-acc (just lim) table-lim))]))]
+       [(import mod name (table-import _reftype lim))
+        (if (not (and (bytes=? mod #"env") (bytes=? name #"__indirect_function_table")))
+            (left (bytes-append (varargs list #"Unsupported table import: " mod #"." name)))
+            (case table-lim
+              [(just _) (left #"Duplicate table import in object")]
+              [(nothing)
+               (if (not (valid-limits? lim (wasm-u32-max)))
+                   (left #"Table import limits out of range")
+                   (index-imports
+                     rest num-types f-idx f-acc g-idx g-acc mem-lim (just lim)))]))])]))
+
+(define (validate-object-functions [funcs : (List WasmObjectFunction)] [num-types : Int])
+  : (Maybe Bytes)
+  (case funcs
+    [(empty) (nothing)]
+    [(cons (wasm-object-function tidx _ _) rest)
+     (if (or (< tidx 0) (>= tidx num-types))
+         (just #"Function type index out of bounds in object")
+         (validate-object-functions rest num-types))]))
+
+(define (validate-object-segments [segs : (List WasmObjectDataSegment)])
+  : (Maybe Bytes)
+  (case segs
+    [(empty) (nothing)]
+    [(cons (wasm-object-data-segment _ p2align _ _ _) rest)
+     (if (or (< p2align 0) (> p2align 30))
+         (just #"Data segment p2align out of bounds in object")
+         (validate-object-segments rest))]))
+
+(define (validate-global-init-insts
+          [insts : (List Instruction)]
+          [g-imps : (Dict LiftedInt Import)]) : (Maybe Bytes)
+  (case insts
+    [(empty) (nothing)]
+    [(cons inst rest)
+     (case inst
+       [(const-i32-inst v)
+        (if (or (< v (- 0 2147483648)) (> v 2147483647))
+            (just #"i32.const value out of signed 32-bit range in global initializer")
+            (validate-global-init-insts rest g-imps))]
+       [(const-i64-inst _)
+        (validate-global-init-insts rest g-imps)]
+       [(global-get-inst imp-idx)
+        (case (dict-ref g-imps (lifted-int imp-idx))
+          [(nothing) (just #"Global initializer global.get index out of import bounds")]
+          [(just (import mod _name (global-import (global-type mut _))))
+           (if (bytes=? mod #"env")
+               (just #"Global initializer global.get cannot reference env global import")
+               (if mut
+                   (just #"Global initializer global.get cannot reference mutable global import")
+                   (validate-global-init-insts rest g-imps)))]
+          [(just _) (just #"Global initializer global.get target is not a global import")])]
+       [_ (just #"Unsupported instruction in global initializer expression")])]))
+
+(define (validate-object-globals [globals : (List Global)] [g-imps : (Dict LiftedInt Import)])
+  : (Maybe Bytes)
+  (case globals
+    [(empty) (nothing)]
+    [(cons (global _ty init-insts) rest)
+     (case init-insts
+       [(empty) (just #"Global initializer expression cannot be empty")]
+       [(cons _ _)
+        (case (validate-global-init-insts init-insts g-imps)
+          [(just err) (just err)]
+          [(nothing) (validate-object-globals rest g-imps)])])]))
+
+(define (index-one-object [obj : WasmObject]) : (Either Bytes IndexedObject)
+  (match-define (wasm-object types imports funcs globals segs syms _features) obj)
+  (match-define (tuple2 type-dict (lifted-int num-types)) (index-list types))
+  (case (index-imports
+          imports num-types
+          0 (make-dict lifted-int-cmp)
+          0 (make-dict lifted-int-cmp)
+          (nothing) (nothing))
+    [(left err) (left err)]
+    [(right (indexed-imports f-imps n-f-imps g-imps n-g-imps mem-lim table-lim))
+     (case (validate-object-functions funcs num-types)
+       [(just err) (left err)]
+       [(nothing)
+        (case (validate-object-globals globals g-imps)
+          [(just err) (left err)]
+          [(nothing)
+           (case (validate-object-segments segs)
+             [(just err) (left err)]
+             [(nothing)
+              (match-define (tuple2 func-dict (lifted-int n-funcs)) (index-list funcs))
+              (match-define (tuple2 global-dict (lifted-int n-globals)) (index-list globals))
+              (match-define (tuple2 seg-dict (lifted-int n-segs)) (index-list segs))
+              (match-define (tuple2 sym-dict (lifted-int n-syms)) (index-list syms))
+              (right
+                (indexed-object
+                  type-dict num-types
+                  f-imps n-f-imps
+                  func-dict n-funcs
+                  g-imps n-g-imps
+                  global-dict n-globals
+                  seg-dict n-segs
+                  sym-dict n-syms
+                  mem-lim table-lim))])])])]))
+
+(define (index-all-objects
+          [objs : (List WasmObject)]
+          [idx : Int]
+          [acc : (Dict LiftedInt IndexedObject)])
+  : (Either Bytes (Tuple2 (Dict LiftedInt IndexedObject) LiftedInt))
+  (case objs
+    [(empty) (right (tuple2 acc (lifted-int idx)))]
+    [(cons obj rest)
+     (case (index-one-object obj)
+       [(left err) (left err)]
+       [(right iobj)
+        (index-all-objects rest (+ idx 1) (dict-set acc (lifted-int idx) iobj))])]))
+
+;; target_features compatibility validation & merging (Linking.md)
+
+(define (collect-object-features
+          [feats : (List WasmTargetFeature)]
+          [st : ObjFeatures]) : (Either Bytes ObjFeatures)
+  (match-define (obj-features en req dis) st)
+  (case feats
+    [(empty) (right st)]
+    [(cons (wasm-target-feature policy name) rest)
+     (case policy
+       [(feature-used)
+        (if (set-member? dis name)
+            (left (bytes-append (varargs list #"Conflicting target feature in object: " name)))
+            (collect-object-features rest (obj-features (set-add en name) req dis)))]
+       [(feature-required)
+        (if (set-member? dis name)
+            (left (bytes-append (varargs list #"Conflicting target feature in object: " name)))
+            (collect-object-features
+              rest (obj-features (set-add en name) (set-add req name) dis)))]
+       [(feature-disallowed)
+        (if (set-member? en name)
+            (left (bytes-append (varargs list #"Conflicting target feature in object: " name)))
+            (collect-object-features rest (obj-features en req (set-add dis name))))])]))
+
+(define (bump-feature-counts
+          [names : (List Bytes)]
+          [counts : (Dict Bytes LiftedInt)]) : (Dict Bytes LiftedInt)
+  (case names
+    [(empty) counts]
+    [(cons name rest)
+     (let ([prev
+            (case (dict-ref counts name)
+              [(nothing) 0]
+              [(just (lifted-int c)) c])])
+       (bump-feature-counts rest (dict-set counts name (lifted-int (+ prev 1)))))]))
+
+(define (merge-all-features
+          [objs : (List WasmObject)]
+          [st : FeatureMergeState]) : (Either Bytes FeatureMergeState)
+  (match-define (feature-merge-state counts en req dis) st)
+  (case objs
+    [(empty) (right st)]
+    [(cons obj rest)
+     (case (collect-object-features
+             (wasm-object-target-features obj)
+             (obj-features (make-set bytes-cmp) (make-set bytes-cmp) (make-set bytes-cmp)))
+       [(left err) (left err)]
+       [(right (obj-features o-en o-req o-dis))
+        (merge-all-features
+          rest
+          (feature-merge-state
+            (bump-feature-counts (set->list o-en) counts)
+            (set-union en o-en)
+            (set-union req o-req)
+            (set-union dis o-dis)))])]))
+
+(define (check-no-disallowed-enabled
+          [dis-list : (List Bytes)]
+          [en : (Set Bytes)]) : (Maybe Bytes)
+  (case dis-list
+    [(empty) (nothing)]
+    [(cons name rest)
+     (if (set-member? en name)
+         (just (bytes-append (varargs list #"Disallowed target feature enabled by object: " name)))
+         (check-no-disallowed-enabled rest en))]))
+
+(define (check-all-required-enabled
+          [req-list : (List Bytes)]
+          [counts : (Dict Bytes LiftedInt)]
+          [num-objs : Int]) : (Maybe Bytes)
+  (case req-list
+    [(empty) (nothing)]
+    [(cons name rest)
+     (let ([c
+            (case (dict-ref counts name)
+              [(nothing) 0]
+              [(just (lifted-int n)) n])])
+       (if (< c num-objs)
+           (just (bytes-append (varargs list #"Required target feature missing from object: " name)))
+           (check-all-required-enabled rest counts num-objs)))]))
+
+(define (validate-and-merge-features
+          [objs : (List WasmObject)]
+          [num-objs : Int]) : (Either Bytes (List Bytes))
+  (case (merge-all-features
+          objs
+          (feature-merge-state
+            (make-dict bytes-cmp)
+            (make-set bytes-cmp)
+            (make-set bytes-cmp)
+            (make-set bytes-cmp)))
+    [(left err) (left err)]
+    [(right (feature-merge-state counts en req dis))
+     (case (check-no-disallowed-enabled (set->list dis) en)
+       [(just err) (left err)]
+       [(nothing)
+        (case (check-all-required-enabled (set->list req) counts num-objs)
+          [(just err) (left err)]
+          [(nothing) (right (reverse (set->list en)))])])]))
+
+;; Phase 2: Global symbol table & root collection
+
+(define (validate-symbol-flags [flags : Int]) : (Maybe Bytes)
+  (if (or (< flags 0) (> flags (wasm-u32-max)))
+      (just #"Symbol flags out of u32 range")
+      (let ([binding (bitwise-and flags 3)])
+        (if (= binding (wasm-sym-binding-weak))
+            (just #"Unsupported weak symbol binding (WASM_SYM_BINDING_WEAK)")
+            (if (= binding 3)
+                (just #"Unsupported common symbol binding (WASM_SYM_BINDING_COMMON)")
+                (if (wasm-sym-undefined? flags)
+                    (if (wasm-sym-local? flags)
+                        (just #"Undefined symbol cannot have local binding")
+                        (if (wasm-sym-exported? flags)
+                            (just #"Undefined symbol cannot be exported")
+                            (nothing)))
+                    (nothing)))))))
+
+(define (add-global-def
+          [defs : (Dict Bytes GlobalDef)]
+          [name : Bytes]
+          [def : GlobalDef]) : (Either Bytes (Dict Bytes GlobalDef))
+  (case (dict-ref defs name)
+    [(just _)
+     (left (bytes-append (varargs list #"Duplicate symbol definition: " name)))]
+    [(nothing)
+     (right (dict-set defs name def))]))
+
+(define (add-export-name [seen : (Set Bytes)] [name : Bytes]) : (Either Bytes (Set Bytes))
+  (if (set-member? seen name)
+      (left (bytes-append (varargs list #"Duplicate export name: " name)))
+      (right (set-add seen name))))
+
+(define (collect-object-symbols
+          [obj-idx : Int]
+          [iobj : IndexedObject]
+          [sym-idx : Int]
+          [st : SymbolCollectionState])
+  : (Either Bytes SymbolCollectionState)
+  (match-define
+    (indexed-object
+      _ _
+      _ n-f-imps
+      _ n-funcs
+      _ n-g-imps
+      _ n-globals
+      seg-dict n-segs
+      sym-dict n-syms
+      _ _)
+    iobj)
+  (match-define
+    (symbol-collection-state defs seen-exports rev-exports rev-root-funcs rev-root-segs rev-root-globals)
+    st)
+  (if (>= sym-idx n-syms)
+      (right st)
+      (case (dict-ref sym-dict (lifted-int sym-idx))
+        [(nothing) (left #"Missing symbol entry during collection")]
+        [(just sym)
+         (case sym
+           [(wasm-func-symbol flags index name)
+            (case (validate-symbol-flags flags)
+              [(just err) (left err)]
+              [(nothing)
+               (if (wasm-sym-undefined? flags)
+                   (if (or (< index 0) (>= index n-f-imps))
+                       (left #"Undefined function symbol import index out of bounds")
+                       (collect-object-symbols obj-idx iobj (+ sym-idx 1) st))
+                   (if (or (< index n-f-imps) (>= index (+ n-f-imps n-funcs)))
+                       (left #"Defined function symbol index out of bounds")
+                       (let ([def-idx (- index n-f-imps)])
+                         (let ([item (obj-item obj-idx def-idx)])
+                           (case (if (wasm-sym-local? flags)
+                                     (ann (Either Bytes (Dict Bytes GlobalDef)) (right defs))
+                                     (add-global-def defs name (global-func-def obj-idx def-idx)))
+                             [(left err) (left err)]
+                             [(right next-defs)
+                              (let ([next-rf
+                                     (if (or (wasm-sym-exported? flags) (wasm-sym-no-strip? flags))
+                                         (cons item rev-root-funcs)
+                                         rev-root-funcs)])
+                                (if (wasm-sym-exported? flags)
+                                    (case (add-export-name seen-exports name)
+                                      [(left err) (left err)]
+                                      [(right next-seen)
+                                       (collect-object-symbols
+                                         obj-idx iobj (+ sym-idx 1)
+                                         (symbol-collection-state
+                                           next-defs next-seen
+                                           (cons (export-func-target item name) rev-exports)
+                                           next-rf rev-root-segs rev-root-globals))])
+                                    (collect-object-symbols
+                                      obj-idx iobj (+ sym-idx 1)
+                                      (symbol-collection-state
+                                        next-defs seen-exports rev-exports
+                                        next-rf rev-root-segs rev-root-globals))))])))))])]
+           [(wasm-data-symbol flags name mdef)
+            (case (validate-symbol-flags flags)
+              [(just err) (left err)]
+              [(nothing)
+               (if (wasm-sym-undefined? flags)
+                   (case mdef
+                     [(just _) (left #"Undefined data symbol cannot have definition")]
+                     [(nothing) (collect-object-symbols obj-idx iobj (+ sym-idx 1) st)])
+                   (case mdef
+                     [(nothing) (left #"Defined data symbol missing segment definition")]
+                     [(just (wasm-data-symbol-def seg-idx offset size))
+                      (if (or (< seg-idx 0) (>= seg-idx n-segs))
+                          (left #"Data symbol segment index out of bounds")
+                          (case (dict-ref seg-dict (lifted-int seg-idx))
+                            [(nothing) (left #"Missing segment entry for data symbol")]
+                            [(just seg)
+                             (let ([seg-len (bytes-length (wasm-object-data-segment-data seg))])
+                               (if (or (< offset 0)
+                                       (or (< size 0)
+                                           (or (> offset seg-len) (> size (- seg-len offset)))))
+                                   (left #"Data symbol offset/size exceeds segment length")
+                                   (case (if (wasm-sym-local? flags)
+                                             (ann (Either Bytes (Dict Bytes GlobalDef)) (right defs))
+                                             (add-global-def
+                                               defs name (global-data-def obj-idx seg-idx offset)))
+                                     [(left err) (left err)]
+                                     [(right next-defs)
+                                      (let ([next-rs
+                                             (if (or (wasm-sym-no-strip? flags)
+                                                     (wasm-sym-exported? flags))
+                                                 (cons (obj-item obj-idx seg-idx) rev-root-segs)
+                                                 rev-root-segs)])
+                                        (collect-object-symbols
+                                          obj-idx iobj (+ sym-idx 1)
+                                          (symbol-collection-state
+                                            next-defs seen-exports rev-exports
+                                            rev-root-funcs next-rs rev-root-globals)))])))]))]))])]
+           [(wasm-global-symbol flags index name)
+            (case (validate-symbol-flags flags)
+              [(just err) (left err)]
+              [(nothing)
+               (if (wasm-sym-undefined? flags)
+                   (if (or (< index 0) (>= index n-g-imps))
+                       (left #"Undefined global symbol import index out of bounds")
+                       (collect-object-symbols obj-idx iobj (+ sym-idx 1) st))
+                   (if (or (< index n-g-imps) (>= index (+ n-g-imps n-globals)))
+                       (left #"Defined global symbol index out of bounds")
+                       (let ([def-idx (- index n-g-imps)])
+                         (let ([item (obj-item obj-idx def-idx)])
+                           (case (if (wasm-sym-local? flags)
+                                     (ann (Either Bytes (Dict Bytes GlobalDef)) (right defs))
+                                     (add-global-def defs name (global-global-def obj-idx def-idx)))
+                             [(left err) (left err)]
+                             [(right next-defs)
+                              (let ([next-rg
+                                     (if (or (wasm-sym-exported? flags) (wasm-sym-no-strip? flags))
+                                         (cons item rev-root-globals)
+                                         rev-root-globals)])
+                                (if (wasm-sym-exported? flags)
+                                    (case (add-export-name seen-exports name)
+                                      [(left err) (left err)]
+                                      [(right next-seen)
+                                       (collect-object-symbols
+                                         obj-idx iobj (+ sym-idx 1)
+                                         (symbol-collection-state
+                                           next-defs next-seen
+                                           (cons (export-global-target item name) rev-exports)
+                                           rev-root-funcs rev-root-segs next-rg))])
+                                    (collect-object-symbols
+                                      obj-idx iobj (+ sym-idx 1)
+                                      (symbol-collection-state
+                                        next-defs seen-exports rev-exports
+                                        rev-root-funcs rev-root-segs next-rg))))])))))])])])))
+
+(define (collect-all-symbols
+          [objs : (Dict LiftedInt IndexedObject)]
+          [obj-idx : Int]
+          [num-objs : Int]
+          [st : SymbolCollectionState])
+  : (Either Bytes CollectedSymbols)
+  (if (>= obj-idx num-objs)
+      (case st
+        [(symbol-collection-state defs _seen rev-exports rev-rf rev-rs rev-rg)
+         (right
+           (collected-symbols
+             defs (reverse rev-exports) (reverse rev-rf) (reverse rev-rs) (reverse rev-rg)))])
+      (case (dict-ref objs (lifted-int obj-idx))
+        [(nothing) (left #"Missing indexed object during symbol collection")]
+        [(just iobj)
+         (case (collect-object-symbols obj-idx iobj 0 st)
+           [(left err) (left err)]
+           [(right next-st)
+            (collect-all-symbols objs (+ obj-idx 1) num-objs next-st)])])))
+
+;; Symbol resolution
+
+(define (lookup-def-func-type
+          [objs : (Dict LiftedInt IndexedObject)]
+          [obj-idx : Int]
+          [def-idx : Int]) : (Either Bytes Type)
+  (case (dict-ref objs (lifted-int obj-idx))
+    [(nothing) (left #"Object index out of bounds resolving function signature")]
+    [(just d-iobj)
+     (case (dict-ref (indexed-object-def-funcs d-iobj) (lifted-int def-idx))
+       [(nothing) (left #"Defined function index out of bounds resolving signature")]
+       [(just (wasm-object-function def-tidx _ _))
+        (case (dict-ref (indexed-object-types d-iobj) (lifted-int def-tidx))
+          [(nothing) (left #"Defined function type index out of bounds resolving signature")]
+          [(just def-ft) (right def-ft)])])]))
+
+(define (lookup-def-global-type
+          [objs : (Dict LiftedInt IndexedObject)]
+          [obj-idx : Int]
+          [def-idx : Int]) : (Either Bytes GlobalType)
+  (case (dict-ref objs (lifted-int obj-idx))
+    [(nothing) (left #"Object index out of bounds resolving global type")]
+    [(just d-iobj)
+     (case (dict-ref (indexed-object-def-globals d-iobj) (lifted-int def-idx))
+       [(nothing) (left #"Defined global index out of bounds resolving type")]
+       [(just (global def-gt _)) (right def-gt)])]))
+
+(define (resolve-symbol
+          [objs : (Dict LiftedInt IndexedObject)]
+          [global-defs : (Dict Bytes GlobalDef)]
+          [obj-idx : Int]
+          [sym-idx : Int]) : (Either Bytes ResolvedSymbol)
+  (case (dict-ref objs (lifted-int obj-idx))
+    [(nothing) (left #"Object index out of bounds in relocation")]
+    [(just iobj)
+     (case (dict-ref (indexed-object-symbols iobj) (lifted-int sym-idx))
+       [(nothing) (left #"Symbol index out of bounds in relocation")]
+       [(just sym)
+        (case sym
+          [(wasm-func-symbol flags index name)
+           (if (wasm-sym-undefined? flags)
+               (case (dict-ref (indexed-object-func-imports iobj) (lifted-int index))
+                 [(nothing) (left #"Undefined function symbol import index out of bounds")]
+                 [(just (import mod imp-name (function-import tidx)))
+                  (case (dict-ref (indexed-object-types iobj) (lifted-int tidx))
+                    [(nothing) (left #"Missing type for function import")]
+                    [(just imp-ft)
+                     (if (not (bytes=? mod #"env"))
+                         (right
+                           (resolved-sym-func
+                             (resolved-host-func (host-import-key mod imp-name) imp-ft)))
+                         (case (dict-ref global-defs name)
+                           [(just (global-func-def d-obj d-idx))
+                            (case (lookup-def-func-type objs d-obj d-idx)
+                              [(left err) (left err)]
+                              [(right def-ft)
+                               (if (type=? imp-ft def-ft)
+                                   (right (resolved-sym-func (resolved-def-func (obj-item d-obj d-idx))))
+                                   (left (bytes-append
+                                           (varargs list #"Function symbol signature mismatch: " name))))])]
+                           [(just _)
+                            (left (bytes-append (varargs list #"Symbol kind mismatch for function: " name)))]
+                           [(nothing)
+                            (left (bytes-append (varargs list #"Undefined function symbol: " name)))]))])]
+                 [(just _) (left #"Function symbol import entry is not a function import")])
+               (right
+                 (resolved-sym-func
+                   (resolved-def-func
+                     (obj-item obj-idx (- index (indexed-object-num-func-imports iobj)))))))]
+          [(wasm-data-symbol flags name mdef)
+           (if (wasm-sym-undefined? flags)
+               (case (dict-ref global-defs name)
+                 [(just (global-data-def d-obj seg-idx off))
+                  (right (resolved-sym-data (resolved-def-data (obj-item d-obj seg-idx) off)))]
+                 [(just _)
+                  (left (bytes-append (varargs list #"Symbol kind mismatch for data: " name)))]
+                 [(nothing)
+                  (if (bytes=? name #"__heap_base")
+                      (right (resolved-sym-data (resolved-heap-base)))
+                      (left (bytes-append (varargs list #"Undefined data symbol: " name))))])
+               (case mdef
+                 [(just (wasm-data-symbol-def seg-idx off _size))
+                  (right (resolved-sym-data (resolved-def-data (obj-item obj-idx seg-idx) off)))]
+                 [(nothing)
+                  (left #"Defined data symbol missing definition")]))]
+          [(wasm-global-symbol flags index name)
+           (if (wasm-sym-undefined? flags)
+               (case (dict-ref (indexed-object-global-imports iobj) (lifted-int index))
+                 [(nothing) (left #"Undefined global symbol import index out of bounds")]
+                 [(just (import mod imp-name (global-import imp-gt)))
+                  (if (not (bytes=? mod #"env"))
+                      (right
+                        (resolved-sym-global
+                          (resolved-host-global (host-import-key mod imp-name) imp-gt)))
+                      (case (dict-ref global-defs name)
+                        [(just (global-global-def d-obj d-idx))
+                         (case (lookup-def-global-type objs d-obj d-idx)
+                           [(left err) (left err)]
+                           [(right def-gt)
+                            (if (global-type=? imp-gt def-gt)
+                                (right (resolved-sym-global (resolved-def-global (obj-item d-obj d-idx))))
+                                (left (bytes-append
+                                        (varargs list #"Global symbol type mismatch: " name))))])]
+                        [(just _)
+                         (left (bytes-append (varargs list #"Symbol kind mismatch for global: " name)))]
+                        [(nothing)
+                         (left (bytes-append (varargs list #"Undefined global symbol: " name)))]))]
+                 [(just _) (left #"Global symbol import entry is not a global import")])
+               (right
+                 (resolved-sym-global
+                   (resolved-def-global
+                     (obj-item obj-idx (- index (indexed-object-num-global-imports iobj)))))))])])]))
+
+;; Phase 3: Relocation-based GC and Type Deduplication
+
+(define (empty-gc-state) : GcState
+  (gc-state
+    (make-dict bytes-cmp)
+    (empty)
+    0
+    (make-set obj-item-cmp)
+    (empty)
+    (make-dict host-import-key-cmp)
+    (empty)
+    (make-set resolved-func-cmp)
+    (empty)
+    (make-set obj-item-cmp)
+    (empty)
+    (make-dict host-import-key-cmp)
+    (empty)
+    (make-set obj-item-cmp)
+    (empty)
+    (empty)
+    (empty)))
+
+(define (type->key-bytes [t : Type]) : Bytes
+  (bytes-append (jl->list (encode-type-section (varargs list t)))))
+
+(define (register-type [st : GcState] [t : Type]) : GcState
+  (match-define key (type->key-bytes t))
+  (case (dict-ref (gc-state-type-dict st) key)
+    [(just _) st]
+    [(nothing)
+     (case st
+       [(gc-state td rt nti ldf rldf hfi rhfk tf rtf ldg rldg hgi rhgk ls rls wf wb)
+        (gc-state
+          (dict-set td key (lifted-int nti))
+          (cons t rt)
+          (+ nti 1)
+          ldf rldf hfi rhfk tf rtf ldg rldg hgi rhgk ls rls wf wb)])]))
+
+(define (enqueue-work [st : GcState] [w : WorkItem]) : GcState
+  (case st
+    [(gc-state td rt nti ldf rldf hfi rhfk tf rtf ldg rldg hgi rhgk ls rls wf wb)
+     (gc-state td rt nti ldf rldf hfi rhfk tf rtf ldg rldg hgi rhgk ls rls wf (cons w wb))]))
+
+(define (mark-def-func [st : GcState] [item : ObjItem]) : GcState
+  (if (set-member? (gc-state-live-def-funcs st) item)
+      st
+      (enqueue-work
+        (case st
+          [(gc-state td rt nti ldf rldf hfi rhfk tf rtf ldg rldg hgi rhgk ls rls wf wb)
+           (gc-state td rt nti (set-add ldf item) (cons item rldf)
+                     hfi rhfk tf rtf ldg rldg hgi rhgk ls rls wf wb)])
+        (work-func item))))
+
+(define (mark-seg [st : GcState] [item : ObjItem]) : GcState
+  (if (set-member? (gc-state-live-segs st) item)
+      st
+      (enqueue-work
+        (case st
+          [(gc-state td rt nti ldf rldf hfi rhfk tf rtf ldg rldg hgi rhgk ls rls wf wb)
+           (gc-state td rt nti ldf rldf hfi rhfk tf rtf ldg rldg hgi rhgk
+                     (set-add ls item) (cons item rls) wf wb)])
+        (work-seg item))))
+
+(define (mark-def-global [st : GcState] [item : ObjItem]) : GcState
+  (if (set-member? (gc-state-live-def-globals st) item)
+      st
+      (enqueue-work
+        (case st
+          [(gc-state td rt nti ldf rldf hfi rhfk tf rtf ldg rldg hgi rhgk ls rls wf wb)
+           (gc-state td rt nti ldf rldf hfi rhfk tf rtf
+                     (set-add ldg item) (cons item rldg) hgi rhgk ls rls wf wb)])
+        (work-global item))))
+
+(define (mark-resolved-func [st : GcState] [rf : ResolvedFunc]) : (Either Bytes GcState)
+  (case rf
+    [(resolved-def-func item)
+     (right (mark-def-func st item))]
+    [(resolved-host-func key ft)
+     (case (dict-ref (gc-state-host-func-imports st) key)
+       [(just existing-ft)
+        (if (type=? existing-ft ft)
+            (right st)
+            (case key
+              [(host-import-key mod name)
+               (left (bytes-append (varargs list #"Conflicting function import signature: " mod #"." name)))]))]
+       [(nothing)
+        (right
+          (register-type
+            (case st
+              [(gc-state td rt nti ldf rldf hfi rhfk tf rtf ldg rldg hgi rhgk ls rls wf wb)
+               (gc-state td rt nti ldf rldf
+                         (dict-set hfi key ft) (cons key rhfk)
+                         tf rtf ldg rldg hgi rhgk ls rls wf wb)])
+            ft))])]))
+
+(define (mark-table-func [st : GcState] [rf : ResolvedFunc]) : (Either Bytes GcState)
+  (case (mark-resolved-func st rf)
+    [(left err) (left err)]
+    [(right next-st)
+     (if (set-member? (gc-state-table-funcs next-st) rf)
+         (right next-st)
+         (right
+           (case next-st
+             [(gc-state td rt nti ldf rldf hfi rhfk tf rtf ldg rldg hgi rhgk ls rls wf wb)
+              (gc-state td rt nti ldf rldf hfi rhfk
+                        (set-add tf rf) (cons rf rtf)
+                        ldg rldg hgi rhgk ls rls wf wb)])))]))
+
+(define (mark-resolved-global [st : GcState] [rg : ResolvedGlobal]) : (Either Bytes GcState)
+  (case rg
+    [(resolved-def-global item)
+     (right (mark-def-global st item))]
+    [(resolved-host-global key gt)
+     (case (dict-ref (gc-state-host-global-imports st) key)
+       [(just existing-gt)
+        (if (global-type=? existing-gt gt)
+            (right st)
+            (case key
+              [(host-import-key mod name)
+               (left (bytes-append (varargs list #"Conflicting global import type: " mod #"." name)))]))]
+       [(nothing)
+        (right
+          (case st
+            [(gc-state td rt nti ldf rldf hfi rhfk tf rtf ldg rldg hgi rhgk ls rls wf wb)
+             (gc-state td rt nti ldf rldf hfi rhfk tf rtf ldg rldg
+                       (dict-set hgi key gt) (cons key rhgk) ls rls wf wb)]))])]))
+
+(define (mark-root-funcs [st : GcState] [items : (List ObjItem)]) : GcState
+  (case items
+    [(empty) st]
+    [(cons item rest) (mark-root-funcs (mark-def-func st item) rest)]))
+
+(define (mark-root-segs [st : GcState] [items : (List ObjItem)]) : GcState
+  (case items
+    [(empty) st]
+    [(cons item rest) (mark-root-segs (mark-seg st item) rest)]))
+
+(define (mark-root-globals [st : GcState] [items : (List ObjItem)]) : GcState
+  (case items
+    [(empty) st]
+    [(cons item rest) (mark-root-globals (mark-def-global st item) rest)]))
+
+(define (process-table-index-reloc
+          [objs : (Dict LiftedInt IndexedObject)]
+          [global-defs : (Dict Bytes GlobalDef)]
+          [obj-idx : Int]
+          [sym-idx : Int]
+          [st : GcState]) : (Either Bytes GcState)
+  (case (resolve-symbol objs global-defs obj-idx sym-idx)
+    [(left err) (left err)]
+    [(right (resolved-sym-func rf)) (mark-table-func st rf)]
+    [(right _) (left #"Expected function symbol in table index relocation")]))
+
+(define (process-reloc
+          [objs : (Dict LiftedInt IndexedObject)]
+          [global-defs : (Dict Bytes GlobalDef)]
+          [obj-idx : Int]
+          [reloc : WasmRelocation]
+          [st : GcState]) : (Either Bytes GcState)
+  (match-define (wasm-relocation rtype _roff index _addend) reloc)
+  (case rtype
+    [(r-wasm-type-index-leb)
+     (case (dict-ref objs (lifted-int obj-idx))
+       [(nothing) (left #"Object index out of bounds")]
+       [(just iobj)
+        (case (dict-ref (indexed-object-types iobj) (lifted-int index))
+          [(nothing) (left #"Type index out of bounds in relocation")]
+          [(just t) (right (register-type st t))])])]
+    [(r-wasm-function-index-leb)
+     (case (resolve-symbol objs global-defs obj-idx index)
+       [(left err) (left err)]
+       [(right (resolved-sym-func rf)) (mark-resolved-func st rf)]
+       [(right _) (left #"Expected function symbol in function relocation")])]
+    [(r-wasm-table-index-sleb)
+     (process-table-index-reloc objs global-defs obj-idx index st)]
+    [(r-wasm-table-index-i32)
+     (process-table-index-reloc objs global-defs obj-idx index st)]
+    [(r-wasm-table-index-sleb64)
+     (process-table-index-reloc objs global-defs obj-idx index st)]
+    [(r-wasm-table-index-i64)
+     (process-table-index-reloc objs global-defs obj-idx index st)]
+    [(r-wasm-global-index-leb)
+     (case (resolve-symbol objs global-defs obj-idx index)
+       [(left err) (left err)]
+       [(right (resolved-sym-global rg)) (mark-resolved-global st rg)]
+       [(right _) (left #"Expected global symbol in global relocation")])]
+    [_
+     ;; All remaining reloc types are r-wasm-memory-addr-*
+     (case (resolve-symbol objs global-defs obj-idx index)
+       [(left err) (left err)]
+       [(right (resolved-sym-data (resolved-def-data seg-item _off)))
+        (right (mark-seg st seg-item))]
+       [(right (resolved-sym-data (resolved-heap-base)))
+        (right st)]
+       [(right _)
+        (left #"Expected data symbol in memory address relocation")])]))
+
+(define (process-relocs
+          [objs : (Dict LiftedInt IndexedObject)]
+          [global-defs : (Dict Bytes GlobalDef)]
+          [obj-idx : Int]
+          [relocs : (List WasmRelocation)]
+          [st : GcState]) : (Either Bytes GcState)
+  (case relocs
+    [(empty) (right st)]
+    [(cons r rest)
+     (case (process-reloc objs global-defs obj-idx r st)
+       [(left err) (left err)]
+       [(right next-st) (process-relocs objs global-defs obj-idx rest next-st)])]))
+
+(define (process-global-init-insts
+          [insts : (List Instruction)]
+          [g-imps : (Dict LiftedInt Import)]
+          [st : GcState]) : (Either Bytes GcState)
+  (case insts
+    [(empty) (right st)]
+    [(cons inst rest)
+     (case inst
+       [(global-get-inst imp-idx)
+        (case (dict-ref g-imps (lifted-int imp-idx))
+          [(nothing) (left #"Global initializer global.get index out of import bounds")]
+          [(just (import mod imp-name (global-import gt)))
+           (case (mark-resolved-global st (resolved-host-global (host-import-key mod imp-name) gt))
+             [(left err) (left err)]
+             [(right next-st) (process-global-init-insts rest g-imps next-st)])]
+          [(just _) (left #"Global initializer global.get target is not a global import")])]
+       [_ (process-global-init-insts rest g-imps st)])]))
+
+(define (run-gc
+          [objs : (Dict LiftedInt IndexedObject)]
+          [global-defs : (Dict Bytes GlobalDef)]
+          [st : GcState]) : (Either Bytes GcState)
+  (case (gc-state-work-front st)
+    [(empty)
+     (case (gc-state-work-back st)
+       [(empty) (right st)]
+       [(cons _ _)
+        (let ([next-st
+               (case st
+                 [(gc-state td rt nti ldf rldf hfi rhfk tf rtf ldg rldg hgi rhgk ls rls _wb-ignored wb)
+                  (gc-state td rt nti ldf rldf hfi rhfk tf rtf ldg rldg hgi rhgk ls rls
+                            (reverse wb) (empty))])])
+          (run-gc objs global-defs next-st))])]
+    [(cons w rest-front)
+     (let ([popped-st
+            (case st
+              [(gc-state td rt nti ldf rldf hfi rhfk tf rtf ldg rldg hgi rhgk ls rls _wf wb)
+               (gc-state td rt nti ldf rldf hfi rhfk tf rtf ldg rldg hgi rhgk ls rls
+                         rest-front wb)])])
+       (case w
+         [(work-func (obj-item obj-idx def-idx))
+          (case (dict-ref objs (lifted-int obj-idx))
+            [(nothing) (left #"Object index out of bounds during GC")]
+            [(just iobj)
+             (case (dict-ref (indexed-object-def-funcs iobj) (lifted-int def-idx))
+               [(nothing) (left #"Function index out of bounds during GC")]
+               [(just (wasm-object-function tidx _body relocs))
+                (case (dict-ref (indexed-object-types iobj) (lifted-int tidx))
+                  [(nothing) (left #"Function type index out of bounds during GC")]
+                  [(just ft)
+                   (case (process-relocs objs global-defs obj-idx relocs (register-type popped-st ft))
+                     [(left err) (left err)]
+                     [(right next-st) (run-gc objs global-defs next-st)])])])])]
+         [(work-seg (obj-item obj-idx seg-idx))
+          (case (dict-ref objs (lifted-int obj-idx))
+            [(nothing) (left #"Object index out of bounds during GC")]
+            [(just iobj)
+             (case (dict-ref (indexed-object-segments iobj) (lifted-int seg-idx))
+               [(nothing) (left #"Segment index out of bounds during GC")]
+               [(just (wasm-object-data-segment _name _p2align _flags _data relocs))
+                (case (process-relocs objs global-defs obj-idx relocs popped-st)
+                  [(left err) (left err)]
+                  [(right next-st) (run-gc objs global-defs next-st)])])])]
+         [(work-global (obj-item obj-idx def-idx))
+          (case (dict-ref objs (lifted-int obj-idx))
+            [(nothing) (left #"Object index out of bounds during GC")]
+            [(just iobj)
+             (case (dict-ref (indexed-object-def-globals iobj) (lifted-int def-idx))
+               [(nothing) (left #"Global index out of bounds during GC")]
+               [(just (global _gt init-insts))
+                (case (process-global-init-insts
+                        init-insts (indexed-object-global-imports iobj) popped-st)
+                  [(left err) (left err)]
+                  [(right next-st) (run-gc objs global-defs next-st)])])])]))]))
+
+;; Phase 4: Final numbering, limits, and static data layout
+
+(define (merge-max-bound [cur : (Maybe LiftedInt)] [new-max : Int]) : (Maybe LiftedInt)
+  (case cur
+    [(nothing) (just (lifted-int new-max))]
+    [(just (lifted-int cur-max)) (just (lifted-int (min cur-max new-max)))]))
+
+(define (collect-env-limits
+          [objs : (Dict LiftedInt IndexedObject)]
+          [obj-idx : Int]
+          [num-objs : Int]
+          [acc : EnvLimits]) : (Either Bytes EnvLimits)
+  (match-define (env-limits min-mem max-mem min-table max-table) acc)
+  (if (>= obj-idx num-objs)
+      (right acc)
+      (case (dict-ref objs (lifted-int obj-idx))
+        [(nothing) (left #"Missing object collecting environment limits")]
+        [(just iobj)
+         (match-define mem-pair
+           (case (indexed-object-mem-limits iobj)
+             [(nothing) (tuple2 (lifted-int min-mem) max-mem)]
+             [(just (limits-min mn))
+              (tuple2 (lifted-int (max min-mem mn)) max-mem)]
+             [(just (limits-min-max mn mx))
+              (tuple2 (lifted-int (max min-mem mn)) (merge-max-bound max-mem mx))]))
+         (match-define table-pair
+           (case (indexed-object-table-limits iobj)
+             [(nothing) (tuple2 (lifted-int min-table) max-table)]
+             [(just (limits-min mn))
+              (tuple2 (lifted-int (max min-table mn)) max-table)]
+             [(just (limits-min-max mn mx))
+              (tuple2 (lifted-int (max min-table mn)) (merge-max-bound max-table mx))]))
+         (case (tuple2 mem-pair table-pair)
+           [(tuple2 (tuple2 (lifted-int next-min-mem) next-max-mem)
+                    (tuple2 (lifted-int next-min-table) next-max-table))
+            (collect-env-limits
+              objs (+ obj-idx 1) num-objs
+              (env-limits next-min-mem next-max-mem next-min-table next-max-table))])])))
+
+(define (assign-host-func-indices
+          [keys : (List HostImportKey)]
+          [host-types : (Dict HostImportKey Type)]
+          [type-dict : (Dict Bytes LiftedInt)]
+          [idx : Int]
+          [idx-dict : (Dict HostImportKey LiftedInt)]
+          [rev-imps : (List Import)])
+  : (Either Bytes (Tuple3 (Dict HostImportKey LiftedInt) (List Import) LiftedInt))
+  (case keys
+    [(empty) (right (tuple3 idx-dict (reverse rev-imps) (lifted-int idx)))]
+    [(cons (host-import-key mod name) rest)
+     (let ([k (host-import-key mod name)])
+       (case (dict-ref host-types k)
+         [(nothing) (left #"Missing host function import type")]
+         [(just ft)
+          (case (dict-ref type-dict (type->key-bytes ft))
+            [(nothing) (left #"Missing deduplicated type for host function import")]
+            [(just (lifted-int tidx))
+             (assign-host-func-indices
+               rest host-types type-dict (+ idx 1)
+               (dict-set idx-dict k (lifted-int idx))
+               (cons (import mod name (function-import tidx)) rev-imps))])]))]))
+
+(define (assign-host-global-indices
+          [keys : (List HostImportKey)]
+          [host-gtypes : (Dict HostImportKey GlobalType)]
+          [idx : Int]
+          [idx-dict : (Dict HostImportKey LiftedInt)]
+          [rev-imps : (List Import)])
+  : (Either Bytes (Tuple3 (Dict HostImportKey LiftedInt) (List Import) LiftedInt))
+  (case keys
+    [(empty) (right (tuple3 idx-dict (reverse rev-imps) (lifted-int idx)))]
+    [(cons (host-import-key mod name) rest)
+     (let ([k (host-import-key mod name)])
+       (case (dict-ref host-gtypes k)
+         [(nothing) (left #"Missing host global import type")]
+         [(just gt)
+          (assign-host-global-indices
+            rest host-gtypes (+ idx 1)
+            (dict-set idx-dict k (lifted-int idx))
+            (cons (import mod name (global-import gt)) rev-imps))]))]))
+
+(define (assign-def-func-indices
+          [items : (List ObjItem)]
+          [objs : (Dict LiftedInt IndexedObject)]
+          [type-dict : (Dict Bytes LiftedInt)]
+          [idx : Int]
+          [idx-dict : (Dict ObjItem LiftedInt)]
+          [rev-type-indices : (List LiftedInt)])
+  : (Either Bytes (Tuple2 (Dict ObjItem LiftedInt) (List LiftedInt)))
+  (case items
+    [(empty) (right (tuple2 idx-dict (reverse rev-type-indices)))]
+    [(cons (obj-item obj-idx def-idx) rest)
+     (let ([item (obj-item obj-idx def-idx)])
+       (case (dict-ref objs (lifted-int obj-idx))
+         [(nothing) (left #"Missing object assigning func indices")]
+         [(just iobj)
+          (case (dict-ref (indexed-object-def-funcs iobj) (lifted-int def-idx))
+            [(nothing) (left #"Missing function assigning func indices")]
+            [(just (wasm-object-function orig-tidx _ _))
+             (case (dict-ref (indexed-object-types iobj) (lifted-int orig-tidx))
+               [(nothing) (left #"Missing original type assigning func indices")]
+               [(just ft)
+                (case (dict-ref type-dict (type->key-bytes ft))
+                  [(nothing) (left #"Missing deduplicated type assigning func indices")]
+                  [(just final-tidx)
+                   (assign-def-func-indices
+                     rest objs type-dict (+ idx 1)
+                     (dict-set idx-dict item (lifted-int idx))
+                     (cons final-tidx rev-type-indices))])])])]))]))
+
+(define (remap-global-init-insts
+          [insts : (List Instruction)]
+          [g-imps : (Dict LiftedInt Import)]
+          [host-global-idx : (Dict HostImportKey LiftedInt)]
+          [rev-acc : (List Instruction)]) : (Either Bytes (List Instruction))
+  (case insts
+    [(empty) (right (reverse rev-acc))]
+    [(cons inst rest)
+     (case inst
+       [(global-get-inst imp-idx)
+        (case (dict-ref g-imps (lifted-int imp-idx))
+          [(nothing) (left #"Global initializer global.get index out of bounds")]
+          [(just (import mod imp-name (global-import _)))
+           (case (dict-ref host-global-idx (host-import-key mod imp-name))
+             [(nothing) (left #"Missing final host global index in global initializer")]
+             [(just (lifted-int final-gidx))
+              (remap-global-init-insts
+                rest g-imps host-global-idx (cons (global-get-inst final-gidx) rev-acc))])]
+          [(just _) (left #"Global initializer global.get target is not a global import")])]
+       [_ (remap-global-init-insts rest g-imps host-global-idx (cons inst rev-acc))])]))
+
+(define (assign-def-global-indices
+          [items : (List ObjItem)]
+          [objs : (Dict LiftedInt IndexedObject)]
+          [host-global-idx : (Dict HostImportKey LiftedInt)]
+          [idx : Int]
+          [idx-dict : (Dict ObjItem LiftedInt)]
+          [rev-globals : (List Global)])
+  : (Either Bytes (Tuple2 (Dict ObjItem LiftedInt) (List Global)))
+  (case items
+    [(empty) (right (tuple2 idx-dict (reverse rev-globals)))]
+    [(cons (obj-item obj-idx def-idx) rest)
+     (let ([item (obj-item obj-idx def-idx)])
+       (case (dict-ref objs (lifted-int obj-idx))
+         [(nothing) (left #"Missing object assigning global indices")]
+         [(just iobj)
+          (case (dict-ref (indexed-object-def-globals iobj) (lifted-int def-idx))
+            [(nothing) (left #"Missing global assigning global indices")]
+            [(just (global gt init-insts))
+             (case (remap-global-init-insts
+                     init-insts (indexed-object-global-imports iobj) host-global-idx (empty))
+               [(left err) (left err)]
+               [(right remapped-insts)
+                (assign-def-global-indices
+                  rest objs host-global-idx (+ idx 1)
+                  (dict-set idx-dict item (lifted-int idx))
+                  (cons (global gt remapped-insts) rev-globals))])])]))]))
+
+(define (lookup-final-func-idx
+          [rf : ResolvedFunc]
+          [host-func-idx : (Dict HostImportKey LiftedInt)]
+          [def-func-idx : (Dict ObjItem LiftedInt)]) : (Either Bytes LiftedInt)
+  (case rf
+    [(resolved-host-func key _)
+     (case (dict-ref host-func-idx key)
+       [(nothing) (left #"Missing final index for host func import")]
+       [(just v) (right v)])]
+    [(resolved-def-func item)
+     (case (dict-ref def-func-idx item)
+       [(nothing) (left #"Missing final index for defined func")]
+       [(just v) (right v)])]))
+
+(define (assign-table-indices
+          [rfs : (List ResolvedFunc)]
+          [host-func-idx : (Dict HostImportKey LiftedInt)]
+          [def-func-idx : (Dict ObjItem LiftedInt)]
+          [table-idx : Int]
+          [table-dict : (Dict ResolvedFunc LiftedInt)]
+          [rev-elem-funcs : (List LiftedInt)])
+  : (Either Bytes (Tuple3 (Dict ResolvedFunc LiftedInt) (List LiftedInt) LiftedInt))
+  (case rfs
+    [(empty) (right (tuple3 table-dict (reverse rev-elem-funcs) (lifted-int (- table-idx 1))))]
+    [(cons rf rest)
+     (case (lookup-final-func-idx rf host-func-idx def-func-idx)
+       [(left err) (left err)]
+       [(right fidx)
+        (assign-table-indices
+          rest host-func-idx def-func-idx (+ table-idx 1)
+          (dict-set table-dict rf (lifted-int table-idx))
+          (cons fidx rev-elem-funcs))])]))
+
+(define (layout-live-segments
+          [segs : (List ObjItem)]
+          [objs : (Dict LiftedInt IndexedObject)]
+          [cursor : Int]
+          [addrs : (Dict ObjItem LiftedInt)])
+  : (Either Bytes (Tuple2 (Dict ObjItem LiftedInt) LiftedInt))
+  (case segs
+    [(empty)
+     (if (> cursor (wasm-max-memory-bytes))
+         (left #"Static data layout exceeds 4 GiB Wasm32 limit")
+         (let ([final-heap (round-up cursor 8)])
+           (if (> final-heap (wasm-max-memory-bytes))
+               (left #"Static data layout exceeds 4 GiB Wasm32 limit")
+               (right (tuple2 addrs (lifted-int final-heap))))))]
+    [(cons (obj-item obj-idx seg-idx) rest)
+     (let ([item (obj-item obj-idx seg-idx)])
+       (case (dict-ref objs (lifted-int obj-idx))
+         [(nothing) (left #"Missing object laying out segments")]
+         [(just iobj)
+          (case (dict-ref (indexed-object-segments iobj) (lifted-int seg-idx))
+            [(nothing) (left #"Missing segment laying out segments")]
+            [(just (wasm-object-data-segment _name p2align _flags bs _relocs))
+             (if (> cursor (wasm-max-memory-bytes))
+                 (left #"Static data layout exceeds 4 GiB Wasm32 limit")
+                 (let ([addr (round-up cursor (logical-shift-left 1 p2align))])
+                   (let ([seg-len (bytes-length bs)])
+                     (if (or (> addr (wasm-max-memory-bytes))
+                             (> seg-len (- (wasm-max-memory-bytes) addr)))
+                         (left #"Static data layout exceeds 4 GiB Wasm32 limit")
+                         (layout-live-segments
+                           rest objs
+                           (+ addr seg-len)
+                           (dict-set addrs item (lifted-int addr)))))))])]))]))
+
+(define (build-exports
+          [targets : (List ExportTarget)]
+          [def-func-idx : (Dict ObjItem LiftedInt)]
+          [def-global-idx : (Dict ObjItem LiftedInt)]
+          [rev-acc : (List Export)]) : (Either Bytes (List Export))
+  (case targets
+    [(empty) (right (reverse rev-acc))]
+    [(cons (export-func-target item name) rest)
+     (case (dict-ref def-func-idx item)
+       [(nothing) (left #"Missing final index for exported function")]
+       [(just (lifted-int fidx))
+        (build-exports rest def-func-idx def-global-idx
+          (cons (export name (function-export fidx)) rev-acc))])]
+    [(cons (export-global-target item name) rest)
+     (case (dict-ref def-global-idx item)
+       [(nothing) (left #"Missing final index for exported global")]
+       [(just (lifted-int gidx))
+        (build-exports rest def-func-idx def-global-idx
+          (cons (export name (global-export gidx)) rev-acc))])]))
+
+;; Phase 5: In-place relocation patching & output serialization
+
+(define (write-uleb5! [buf : Bytes] [offset : Int] [v : Int]) : (Maybe Bytes)
+  (case (unsigned-leb128/5 v)
+    [(nothing)
+     (just (bytes-append (varargs list #"u32 LEB relocation out of range: " (integer->decimal-bytes v))))]
+    [(just bs)
+     (begin
+       (bytes-copy! bs 0 (bytes-length bs) buf offset)
+       (nothing))]))
+
+(define (write-sleb5! [buf : Bytes] [offset : Int] [v : Int]) : (Maybe Bytes)
+  (case (signed-leb128/5 v)
+    [(nothing)
+     (just (bytes-append (varargs list #"s32 LEB relocation out of range: " (integer->decimal-bytes v))))]
+    [(just bs)
+     (begin
+       (bytes-copy! bs 0 (bytes-length bs) buf offset)
+       (nothing))]))
+
+(define (write-i32-le! [buf : Bytes] [offset : Int] [v : Int]) : (Maybe Bytes)
+  (case (bytes/i32-le v)
+    [(nothing)
+     (just (bytes-append (varargs list #"i32 relocation out of range: " (integer->decimal-bytes v))))]
+    [(just bs)
+     (begin
+       (bytes-copy! bs 0 (bytes-length bs) buf offset)
+       (nothing))]))
+
+(define (write-uleb10! [buf : Bytes] [offset : Int] [v : Int]) : (Maybe Bytes)
+  (case (unsigned-leb128/10 v)
+    [(nothing)
+     (just (bytes-append (varargs list #"u64 LEB relocation out of range: " (integer->decimal-bytes v))))]
+    [(just bs)
+     (begin
+       (bytes-copy! bs 0 (bytes-length bs) buf offset)
+       (nothing))]))
+
+(define (add-data-addend [base : Int] [addend : Int]) : (Either Bytes LiftedInt)
+  (let ([int64-min (- 0 (logical-shift-left 1 63))])
+    (if (or (< addend int64-min) (> addend (- 9223372036854775807 base)))
+        (left #"Data relocation address + addend overflows signed 64-bit integer")
+        (right (lifted-int (+ base addend))))))
+
+(define (patch-table-reloc!
+          [buf : Bytes]
+          [offset : Int]
+          [rtype : WasmRelocType]
+          [obj-idx : Int]
+          [index : Int]
+          [ctx : PatchContext]) : (Maybe Bytes)
+  (match-define
+    (patch-context
+      objs global-defs _type-dict _host-func-idx _def-func-idx
+      _host-global-idx _def-global-idx table-dict _seg-addrs _heap-base)
+    ctx)
+  (case (resolve-symbol objs global-defs obj-idx index)
+    [(left err) (just err)]
+    [(right (resolved-sym-func rf))
+     (case (dict-ref table-dict rf)
+       [(nothing) (just #"Missing table index patching table relocation")]
+       [(just (lifted-int tidx))
+        (case rtype
+          [(r-wasm-table-index-sleb) (write-sleb5! buf offset tidx)]
+          [(r-wasm-table-index-i32) (write-i32-le! buf offset tidx)]
+          [(r-wasm-table-index-sleb64)
+           (let ([bs (signed-leb128/10 tidx)])
+             (begin
+               (bytes-copy! bs 0 (bytes-length bs) buf offset)
+               (nothing)))]
+          [(r-wasm-table-index-i64)
+           (begin
+             (bytes-set!/i64-le buf offset tidx)
+             (nothing))]
+          [_ (just #"Unexpected relocation type in table relocation")])])]
+    [(right _) (just #"Expected function symbol in table index relocation")]))
+
+(define (patch-one-reloc!
+          [buf : Bytes]
+          [obj-idx : Int]
+          [reloc : WasmRelocation]
+          [ctx : PatchContext]) : (Maybe Bytes)
+  (match-define
+    (patch-context
+      objs global-defs type-dict host-func-idx def-func-idx
+      host-global-idx def-global-idx _table-dict seg-addrs heap-base)
+    ctx)
+  (match-define (wasm-relocation rtype offset index addend) reloc)
+  (match-define width (wasm-reloc-byte-width rtype))
+  (match-define buf-len (bytes-length buf))
+  (if (or (< offset 0) (or (> width buf-len) (> offset (- buf-len width))))
+      (just #"Relocation offset out of bounds of section chunk")
+      (if (and (not (= addend 0)) (not (wasm-reloc-has-addend? rtype)))
+          (just #"Non-zero addend on relocation type without addend")
+          (case rtype
+            [(r-wasm-type-index-leb)
+             (case (dict-ref objs (lifted-int obj-idx))
+               [(nothing) (just #"Missing object patching type reloc")]
+               [(just iobj)
+                (case (dict-ref (indexed-object-types iobj) (lifted-int index))
+                  [(nothing) (just #"Type index out of bounds patching reloc")]
+                  [(just ft)
+                   (case (dict-ref type-dict (type->key-bytes ft))
+                     [(nothing) (just #"Missing deduplicated type patching reloc")]
+                     [(just (lifted-int final-tidx)) (write-uleb5! buf offset final-tidx)])])])]
+            [(r-wasm-function-index-leb)
+             (case (resolve-symbol objs global-defs obj-idx index)
+               [(left err) (just err)]
+               [(right (resolved-sym-func rf))
+                (case (lookup-final-func-idx rf host-func-idx def-func-idx)
+                  [(left err) (just err)]
+                  [(right (lifted-int fidx)) (write-uleb5! buf offset fidx)])]
+               [(right _) (just #"Expected function symbol in function relocation")])]
+            [(r-wasm-table-index-sleb)
+             (patch-table-reloc! buf offset rtype obj-idx index ctx)]
+            [(r-wasm-table-index-i32)
+             (patch-table-reloc! buf offset rtype obj-idx index ctx)]
+            [(r-wasm-table-index-sleb64)
+             (patch-table-reloc! buf offset rtype obj-idx index ctx)]
+            [(r-wasm-table-index-i64)
+             (patch-table-reloc! buf offset rtype obj-idx index ctx)]
+            [(r-wasm-global-index-leb)
+             (case (resolve-symbol objs global-defs obj-idx index)
+               [(left err) (just err)]
+               [(right (resolved-sym-global (resolved-host-global key _)))
+                (case (dict-ref host-global-idx key)
+                  [(nothing) (just #"Missing final host global index")]
+                  [(just (lifted-int gidx)) (write-uleb5! buf offset gidx)])]
+               [(right (resolved-sym-global (resolved-def-global item)))
+                (case (dict-ref def-global-idx item)
+                  [(nothing) (just #"Missing final defined global index")]
+                  [(just (lifted-int gidx)) (write-uleb5! buf offset gidx)])]
+               [(right _) (just #"Expected global symbol in global relocation")])]
+            [_
+             (case (resolve-symbol objs global-defs obj-idx index)
+               [(left err) (just err)]
+               [(right (resolved-sym-data d))
+                (case (ann (Either Bytes LiftedInt)
+                        (case d
+                          [(resolved-heap-base) (add-data-addend heap-base addend)]
+                          [(resolved-def-data seg-item seg-off)
+                           (case (dict-ref seg-addrs seg-item)
+                             [(nothing) (left #"Missing segment address patching data relocation")]
+                             [(just (lifted-int seg-addr))
+                              (add-data-addend (+ seg-addr seg-off) addend)])]))
+                  [(left err) (just err)]
+                  [(right (lifted-int val))
+                   (case rtype
+                     [(r-wasm-memory-addr-leb) (write-uleb5! buf offset val)]
+                     [(r-wasm-memory-addr-sleb) (write-sleb5! buf offset val)]
+                     [(r-wasm-memory-addr-i32) (write-i32-le! buf offset val)]
+                     [(r-wasm-memory-addr-leb64) (write-uleb10! buf offset val)]
+                     [(r-wasm-memory-addr-sleb64)
+                      (let ([bs (signed-leb128/10 val)])
+                        (begin
+                          (bytes-copy! bs 0 (bytes-length bs) buf offset)
+                          (nothing)))]
+                     [(r-wasm-memory-addr-i64)
+                      (begin
+                        (bytes-set!/i64-le buf offset val)
+                        (nothing))]
+                     [_ (just #"Unexpected relocation type in memory address patch")])])]
+               [(right _) (just #"Expected data symbol in memory address relocation")])]))))
+
+(define (patch-relocs!
+          [buf : Bytes]
+          [obj-idx : Int]
+          [relocs : (List WasmRelocation)]
+          [ctx : PatchContext]) : (Maybe Bytes)
+  (case relocs
+    [(empty) (nothing)]
+    [(cons r rest)
+     (case (patch-one-reloc! buf obj-idx r ctx)
+       [(just err) (just err)]
+       [(nothing) (patch-relocs! buf obj-idx rest ctx)])]))
+
+(define (patch-live-functions
+          [items : (List ObjItem)]
+          [ctx : PatchContext]
+          [rev-bodies : (List Bytes)]) : (Either Bytes (List Bytes))
+  (match-define objs (patch-context-objs ctx))
+  (case items
+    [(empty) (right (reverse rev-bodies))]
+    [(cons (obj-item obj-idx def-idx) rest)
+     (case (dict-ref objs (lifted-int obj-idx))
+       [(nothing) (left #"Missing object patching functions")]
+       [(just iobj)
+        (case (dict-ref (indexed-object-def-funcs iobj) (lifted-int def-idx))
+          [(nothing) (left #"Missing function patching functions")]
+          [(just (wasm-object-function _ orig-body relocs))
+           (let ([buf (subbytes orig-body 0 (bytes-length orig-body))])
+             (case (patch-relocs! buf obj-idx relocs ctx)
+               [(just err) (left err)]
+               [(nothing)
+                (patch-live-functions rest ctx (cons buf rev-bodies))]))])])]))
+
+(define (patch-and-coalesce-segments
+          [items : (List ObjItem)]
+          [ctx : PatchContext]
+          [cursor : Int]
+          [acc : (JoinList Bytes)]) : (Either Bytes Bytes)
+  (match-define objs (patch-context-objs ctx))
+  (match-define seg-addrs (patch-context-seg-addrs ctx))
+  (case items
+    [(empty) (right (bytes-append (jl->list acc)))]
+    [(cons (obj-item obj-idx seg-idx) rest)
+     (let ([item (obj-item obj-idx seg-idx)])
+       (case (dict-ref objs (lifted-int obj-idx))
+         [(nothing) (left #"Missing object patching segments")]
+         [(just iobj)
+          (case (dict-ref (indexed-object-segments iobj) (lifted-int seg-idx))
+            [(nothing) (left #"Missing segment patching segments")]
+            [(just (wasm-object-data-segment _name _p2align _flags orig-data relocs))
+             (case (dict-ref seg-addrs item)
+               [(nothing) (left #"Missing segment address coalescing data")]
+               [(just (lifted-int seg-addr))
+                (let ([buf (subbytes orig-data 0 (bytes-length orig-data))])
+                  (case (patch-relocs! buf obj-idx relocs ctx)
+                    [(just err) (left err)]
+                    [(nothing)
+                     (let ([pad (- seg-addr cursor)])
+                       (let ([padded-acc (if (> pad 0) (snoc-jl acc (make-bytes pad)) acc)])
+                         (patch-and-coalesce-segments
+                           rest ctx
+                           (+ seg-addr (bytes-length buf))
+                           (snoc-jl padded-acc buf))))]))])])]))]))
+
+(define (encode-merged-target-features [features : (List Bytes)]) : (JoinList Bytes)
+  (case features
+    [(empty) (empty-jl)]
+    [(cons _ _)
+     (encode-custom-section
+       #"target_features"
+       (encode-vector features
+         (lambda ([name : Bytes]) : (JoinList Bytes)
+           (cons-jl #"\x2B" (append-jl (unsigned-leb128 (bytes-length name)) (single-jl name))))))]))
+
+;; Statically links a list of deserialized `WasmObject`s into a Wasm binary module.
+(define (link-wasm-objects [objs : (List WasmObject)]) : (Either Bytes Bytes)
+  (case (index-all-objects objs 0 (make-dict lifted-int-cmp))
+    [(left err) (left err)]
+    [(right (tuple2 indexed-objs (lifted-int num-objs)))
+     (case (validate-and-merge-features objs num-objs)
+       [(left err) (left err)]
+       [(right merged-features)
+        (case (collect-env-limits indexed-objs 0 num-objs (env-limits 0 (nothing) 0 (nothing)))
+          [(left err) (left err)]
+          [(right (env-limits req-min-mem req-max-mem req-min-table req-max-table))
+           (case (collect-all-symbols
+                   indexed-objs 0 num-objs
+                   (symbol-collection-state
+                     (make-dict bytes-cmp)
+                     (set-add (make-set bytes-cmp) #"memory")
+                     (empty) (empty) (empty) (empty)))
+             [(left err) (left err)]
+             [(right (collected-symbols global-defs export-targets root-funcs root-segs root-globals))
+              (match-define seeded-gc
+                (mark-root-globals
+                  (mark-root-segs
+                    (mark-root-funcs (empty-gc-state) root-funcs)
+                    root-segs)
+                  root-globals))
+              (case (run-gc indexed-objs global-defs seeded-gc)
+                [(left err) (left err)]
+                [(right final-gc)
+                 (match-define
+                   (gc-state
+                     type-dict rev-types _next-tidx
+                     _ldf rev-live-def-funcs
+                     host-func-types rev-host-func-keys
+                     _tf rev-table-funcs
+                     _ldg rev-live-def-globals
+                     host-global-types rev-host-global-keys
+                     _ls rev-live-segs
+                     _wf _wb)
+                   final-gc)
+                 (match-define final-types (reverse rev-types))
+                 (match-define live-def-funcs-ordered (reverse rev-live-def-funcs))
+                 (match-define host-func-keys-ordered (reverse rev-host-func-keys))
+                 (match-define table-funcs-ordered (reverse rev-table-funcs))
+                 (match-define live-def-globals-ordered (reverse rev-live-def-globals))
+                 (match-define host-global-keys-ordered (reverse rev-host-global-keys))
+                 (match-define live-segs-ordered (reverse rev-live-segs))
+
+                 (case (assign-host-func-indices
+                         host-func-keys-ordered host-func-types type-dict 0
+                         (make-dict host-import-key-cmp) (empty))
+                   [(left err) (left err)]
+                   [(right (tuple3 host-func-idx host-func-imports (lifted-int num-host-funcs)))
+                    (case (assign-host-global-indices
+                            host-global-keys-ordered host-global-types 0
+                            (make-dict host-import-key-cmp) (empty))
+                      [(left err) (left err)]
+                      [(right (tuple3 host-global-idx host-global-imports (lifted-int num-host-globals)))
+                       (case (assign-def-func-indices
+                               live-def-funcs-ordered indexed-objs type-dict num-host-funcs
+                               (make-dict obj-item-cmp) (empty))
+                         [(left err) (left err)]
+                         [(right (tuple2 def-func-idx func-type-indices))
+                          (case (assign-def-global-indices
+                                  live-def-globals-ordered indexed-objs host-global-idx num-host-globals
+                                  (make-dict obj-item-cmp) (empty))
+                            [(left err) (left err)]
+                            [(right (tuple2 def-global-idx final-globals))
+                             (case (assign-table-indices
+                                     table-funcs-ordered host-func-idx def-func-idx 1
+                                     (make-dict resolved-func-cmp) (empty))
+                               [(left err) (left err)]
+                               [(right (tuple3 table-dict table-elem-func-indices (lifted-int num-table-elems)))
+                                (case (layout-live-segments
+                                        live-segs-ordered indexed-objs (wasm-static-data-start)
+                                        (make-dict obj-item-cmp))
+                                  [(left err) (left err)]
+                                  [(right (tuple2 seg-addrs (lifted-int heap-base)))
+                                   (match-define table-size (max (+ 1 num-table-elems) req-min-table))
+                                   (match-define initial-pages
+                                     (let ([data-pages
+                                            (quotient (+ heap-base (- (wasm-page-size) 1))
+                                                      (wasm-page-size))])
+                                       (max (max 1 req-min-mem) data-pages)))
+                                   (if (> table-size (wasm-u32-max))
+                                       (left #"Linked table size exceeds u32 range")
+                                       (if (case req-max-table
+                                             [(nothing) #f]
+                                             [(just (lifted-int mx)) (> table-size mx)])
+                                           (left #"Linked table size exceeds object table max limit")
+                                           (if (> initial-pages (wasm-max-memory-pages))
+                                               (left #"Linked memory initial pages exceed Wasm32 maximum")
+                                               (if (case req-max-mem
+                                                     [(nothing) #f]
+                                                     [(just (lifted-int mx)) (> initial-pages mx)])
+                                                   (left #"Linked memory initial pages exceed object memory max limit")
+                                                   (case (build-exports
+                                                           export-targets def-func-idx def-global-idx
+                                                           (varargs list (export #"memory" (memory-export 0))))
+                                                     [(left err) (left err)]
+                                                     [(right all-exports)
+                                                      (match-define ctx
+                                                        (patch-context
+                                                          indexed-objs global-defs type-dict
+                                                          host-func-idx def-func-idx
+                                                          host-global-idx def-global-idx
+                                                          table-dict seg-addrs heap-base))
+                                                      (case (patch-live-functions
+                                                              live-def-funcs-ordered ctx (empty))
+                                                        [(left err) (left err)]
+                                                        [(right patched-bodies)
+                                                         (case (patch-and-coalesce-segments
+                                                                 live-segs-ordered ctx
+                                                                 (wasm-static-data-start) (empty-jl))
+                                                           [(left err) (left err)]
+                                                           [(right coalesced-data)
+                                                            (let ([all-imports
+                                                                   (append host-func-imports host-global-imports)])
+                                                              (let ([elements
+                                                                     (if (= num-table-elems 0)
+                                                                         (ann (List Element) (empty))
+                                                                         (varargs list
+                                                                           (active-element
+                                                                             0
+                                                                             (varargs list (const-i32-inst 1))
+                                                                             table-elem-func-indices)))])
+                                                                (let ([datas
+                                                                       (case live-segs-ordered
+                                                                         [(empty) (ann (List Data) (empty))]
+                                                                         [(cons _ _)
+                                                                          (varargs list
+                                                                            (active-data
+                                                                              0
+                                                                              (varargs list
+                                                                                (const-i32-inst
+                                                                                  (wasm-static-data-start)))
+                                                                              coalesced-data))])])
+                                                                  (right
+                                                                    (bytes-append
+                                                                      (jl->list
+                                                                        (varargs append-jl*
+                                                                          (single-jl #"\x00asm\x01\x00\x00\x00")
+                                                                          (encode-type-section final-types)
+                                                                          (encode-import-section all-imports)
+                                                                          (encode-function-type-indices-section
+                                                                            func-type-indices)
+                                                                          (encode-table-section
+                                                                            (varargs list
+                                                                              (table
+                                                                                (funcref-reftype)
+                                                                                (limits-min-max
+                                                                                  table-size table-size))))
+                                                                          (encode-memory-section
+                                                                            (varargs list
+                                                                              (memory
+                                                                                (limits-min initial-pages))))
+                                                                          (encode-global-section final-globals)
+                                                                          (encode-export-section all-exports)
+                                                                          (encode-element-section elements)
+                                                                          (encode-raw-code-section
+                                                                            patched-bodies)
+                                                                          (encode-data-section datas)
+                                                                          (encode-merged-target-features
+                                                                            merged-features))))))))])])])))))])])])])])])])])])])]))

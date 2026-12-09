@@ -13,7 +13,7 @@
   (#:types Module Type Import ImportDescription Function Table RefType Limits
            Memory Global GlobalType Export ExportDescription Element Data
            Instruction ValueType BlockType
-           WasmRelocType WasmRelocation)
+           WasmSection WasmRelocType WasmRelocation)
   (#:values module function-type i32 i64 f32 f64 funcref
             empty-block-type value-block-type type-index-block-type
             limits-min limits-min-max funcref-reftype table memory
@@ -24,6 +24,8 @@
             global global-type
             active-element active-data
             no-start
+            wasm-section wasm-section-id wasm-section-payload
+            parse-wasm-sections find-wasm-section
             unsigned-leb128 signed-leb128
             unsigned-leb128/5 signed-leb128/5 unsigned-leb128/10 signed-leb128/10
             read-unsigned-leb128 read-signed-leb128
@@ -86,20 +88,21 @@
               export function-export table-export memory-export global-export
               active-element active-data
               const-i32-inst const-i64-inst global-get-inst
-              wasm-relocation
+              wasm-section wasm-relocation
               r-wasm-function-index-leb r-wasm-table-index-sleb r-wasm-table-index-i32
               r-wasm-memory-addr-leb r-wasm-memory-addr-sleb r-wasm-memory-addr-i32
               r-wasm-type-index-leb r-wasm-global-index-leb
               r-wasm-memory-addr-leb64 r-wasm-memory-addr-sleb64 r-wasm-memory-addr-i64
               r-wasm-table-index-sleb64 r-wasm-table-index-i64))
 
-;; WebAssembly binary format AST, section/module encoders, and LEB128/relocation
-;; utilities.
+;; WebAssembly binary format AST, section/module encoders, section framing, and
+;; LEB128/relocation utilities.
 ;;
 ;; Provides:
 ;;   - Standard Wasm module construction and serialization (`module->binary-bytes`)
 ;;     plus individual section encoders (`encode-*-section`, `encode-custom-section`)
 ;;     reused by relocatable object emitters and static linkers.
+;;   - Generic binary section framing (`parse-wasm-sections`, `find-wasm-section`).
 ;;   - Variable-length and fixed-width padded LEB128 encoders (`unsigned-leb128`,
 ;;     `signed-leb128`, `unsigned-leb128/5`, `signed-leb128/5`,
 ;;     `unsigned-leb128/10`, `signed-leb128/10`) and bounded LEB128 decoders
@@ -299,6 +302,10 @@
       [offset : Int]
       [index : Int]
       [addend : Int]))
+
+  ;; A raw framed WebAssembly section (section ID and payload bytes).
+  (define-type WasmSection
+    (wasm-section [id : Int] [payload : Bytes]))
 
   (define-type EncodeState
     (encode-state
@@ -1150,3 +1157,44 @@
        #"\x24" (must-uleb5 global-idx) (r-wasm-global-index-leb) sym-idx 0 st)]
     [other
      (emit-plain-inst other st)]))
+
+;; Parse a framed WebAssembly binary module (magic/version header + sections).
+(define (parse-wasm-sections [buf : Bytes]) : (Either Bytes (List WasmSection))
+  (let ([blen (bytes-length buf)])
+    (if (< blen 8)
+        (left #"Wasm module too short")
+        (if (not (bytes=? (subbytes buf 0 8) #"\x00asm\x01\x00\x00\x00"))
+            (left #"Invalid Wasm magic/version header")
+            (parse-wasm-sections/loop buf 8 blen (empty))))))
+
+(define (parse-wasm-sections/loop
+          [buf : Bytes]
+          [pos : Int]
+          [blen : Int]
+          [rev-acc : (List WasmSection)]) : (Either Bytes (List WasmSection))
+  (if (= pos blen)
+      (right (reverse rev-acc))
+      (let ([sec-id (u8->s64 (bytes-ref buf pos))])
+        (case (read-unsigned-leb128 buf (+ pos 1) blen)
+          [(left err) (left err)]
+          [(right (tuple2 (lifted-int len) (lifted-int payload-start)))
+           (if (> len 4294967295)
+               (left #"Wasm section size exceeds u32 range")
+               (if (> len (- blen payload-start))
+                   (left #"Truncated Wasm section")
+                   (let ([sec-end (+ payload-start len)])
+                     (parse-wasm-sections/loop
+                       buf
+                       sec-end
+                       blen
+                       (cons (wasm-section sec-id (subbytes buf payload-start sec-end))
+                             rev-acc)))))]))))
+
+;; Find the payload bytes of the first section matching `target-id`.
+(define (find-wasm-section [secs : (List WasmSection)] [target-id : Int]) : (Maybe Bytes)
+  (case secs
+    [(empty) (nothing)]
+    [(cons (wasm-section id payload) rest)
+     (if (= id target-id)
+         (just payload)
+         (find-wasm-section rest target-id))]))
