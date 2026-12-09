@@ -93,7 +93,27 @@ yaspl_bootstrap_library(
         "//libraries/data:aligned-bytes",
         "//libraries/data:bytes",
         "//libraries/data:either",
+        "//libraries/data:index-tree",
         "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:numbers",
+    ],
+)
+
+yaspl_test(
+    name = "pe-test",
+    size = "small",
+    srcs = ["pe-test.yaspl"],
+    deps = [
+        ":pe",
+        ":pe-writer",
+        "//libraries:structured-native-code",
+        "//libraries:structured-pe",
+        "//libraries:yunit",
+        "//libraries/data:aligned-bytes",
+        "//libraries/data:bytes",
+        "//libraries/data:either",
         "//libraries/data:list",
         "//libraries/data:maybe",
         "//libraries/data:numbers",

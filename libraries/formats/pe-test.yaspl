@@ -1,0 +1,201 @@
+#:module (formats pe-test)
+#:import {
+  (aligned-bytes)
+  (bytes)
+  (either)
+  (formats pe)
+  (formats pe-writer)
+  (list)
+  (maybe)
+  (numbers)
+  (prim)
+  (structured-native-code)
+  (structured-pe)
+  (yunit)
+}
+(export
+  (#:values main))
+(types)
+
+(define (make-numbered-symbols [prefix : Bytes] [idx : Int] [remaining : Int])
+  : (List DefinedSymbol)
+  (if (<= remaining 0)
+      (empty)
+      (cons
+        (defined-symbol
+          (bytes-append (varargs list prefix (integer->decimal-bytes idx)))
+          (* idx 8))
+        (make-numbered-symbols prefix (+ idx 1) (- remaining 1)))))
+
+(define (make-numbered-names [prefix : Bytes] [idx : Int] [remaining : Int])
+  : (List Bytes)
+  (if (<= remaining 0)
+      (empty)
+      (cons
+        (bytes-append (varargs list prefix (integer->decimal-bytes idx)))
+        (make-numbered-names prefix (+ idx 1) (- remaining 1)))))
+
+(define (build-text-relocations [names : (List Bytes)] [offset : Int])
+  : (List (Relocation AbstractRelocationKind))
+  (case names
+    [(empty) (empty)]
+    [(cons name rest)
+     (cons
+       (relocation (call-relocation) offset name)
+       (build-text-relocations rest (+ offset 8)))]))
+
+(define (build-rdata-relocations [names : (List Bytes)] [offset : Int])
+  : (List (Relocation AbstractRelocationKind))
+  (case names
+    [(empty) (empty)]
+    [(cons name rest)
+     (cons
+       (relocation (address-relocation 0) offset name)
+       (build-rdata-relocations rest (+ offset 8)))]))
+
+(define (check-pe-reloc-kind
+          [actual : PeRelocationKind]
+          [expected : AbstractRelocationKind]) : (Maybe FailedAssertion)
+  (case expected
+    [(address-relocation _)
+     (case actual
+       [(pe-relocation-kind1) (nothing)]
+       [(pe-relocation-kind4) (just (failure #"Expected pe-relocation-kind1, got kind4"))])]
+    [_
+     (case actual
+       [(pe-relocation-kind1) (just (failure #"Expected pe-relocation-kind4, got kind1"))]
+       [(pe-relocation-kind4) (nothing)])]))
+
+(define (check-pe-relocations
+          [actual : (List (Relocation PeRelocationKind))]
+          [expected : (List (Relocation AbstractRelocationKind))]) : (Maybe FailedAssertion)
+  (case actual
+    [(empty)
+     (case expected
+       [(empty) (nothing)]
+       [(cons _ _) (just (failure #"Fewer PE relocations than expected"))])]
+    [(cons (relocation a-kind a-off a-sym) a-rest)
+     (case expected
+       [(empty) (just (failure #"More PE relocations than expected"))]
+       [(cons (relocation e-kind e-off e-sym) e-rest)
+        ((and-check
+           (varargs list
+             (lambda () (check-pe-reloc-kind a-kind e-kind))
+             (lambda () (expect-equal/int a-off e-off))
+             (lambda () (expect-equal/bytes a-sym e-sym))
+             (lambda () (check-pe-relocations a-rest e-rest)))))])]))
+
+(define (test-round-trip-pe
+          [text-n : Int]
+          [const-n : Int]
+          [bss-n : Int]
+          [undef-n : Int]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (let ([text-syms (make-numbered-symbols #"p_text_" 0 text-n)])
+      (let ([const-syms (make-numbered-symbols #"p_const_" 0 const-n)])
+        (let ([bss-syms (make-numbered-symbols #"p_bss_" 0 bss-n)])
+          (let ([undef-names (make-numbered-names #"p_undef_" 0 undef-n)])
+            (let ([all-names
+                   (append*
+                     (varargs list
+                       (map defined-symbol-name text-syms)
+                       (map defined-symbol-name const-syms)
+                       (map defined-symbol-name bss-syms)
+                       undef-names))])
+              (let ([text-relocs (build-text-relocations all-names 0)])
+                (let ([rdata-relocs (build-rdata-relocations all-names 0)])
+                  (let ([raw-pe
+                         (serialize-pe-library
+                           (program-section
+                             (aligned-bytes (make-bytes (+ 64 (* 8 (length all-names)))) 4)
+                             text-relocs
+                             text-syms
+                             (empty))
+                           (program-section
+                             (aligned-bytes (make-bytes (+ 64 (* 8 (length all-names)))) 4)
+                             rdata-relocs
+                             const-syms
+                             (empty))
+                           (zero-data-section (* 8 (+ 1 bss-n)) 3 bss-syms))])
+                    (case (read-pe-bytes raw-pe)
+                      [(left err) (just (failure err))]
+                      [(right pe)
+                       (case (parse-pe pe)
+                         [(left err) (just (failure err))]
+                         [(right (parsed-pe
+                                   (program-section _ parsed-text-relocs _ _)
+                                   (program-section _ parsed-rdata-relocs _ _)
+                                   _
+                                   _))
+                          ((and-check
+                             (varargs list
+                               (lambda ()
+                                 (check-pe-relocations parsed-text-relocs text-relocs))
+                               (lambda ()
+                                 (check-pe-relocations parsed-rdata-relocs rdata-relocs)))))])])))))))))))
+
+(define (find-pe-section-header [pe : PeFile] [target-name : Bytes]) : (Maybe SectionHeader)
+  (match-define (pe-file _ section-headers _ _ _) pe)
+  (findf
+    (lambda ([h : SectionHeader]) : Boolean
+      (match-define (section-header name _ _ _ _ _ _ _) h)
+      (bytes=? name target-name))
+    section-headers))
+
+(define (find-pe-section [pe : PeFile] [target-name : Bytes]) : (Maybe Section)
+  (match-define (pe-file _ _ _ sections _) pe)
+  (findf
+    (lambda ([s : Section]) : Boolean
+      (match-define (section _ name _ _ _) s)
+      (bytes=? name target-name))
+    sections))
+
+(define (test-unknown-symbol-index [bad-index : Int] [expected-sym : Bytes])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (let ([raw-pe
+           (serialize-pe-library
+             (program-section
+               (aligned-bytes (make-bytes 32) 4)
+               (varargs list (relocation (call-relocation) 4 #"pe_fn"))
+               (varargs list (defined-symbol #"pe_fn" 0))
+               (empty))
+             (program-section
+               (aligned-bytes (make-bytes 32) 4)
+               (empty)
+               (varargs list (defined-symbol #"pe_const" 0))
+               (empty))
+             (zero-data-section 8 3 (empty)))])
+      (case (read-pe-bytes raw-pe)
+        [(left err) (just (failure err))]
+        [(right pe)
+         (case (find-pe-section-header pe #".text")
+           [(nothing) (just (failure #"Missing .text section header"))]
+           [(just (section-header _ _ _ _ _ reloc-off _ _))
+            (let ([patched (make-bytes (bytes-length raw-pe))])
+              (begin
+                (bytes-copy! raw-pe 0 (bytes-length raw-pe) patched 0)
+                (bytes-set!/quad-le patched (+ reloc-off 4) (u32 bad-index))
+                (case (read-pe-bytes patched)
+                  [(left err) (just (failure err))]
+                  [(right patched-pe)
+                   (case (find-pe-section patched-pe #".text")
+                     [(nothing) (just (failure #"Missing .text section after patch"))]
+                     [(just (section _ _ _ _ relocs))
+                      (case relocs
+                        [(cons (relocation-entry _ sym _) (empty))
+                         (expect-equal/bytes sym expected-sym)]
+                        [_ (just (failure #"Expected single relocation in .text"))])])])))])]))))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (yunit/main stderr
+    (varargs list
+      (test-case #"round-trip: 0 user symbols (3 section symbols)" (test-round-trip-pe 0 0 0 0))
+      (test-case #"round-trip: 1 user symbol (4 total)" (test-round-trip-pe 1 0 0 0))
+      (test-case #"round-trip: 5 user symbols (8 total)" (test-round-trip-pe 2 1 1 1))
+      (test-case #"round-trip: 13 user symbols (16 total)" (test-round-trip-pe 4 3 3 3))
+      (test-case #"round-trip: 25 user symbols (28 total, deep tree)" (test-round-trip-pe 7 6 5 7))
+      (test-case #"unknown symbol index: aux symbol gap index 1"
+        (test-unknown-symbol-index 1 #"UNKNOWN_1"))
+      (test-case #"unknown symbol index: out-of-bounds index 999"
+        (test-unknown-symbol-index 999 #"UNKNOWN_999")))))

@@ -2,6 +2,7 @@
 #:import {
   (aligned-bytes)
   (bytes)
+  (data index-tree)
   (either)
   (formats elf)
   (list)
@@ -33,15 +34,7 @@
     (undefined-symbol-entry [name : Bytes])
     (text-symbol-entry [name : Bytes] [address : Int])
     (const-symbol-entry [name : Bytes] [address : Int])
-    (zero-data-symbol-entry [name : Bytes] [address : Int]))
-  (define-type SymbolTable
-    (symbol-table [size : Int] [root : SymbolTree]))
-  (define-type SymbolTree
-    (sym-empty)
-    (sym-node [index : Int]
-              [name : Bytes]
-              [left : SymbolTree]
-              [right : SymbolTree])))
+    (zero-data-symbol-entry [name : Bytes] [address : Int])))
 
 (define (abstract-relocation->elf-relocation [r : AbstractRelocationKind])
   : ElfRelocationKind
@@ -59,40 +52,15 @@
     [(const-symbol-entry name _) name]
     [(zero-data-symbol-entry name _) name]))
 
-(define (list->symbol-table [xs : (List ParsedSymbolTableEntry)]) : SymbolTable
-  (let ([num-symbols (length xs)])
-    (match-define (tuple2 tree _) (build-symbol-tree 0 num-symbols xs))
-    (symbol-table num-symbols tree)))
-
-(define (build-symbol-tree
-          [start : Int]
-          [count : Int]
-          [xs : (List ParsedSymbolTableEntry)])
-  : (Tuple2 SymbolTree (List ParsedSymbolTableEntry))
-  (if (<= count 0)
-      (tuple2 (sym-empty) xs)
-      (let ([left-count (quotient count 2)])
-        (match-define (tuple2 left rest1) (build-symbol-tree start left-count xs))
-        (case rest1
-          [(empty) (tuple2 left (empty))]
-          [(cons mid-entry rest2)
-           (let ([mid-idx (+ start left-count)])
-             (let ([right-count (- count (+ left-count 1))])
-               (match-define (tuple2 right rest3)
-                 (build-symbol-tree (+ mid-idx 1) right-count rest2))
-               (tuple2
-                 (sym-node mid-idx (parsed-symbol-table-entry-name mid-entry) left right)
-                 rest3)))]))))
-
 (define (parse-elf [elf : ElfFile]) : (Either Bytes ParsedElf)
   (case (elf-file->all-symbols elf)
     [(left v) (left v)]
     [(right all-symbols)
-     (let ([symbol-table (list->symbol-table all-symbols)])
-       (case (elf-file->text-section elf all-symbols symbol-table)
+     (let ([symbol-names (list->index-tree/map parsed-symbol-table-entry-name all-symbols)])
+       (case (elf-file->text-section elf all-symbols symbol-names)
          [(left v) (left v)]
          [(right text-section)
-          (case (elf-file->const-section elf all-symbols symbol-table)
+          (case (elf-file->const-section elf all-symbols symbol-names)
             [(left v) (left v)]
             [(right const-section)
              (case (elf-file->zero-data-section elf all-symbols)
@@ -108,7 +76,7 @@
 (define (elf-file->text-section
           [elf : ElfFile]
           [symbols : (List ParsedSymbolTableEntry)]
-          [symbol-table : SymbolTable])
+          [symbol-names : (IndexTree Bytes)])
   : (Either Bytes (ProgramSection ElfRelocationKind))
   (case (elf-file->text-contents elf)
     [(left v) (left v)]
@@ -116,7 +84,7 @@
      (case (all-symbols->defined-text-symbols elf symbols)
        [(left v) (left v)]
        [(right (tuple2 text-local-symbols text-global-symbols))
-        (case (elf-file->text-relocations elf symbol-table)
+        (case (elf-file->text-relocations elf symbol-names)
           [(left v) (left v)]
           [(right text-relocations)
            (right
@@ -129,7 +97,7 @@
 (define (elf-file->const-section
           [elf : ElfFile]
           [symbols : (List ParsedSymbolTableEntry)]
-          [symbol-table : SymbolTable])
+          [symbol-names : (IndexTree Bytes)])
   : (Either Bytes (ProgramSection ElfRelocationKind))
   (case (elf-file->const-contents elf)
     [(left v) (left v)]
@@ -137,7 +105,7 @@
      (case (all-symbols->defined-const-symbols elf symbols)
        [(left v) (left v)]
        [(right (tuple2 const-local-symbols const-global-symbols))
-        (case (elf-file->const-relocations elf symbol-table)
+        (case (elf-file->const-relocations elf symbol-names)
           [(left v) (left v)]
           [(right const-relocations)
            (right
@@ -284,29 +252,19 @@
 
 
 
-(define (symbol-tree-ref [tree : SymbolTree] [target : Int]) : (Maybe Bytes)
-  (case tree
-    [(sym-empty) (nothing)]
-    [(sym-node idx name left right)
-     (cond
-       [(< target idx) (symbol-tree-ref left target)]
-       [(> target idx) (symbol-tree-ref right target)]
-       [else (just name)])]))
-
-(define (lookup-symbol-name [table : SymbolTable] [symbol-index : Int])
+(define (lookup-symbol-name [symbol-names : (IndexTree Bytes)] [symbol-index : Int])
   : (Either Bytes Bytes)
-  (match-define (symbol-table num-symbols root) table)
-  (case (symbol-tree-ref root symbol-index)
+  (case (index-tree-ref symbol-names symbol-index)
     [(nothing)
      (left (bytes-append (varargs list
        #"Bad symbol index: "
        (integer->decimal-bytes symbol-index)
        #", list size: "
-       (integer->decimal-bytes num-symbols))))]
+       (integer->decimal-bytes (index-tree-size symbol-names)))))]
     [(just name)
      (right name)]))
 
-(define (elf-file->text-relocations [e : ElfFile] [symbol-table : SymbolTable])
+(define (elf-file->text-relocations [e : ElfFile] [symbol-names : (IndexTree Bytes)])
   : (Either Bytes (List (Relocation ElfRelocationKind)))
   (case (find-named-section-header e #".rela.text")
     [(left #"No section for name: .rela.text")
@@ -331,13 +289,13 @@
                             #"Bad relocation value for pc32 relocation: "
                             (integer->decimal-bytes value))))]
                  [else
-                  (case (lookup-symbol-name symbol-table symbol-index)
+                  (case (lookup-symbol-name symbol-names symbol-index)
                     [(left err) (left err)]
                     [(right name)
                      (right (relocation (elf-pc32-relocation) offset name))])])]))
           relocations)])]))
 
-(define (elf-file->const-relocations [e : ElfFile] [symbol-table : SymbolTable])
+(define (elf-file->const-relocations [e : ElfFile] [symbol-names : (IndexTree Bytes)])
   : (Either Bytes (List (Relocation ElfRelocationKind)))
   (case (find-named-section-header e #".rela.rodata")
     [(left #"No section for name: .rela.rodata")
@@ -358,12 +316,12 @@
                            (varargs list
                              #"Bad relocation value for pc32 relocation: "
                              (integer->decimal-bytes value))))
-                   (case (lookup-symbol-name symbol-table symbol-index)
+                   (case (lookup-symbol-name symbol-names symbol-index)
                      [(left err) (left err)]
                      [(right name)
                       (right (relocation (elf-pc32-relocation) offset name))]))]
               [(relocation-entry offset 1 symbol-index value)
-               (case (lookup-symbol-name symbol-table symbol-index)
+               (case (lookup-symbol-name symbol-names symbol-index)
                  [(left err) (left err)]
                  [(right name)
                   (right (relocation (elf-64-relocation value) offset name))])]
