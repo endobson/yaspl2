@@ -131,7 +131,7 @@ WORKSPACE="${{TEST_WORKSPACE:-_main}}"
 NODE_BIN="${{RUNFILES}}/{node_path}"
 RUNNER="${{RUNFILES}}/{runner_path}"
 WASM_FILE="${{RUNFILES}}/{wasm_path}"
-exec "$NODE_BIN" "$RUNNER" "$WASM_FILE" "$@"
+exec "$NODE_BIN" --disable-warning=ExperimentalWarning "$RUNNER" "$WASM_FILE" "$@"
 """.format(
         node_path = _runfiles_path("${WORKSPACE}", toolchain.node),
         runner_path = _runfiles_path("${WORKSPACE}", toolchain.wasm_runner),
