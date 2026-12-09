@@ -1,0 +1,748 @@
+#:module (formats web-assembly-object-test)
+#:import {
+  (bytes)
+  (either)
+  (formats web-assembly)
+  (formats web-assembly-object)
+  (join-list)
+  (list)
+  (maybe)
+  (prim)
+  (tuples)
+  (yunit)
+}
+(export
+  (#:values main))
+(types)
+
+(define (make-complex-object) : WasmObject
+  (match-define types
+    (varargs list
+      (function-type (varargs list (i32) (i32) (i32) (i32)) (varargs list (i32)))
+      (function-type (varargs list (i64) (i64)) (varargs list (i64)))))
+  (match-define imports
+    (varargs list
+      ;; function import 0: WASI fd_write (implicit symbol name)
+      (import #"wasi_snapshot_preview1" #"fd_write" (function-import 0))
+      ;; memory import 0 (does NOT advance function import index)
+      (import #"env" #"__linear_memory" (memory-import (limits-min 1)))
+      ;; table import 0 (does NOT advance function import index)
+      (import #"env" #"__indirect_function_table" (table-import (funcref-reftype) (limits-min 0)))
+      ;; function import 1: env.ext_helper (type 1: (i64, i64) -> (i64))
+      (import #"env" #"ext_helper" (function-import 1))
+      ;; global import 0: env.raw_glob (with explicit symbol name)
+      (import #"env" #"raw_glob" (global-import (global-type #t (i64))))))
+  ;; symbols:
+  ;; 0: func 0 (fd_write, implicit import name)
+  ;; 1: func 1 (ext_helper, implicit import name)
+  ;; 2: func 2 (_start, defined, exported)
+  ;; 3: func 3 (closure_target, defined)
+  ;; 4: global 0 (raw_glob, undefined, explicit name #"__ext_glob_alias")
+  ;; 5: global 1 (__local_glob, defined mutable i64)
+  ;; 6: data seg 0 (hello_str, offset 0, size 21)
+  ;; 7: data desc seg 1 (pair_desc, offset 0, size 24)
+  ;; 8: data undefined (__heap_base)
+  ;; 9: data seg 2 (clos_const, offset 0, size 16)
+  (match-define (tuple2 f0-body f0-relocs)
+    (encode-function-body/relocs
+      (varargs list (i64))
+      (varargs list
+        (reloc-const-i64-memory-addr-inst 8 0)
+        (local-set-inst 2)
+        (local-get-inst 2)
+        (reloc-global-set-inst 5 1)
+        (reloc-const-i64-memory-addr-inst 6 16)
+        (local-get-inst 0)
+        (reloc-call-inst 1 1)
+        (local-get-inst 1)
+        (reloc-const-i64-table-index-inst 3)
+        (wrap-i64-i32-inst)
+        (reloc-return-call-indirect-inst 1 0))))
+  (match-define (tuple2 f1-body f1-relocs)
+    (encode-function-body/relocs
+      (empty)
+      (varargs list
+        (reloc-global-get-inst 4 0)
+        (reloc-const-i64-memory-addr-inst 7 1)
+        (add-i64-inst))))
+  (match-define funcs
+    (varargs list
+      (wasm-object-function 1 f0-body f0-relocs)
+      (wasm-object-function 1 f1-body f1-relocs)))
+  (match-define globals
+    (varargs list
+      (global (global-type #t (i64)) (varargs list (const-i64-inst 42)))))
+  (match-define seg0-bytes
+    (bytes-append (varargs list (bytes/i64-le 0) (bytes/i64-le 5) #"hello")))
+  (match-define seg0
+    (wasm-object-data-segment
+      #".rodata.hello"
+      3
+      0
+      seg0-bytes
+      (varargs list (wasm-relocation (r-wasm-memory-addr-i64) 0 7 0))))
+  (match-define seg1-bytes (make-bytes 24))
+  (match-define seg1
+    (wasm-object-data-segment
+      #".rodata.desc"
+      8
+      0
+      seg1-bytes
+      (varargs list (wasm-relocation (r-wasm-memory-addr-i64) 0 6 0))))
+  (match-define seg2-bytes (make-bytes 16))
+  (match-define seg2
+    (wasm-object-data-segment
+      #".data.clos"
+      3
+      0
+      seg2-bytes
+      (varargs list
+        (wasm-relocation (r-wasm-memory-addr-i64) 0 7 0)
+        (wasm-relocation (r-wasm-table-index-i64) 8 3 0))))
+  (match-define syms
+    (varargs list
+      (wasm-func-symbol (wasm-sym-undefined) 0 #"fd_write")
+      (wasm-func-symbol (wasm-sym-undefined) 1 #"ext_helper")
+      (wasm-func-symbol
+        (bitwise-ior (wasm-sym-binding-global)
+                     (bitwise-ior (wasm-sym-exported) (wasm-sym-no-strip)))
+        2 #"_start")
+      (wasm-func-symbol (wasm-sym-binding-global) 3 #"closure_target")
+      (wasm-global-symbol (bitwise-ior (wasm-sym-undefined) (wasm-sym-explicit-name))
+                          0 #"__ext_glob_alias")
+      (wasm-global-symbol (wasm-sym-binding-global) 1 #"__local_glob")
+      (wasm-data-symbol
+        (wasm-sym-binding-global) #"hello_str"
+        (just (wasm-data-symbol-def 0 0 (bytes-length seg0-bytes))))
+      (wasm-data-symbol
+        (wasm-sym-binding-global) #"pair_desc"
+        (just (wasm-data-symbol-def 1 0 24)))
+      (wasm-data-symbol (wasm-sym-undefined) #"__heap_base" (nothing))
+      (wasm-data-symbol
+        (wasm-sym-binding-local) #"clos_const"
+        (just (wasm-data-symbol-def 2 0 16)))))
+  (match-define features
+    (varargs list
+      (wasm-target-feature (feature-used) #"tail-call")
+      (wasm-target-feature (feature-required) #"sign-ext")
+      (wasm-target-feature (feature-disallowed) #"atomics")))
+  (wasm-object types imports funcs globals (varargs list seg0 seg1 seg2) syms features))
+
+(define (policy->int [p : WasmTargetFeaturePolicy]) : Int
+  (case p
+    [(feature-used) 1]
+    [(feature-required) 2]
+    [(feature-disallowed) 3]))
+
+(define (check-reloc-eq [actual : WasmRelocation] [expected : WasmRelocation])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (match-define (wasm-relocation at ao ai aa) actual)
+    (match-define (wasm-relocation et eo ei ea) expected)
+    ((and-check
+       (varargs list
+         (lambda () (expect-equal/int (wasm-reloc-type->code at) (wasm-reloc-type->code et)))
+         (lambda () (expect-equal/int ao eo))
+         (lambda () (expect-equal/int ai ei))
+         (lambda () (expect-equal/int aa ea)))))))
+
+(define (check-reloc-list [actual : (List WasmRelocation)] [expected : (List WasmRelocation)])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (zip actual expected)
+      [(nothing) (just (failure #"Relocation list length mismatch"))]
+      [(just pairs)
+       ((and-check
+          (map (lambda ([p : (Tuple2 WasmRelocation WasmRelocation)])
+                 : (-> (Maybe FailedAssertion))
+                 (case p
+                   [(tuple2 a e) (check-reloc-eq a e)]))
+               pairs)))])))
+
+(define (check-sym-eq [actual : WasmSymbol] [expected : WasmSymbol])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (tuple2 actual expected)
+      [(tuple2 (wasm-func-symbol af ai an) (wasm-func-symbol ef ei en))
+       ((and-check
+          (varargs list
+            (lambda () (expect-equal/int af ef))
+            (lambda () (expect-equal/int ai ei))
+            (lambda () (expect-equal/bytes an en)))))]
+      [(tuple2 (wasm-global-symbol af ai an) (wasm-global-symbol ef ei en))
+       ((and-check
+          (varargs list
+            (lambda () (expect-equal/int af ef))
+            (lambda () (expect-equal/int ai ei))
+            (lambda () (expect-equal/bytes an en)))))]
+      [(tuple2 (wasm-data-symbol af an ad) (wasm-data-symbol ef en ed))
+       ((and-check
+          (varargs list
+            (lambda () (expect-equal/int af ef))
+            (lambda () (expect-equal/bytes an en))
+            (lambda ()
+              (case (tuple2 ad ed)
+                [(tuple2 (nothing) (nothing)) (nothing)]
+                [(tuple2 (just (wasm-data-symbol-def asi ao asz))
+                         (just (wasm-data-symbol-def esi eo esz)))
+                 ((and-check
+                    (varargs list
+                      (lambda () (expect-equal/int asi esi))
+                      (lambda () (expect-equal/int ao eo))
+                      (lambda () (expect-equal/int asz esz)))))]
+                [_ (just (failure #"Data symbol definition mismatch"))])))))]
+      [_ (just (failure #"Symbol kind mismatch"))])))
+
+(define (check-complex-funcs
+          [actual : (List WasmObjectFunction)]
+          [expected : (List WasmObjectFunction)]) : (Maybe FailedAssertion)
+  (case (zip actual expected)
+    [(nothing) (just (failure #"Function count mismatch"))]
+    [(just pairs)
+     ((and-check
+        (map (lambda ([p : (Tuple2 WasmObjectFunction WasmObjectFunction)])
+               : (-> (Maybe FailedAssertion))
+               (case p
+                 [(tuple2 (wasm-object-function ati ab ar) (wasm-object-function eti eb er))
+                  (and-check
+                    (varargs list
+                      (lambda () (expect-equal/int ati eti))
+                      (lambda () (expect-equal/bytes ab eb))
+                      (check-reloc-list ar er)))]))
+             pairs)))]))
+
+(define (check-complex-segs
+          [actual : (List WasmObjectDataSegment)]
+          [expected : (List WasmObjectDataSegment)]) : (Maybe FailedAssertion)
+  (case (zip actual expected)
+    [(nothing) (just (failure #"Data segment count mismatch"))]
+    [(just pairs)
+     ((and-check
+        (map (lambda ([p : (Tuple2 WasmObjectDataSegment WasmObjectDataSegment)])
+               : (-> (Maybe FailedAssertion))
+               (case p
+                 [(tuple2 (wasm-object-data-segment an ap af ad ar)
+                          (wasm-object-data-segment en ep ef ed er))
+                  (and-check
+                    (varargs list
+                      (lambda () (expect-equal/bytes an en))
+                      (lambda () (expect-equal/int ap ep))
+                      (lambda () (expect-equal/int af ef))
+                      (lambda () (expect-equal/bytes ad ed))
+                      (check-reloc-list ar er)))]))
+             pairs)))]))
+
+(define (check-complex-syms
+          [actual : (List WasmSymbol)]
+          [expected : (List WasmSymbol)]) : (Maybe FailedAssertion)
+  (case (zip actual expected)
+    [(nothing) (just (failure #"Symbol count mismatch"))]
+    [(just pairs)
+     ((and-check
+        (map (lambda ([p : (Tuple2 WasmSymbol WasmSymbol)])
+               : (-> (Maybe FailedAssertion))
+               (case p
+                 [(tuple2 a e) (check-sym-eq a e)]))
+             pairs)))]))
+
+(define (check-complex-feats
+          [actual : (List WasmTargetFeature)]
+          [expected : (List WasmTargetFeature)]) : (Maybe FailedAssertion)
+  (case (zip actual expected)
+    [(nothing) (just (failure #"Target feature count mismatch"))]
+    [(just pairs)
+     ((and-check
+        (map (lambda ([p : (Tuple2 WasmTargetFeature WasmTargetFeature)])
+               : (-> (Maybe FailedAssertion))
+               (case p
+                 [(tuple2 (wasm-target-feature ap an) (wasm-target-feature ep en))
+                  (and-check
+                    (varargs list
+                      (lambda () (expect-equal/int (policy->int ap) (policy->int ep)))
+                      (lambda () (expect-equal/bytes an en))))]))
+             pairs)))]))
+
+(define (test-complex-roundtrip) : (Maybe FailedAssertion)
+  (match-define orig (make-complex-object))
+  (case (serialize-wasm-object orig)
+    [(left err) (just (failure err))]
+    [(right bytes1)
+     (case (deserialize-wasm-object bytes1)
+       [(left err) (just (failure err))]
+       [(right decoded)
+        (case (serialize-wasm-object decoded)
+          [(left err) (just (failure err))]
+          [(right bytes2)
+           (case (expect-equal/bytes bytes2 bytes1)
+             [(just err) (just err)]
+             [(nothing)
+              (match-define (wasm-object ts imps fs gs segs syms feats) decoded)
+              (match-define (wasm-object ots oimps ofs ogs osegs osyms ofeats) orig)
+              ((and-check
+                 (varargs list
+                   (lambda () (expect-equal/int (length ts) (length ots)))
+                   (lambda () (expect-equal/int (length imps) (length oimps)))
+                   (lambda () (expect-equal/int (length gs) (length ogs)))
+                   (lambda () (check-complex-funcs fs ofs))
+                   (lambda () (check-complex-segs segs osegs))
+                   (lambda () (check-complex-syms syms osyms))
+                   (lambda () (check-complex-feats feats ofeats)))))])])])]))
+
+(define (test-minimal-object) : (Maybe FailedAssertion)
+  (match-define (tuple2 body relocs)
+    (encode-function-body/relocs (empty) (varargs list (const-i64-inst 7))))
+  (match-define obj
+    (wasm-object
+      (varargs list (function-type (empty) (varargs list (i64))))
+      (empty)
+      (varargs list (wasm-object-function 0 body relocs))
+      (empty)
+      (empty)
+      (varargs list (wasm-func-symbol (wasm-sym-exported) 0 #"only_fn"))
+      (empty)))
+  (case (serialize-wasm-object obj)
+    [(left err) (just (failure err))]
+    [(right bs)
+     (case (deserialize-wasm-object bs)
+       [(left err) (just (failure err))]
+       [(right decoded)
+        (case (serialize-wasm-object decoded)
+          [(left err) (just (failure err))]
+          [(right bs2) (expect-equal/bytes bs2 bs)])])]))
+
+(define (test-unsorted-relocs-canonicalized) : (Maybe FailedAssertion)
+  (match-define body #"\x00\x42\x80\x80\x80\x80\x80\x80\x80\x80\x80\x00\x10\x80\x80\x80\x80\x00\x0B")
+  ;; body length = 19; relocs at offset 13 (5 bytes) and offset 2 (10 bytes) given descending
+  (match-define r-func-early (wasm-relocation (r-wasm-memory-addr-sleb64) 2 0 12))
+  (match-define r-func-late (wasm-relocation (r-wasm-function-index-leb) 13 1 0))
+  (match-define r-data-early (wasm-relocation (r-wasm-memory-addr-i64) 0 0 0))
+  (match-define r-data-late (wasm-relocation (r-wasm-table-index-i64) 8 1 0))
+  (match-define obj
+    (wasm-object
+      (varargs list (function-type (empty) (varargs list (i64))))
+      (empty)
+      (varargs list (wasm-object-function 0 body (varargs list r-func-late r-func-early)))
+      (empty)
+      (varargs list
+        (wasm-object-data-segment
+          #".data" 3 0 (make-bytes 16) (varargs list r-data-late r-data-early)))
+      (varargs list
+        (wasm-data-symbol (wasm-sym-binding-global) #"d0" (just (wasm-data-symbol-def 0 0 16)))
+        (wasm-func-symbol (wasm-sym-exported) 0 #"f0"))
+      (empty)))
+  (case (serialize-wasm-object obj)
+    [(left err) (just (failure err))]
+    [(right bs)
+     (case (deserialize-wasm-object bs)
+       [(left err) (just (failure err))]
+       [(right (wasm-object _ _ fs _ segs _ _))
+        (case (tuple2 fs segs)
+          [(tuple2 (cons (wasm-object-function _ _ frelocs) (empty))
+                   (cons (wasm-object-data-segment _ _ _ _ drelocs) (empty)))
+           ((and-check
+              (varargs list
+                (check-reloc-list frelocs (varargs list r-func-early r-func-late))
+                (check-reloc-list drelocs (varargs list r-data-early r-data-late)))))]
+          [_ (just (failure #"Unexpected function or segment count"))])])]))
+
+(define (make-raw-section [id : Int] [payload : Bytes]) : Bytes
+  (bytes-append (jl->list (cons-jl (bytes/1 (u8 id)) (size-prefixed (single-jl payload))))))
+
+(define (encode-raw-custom-bytes [name : Bytes] [payload : Bytes]) : Bytes
+  (bytes-append (jl->list (encode-custom-section name (single-jl payload)))))
+
+(define (test-external-object-variants) : (Maybe FailedAssertion)
+  ;; Object without WASM_SEGMENT_INFO + passive (mode 1) and explicit-mem (mode 2) data segments,
+  ;; plus canonical sections Table(4), Memory(5), Tag(13), Export(7), Start(8), Element(9), DataCount(12),
+  ;; an ignored custom section #".debug_info" with #"reloc..debug_info" targeting it.
+  (match-define obj-bytes
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        ;; sec 0: Type () -> ()
+        (make-raw-section 1 #"\x01\x60\x00\x00")
+        ;; sec 1: Function [0]
+        (make-raw-section 3 #"\x01\x00")
+        ;; sec 2: Table
+        (make-raw-section 4 #"\x01\x70\x00\x01")
+        ;; sec 3: Memory
+        (make-raw-section 5 #"\x01\x00\x01")
+        ;; sec 4: Tag
+        (make-raw-section 13 #"\x01\x00\x00")
+        ;; sec 5: Export
+        (make-raw-section 7 #"\x01\x01f\x00\x00")
+        ;; sec 6: Start
+        (make-raw-section 8 #"\x00")
+        ;; sec 7: Element
+        (make-raw-section 9 #"\x01\x00\x41\x00\x0B\x01\x00")
+        ;; sec 8: DataCount (2)
+        (make-raw-section 12 #"\x02")
+        ;; sec 9: Code (1 body: 0 locals, nop, end)
+        (make-raw-section 10 #"\x01\x03\x00\x01\x0B")
+        ;; sec 10: Data (2 segments: passive "abcd", explicit mem 0 offset 0 "efghijkl")
+        ;; Passive: mode=1, len=4, payload at payload offset 3..7
+        ;; Mode 2: mode=2, mem=0, 0x41 0x00 0x0B, len=8, payload at payload offset 13..21
+        (make-raw-section 11 #"\x02\x01\x04abcd\x02\x00\x41\x00\x0B\x08efghijkl")
+        ;; sec 11: custom #".debug_info"
+        (encode-raw-custom-bytes #".debug_info" #"\x01\x02\x03\x04")
+        ;; sec 12: custom #"reloc..debug_info" targeting sec 11 with 1 reloc
+        (encode-raw-custom-bytes #"reloc..debug_info" #"\x0B\x01\x02\x00\x00")
+        ;; sec 13: custom #"reloc.DATA" targeting sec 10 with reloc at payload offset 13 (offset 0 in seg 1)
+        (encode-raw-custom-bytes #"reloc.DATA" #"\x0A\x01\x10\x0D\x00\x05")
+        ;; sec 14: custom #"linking" v2 with only WASM_SYMBOL_TABLE (no WASM_SEGMENT_INFO)
+        (encode-raw-custom-bytes #"linking" #"\x02\x08\x07\x01\x00\x00\x00\x02f0"))))
+  (case (deserialize-wasm-object obj-bytes)
+    [(left err) (just (failure err))]
+    [(right (wasm-object _ _ _ _ segs syms _))
+     (case segs
+       [(cons (wasm-object-data-segment n0 p0 f0 d0 r0)
+              (cons (wasm-object-data-segment n1 p1 f1 d1 r1) (empty)))
+        ((and-check
+           (varargs list
+             (lambda () (expect-equal/int (length syms) 1))
+             (lambda () (expect-equal/bytes n0 #".data"))
+             (lambda () (expect-equal/int p0 0))
+             (lambda () (expect-equal/int f0 0))
+             (lambda () (expect-equal/bytes d0 #"abcd"))
+             (check-reloc-list r0 (empty))
+             (lambda () (expect-equal/bytes n1 #".data"))
+             (lambda () (expect-equal/int p1 0))
+             (lambda () (expect-equal/int f1 0))
+             (lambda () (expect-equal/bytes d1 #"efghijkl"))
+             (check-reloc-list r1
+               (varargs list (wasm-relocation (r-wasm-memory-addr-i64) 0 0 5))))))]
+       [_ (just (failure #"Expected 2 data segments"))])]))
+
+(define (check-serialize-fails [obj : WasmObject]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (serialize-wasm-object obj)
+      [(left _) (nothing)]
+      [(right _) (just (failure #"Expected serialization error"))])))
+
+(define (base-valid-object) : WasmObject
+  (wasm-object
+    (varargs list (function-type (empty) (empty)))
+    (empty)
+    (varargs list (wasm-object-function 0 #"\x00\x0B" (empty)))
+    (empty)
+    (varargs list (wasm-object-data-segment #".data" 2 0 #"abcd" (empty)))
+    (empty)
+    (empty)))
+
+(define (test-serialization-errors) : (Maybe FailedAssertion)
+  (match-define base (base-valid-object))
+  (match-define (wasm-object ts imps fs gs segs _syms feats) base)
+  (match-define sdef (just (wasm-data-symbol-def 0 0 4)))
+  (match-define common-flag (bitwise-ior (wasm-sym-binding-global) 3))
+  ((and-check
+     (varargs list
+       ;; Symbol validation errors
+       (check-serialize-fails
+         (wasm-object ts imps fs gs segs
+           (varargs list (wasm-data-symbol (wasm-sym-undefined) #"bad" sdef)) feats))
+       (check-serialize-fails
+         (wasm-object ts imps fs gs segs
+           (varargs list (wasm-data-symbol (wasm-sym-binding-global) #"bad" (nothing))) feats))
+       (check-serialize-fails
+         (wasm-object ts imps fs gs segs
+           (varargs list (wasm-data-symbol common-flag #"bad" sdef)) feats))
+       (check-serialize-fails
+         (wasm-object ts imps fs gs segs
+           (varargs list (wasm-func-symbol (- 0 1) 0 #"bad")) feats))
+       (check-serialize-fails
+         (wasm-object ts imps fs gs segs
+           (varargs list (wasm-func-symbol 0 4294967296 #"bad")) feats))
+       (check-serialize-fails
+         (wasm-object ts imps fs gs segs
+           (varargs list (wasm-global-symbol 0 (- 0 1) #"bad")) feats))
+       (check-serialize-fails
+         (wasm-object ts imps fs gs segs
+           (varargs list (wasm-data-symbol 0 #"bad" (just (wasm-data-symbol-def (- 0 1) 0 4)))) feats))
+       ;; Data segment errors
+       (check-serialize-fails
+         (wasm-object ts imps fs gs
+           (varargs list (wasm-object-data-segment #".data" (- 0 1) 0 #"a" (empty)))
+           (empty) feats))
+       (check-serialize-fails
+         (wasm-object ts imps fs gs
+           (varargs list (wasm-object-data-segment #".data" 31 0 #"a" (empty)))
+           (empty) feats))
+       (check-serialize-fails
+         (wasm-object ts imps fs gs
+           (varargs list (wasm-object-data-segment #".data" 0 (- 0 1) #"a" (empty)))
+           (empty) feats))
+       (check-serialize-fails
+         (wasm-object ts imps fs gs
+           (varargs list
+             (wasm-object-data-segment #".data" 30 0 #"a" (empty))
+             (wasm-object-data-segment #".data" 30 0 #"b" (empty))
+             (wasm-object-data-segment #".data" 30 0 #"c" (empty)))
+           (empty) feats))
+       ;; Relocation errors
+       (check-serialize-fails
+         (wasm-object ts imps
+           (varargs list
+             (wasm-object-function 0 #"\x00\x10\x00\x00\x00\x00\x00\x0B"
+               (varargs list (wasm-relocation (r-wasm-function-index-leb) (- 0 1) 0 0))))
+           gs segs (empty) feats))
+       (check-serialize-fails
+         (wasm-object ts imps
+           (varargs list
+             (wasm-object-function 0 #"\x00\x0B"
+               (varargs list (wasm-relocation (r-wasm-function-index-leb) 0 0 0))))
+           gs segs (empty) feats))
+       (check-serialize-fails
+         (wasm-object ts imps fs gs
+           (varargs list
+             (wasm-object-data-segment #".data" 2 0 #"abcd"
+               (varargs list (wasm-relocation (r-wasm-memory-addr-i32) 1 0 0))))
+           (empty) feats))
+       (check-serialize-fails
+         (wasm-object ts imps fs gs
+           (varargs list
+             (wasm-object-data-segment #".data" 2 0 #"abcd"
+               (varargs list (wasm-relocation (r-wasm-memory-addr-i32) 0 4294967296 0))))
+           (empty) feats))
+       (check-serialize-fails
+         (wasm-object ts imps
+           (varargs list
+             (wasm-object-function 0 #"\x00\x10\x00\x00\x00\x00\x00\x0B"
+               (varargs list (wasm-relocation (r-wasm-function-index-leb) 2 0 1))))
+           gs segs (empty) feats))
+       ;; Function / global / import validation errors
+       (check-serialize-fails
+         (wasm-object ts imps
+           (varargs list (wasm-object-function (- 0 1) #"\x00\x0B" (empty)))
+           gs segs (empty) feats))
+       (check-serialize-fails
+         (wasm-object ts imps fs
+           (varargs list (global (global-type #t (i32)) (varargs list (nop-inst))))
+           segs (empty) feats))
+       (check-serialize-fails
+         (wasm-object ts imps fs
+           (varargs list (global (global-type #t (i32)) (varargs list (const-i32-inst 2147483648))))
+           segs (empty) feats))
+       (check-serialize-fails
+         (wasm-object ts imps fs
+           (varargs list (global (global-type #t (i32)) (varargs list (global-get-inst (- 0 1)))))
+           segs (empty) feats))
+       (check-serialize-fails
+         (wasm-object ts
+           (varargs list (import #"m" #"f" (function-import (- 0 1))))
+           fs gs segs (empty) feats))
+       (check-serialize-fails
+         (wasm-object ts
+           (varargs list (import #"m" #"mem" (memory-import (limits-min-max 4 2))))
+           fs gs segs (empty) feats))))))
+
+(define (check-error [bs : Bytes]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (deserialize-wasm-object bs)
+      [(left _) (nothing)]
+      [(right _) (just (failure #"Expected deserialization error"))])))
+
+(define (test-invalid-inputs) : (Maybe FailedAssertion)
+  (match-define non-linking-wasm
+    (module->binary-bytes
+      (module
+        (varargs list (function-type (empty) (empty)))
+        (empty)
+        (varargs list (function 0 (empty) (varargs list (nop-inst))))
+        (empty) (empty) (empty) (empty) (no-start) (empty) (empty))))
+  ;; Bad linking version 1
+  (match-define bad-linking-ver
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        (encode-raw-custom-bytes #"linking" #"\x01"))))
+  ;; CODE relocation straddling section end (section payload len=5, offset=2 + width=5 > 5)
+  (match-define oob-reloc
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        #"\x01\x04\x01\x60\x00\x00"
+        #"\x03\x02\x01\x00"
+        #"\x0A\x05\x01\x03\x00\x01\x0B"
+        (encode-raw-custom-bytes #"linking" #"\x02")
+        (encode-raw-custom-bytes #"reloc.CODE" #"\x02\x01\x00\x02\x00"))))
+  ;; CODE relocation landing inside chunk header (offset 0 < body-start 2)
+  (match-define header-reloc
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        #"\x01\x04\x01\x60\x00\x00"
+        #"\x03\x02\x01\x00"
+        #"\x0A\x09\x01\x07\x00\x10\x00\x00\x00\x00\x0B"
+        (encode-raw-custom-bytes #"linking" #"\x02")
+        (encode-raw-custom-bytes #"reloc.CODE" #"\x02\x01\x00\x00\x00"))))
+  ;; Truncated LEB128 inside non-final section (Type section has count=0x80 and stops at sec-end before linking)
+  (match-define truncated-section-leb
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        #"\x01\x01\x80"
+        (encode-raw-custom-bytes #"linking" #"\x02"))))
+  ;; Section size with bit 63 set (unsigned LEB128 overflow)
+  (match-define sec-size-bit63
+    #"\x00asm\x01\x00\x00\x00\x01\x80\x80\x80\x80\x80\x80\x80\x80\x80\x01")
+  ;; Section size > u32
+  (match-define sec-size-gt-u32
+    #"\x00asm\x01\x00\x00\x00\x01\x80\x80\x80\x80\x10")
+  ;; Invalid section ID 14
+  (match-define invalid-sec-id
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00\x0E\x00"
+        (encode-raw-custom-bytes #"linking" #"\x02"))))
+  ;; Duplicate Type section
+  (match-define dup-type-sec
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00\x01\x01\x00\x01\x01\x00"
+        (encode-raw-custom-bytes #"linking" #"\x02"))))
+  ;; Out-of-order standard sections (Code before Function)
+  (match-define out-of-order-sec
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00\x0A\x01\x00\x03\x01\x00"
+        (encode-raw-custom-bytes #"linking" #"\x02"))))
+  ;; Duplicate linking section
+  (match-define dup-linking-sec
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        (encode-raw-custom-bytes #"linking" #"\x02")
+        (encode-raw-custom-bytes #"linking" #"\x02"))))
+  ;; Duplicate WASM_SEGMENT_INFO subsection
+  (match-define dup-seg-info
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        (encode-raw-custom-bytes #"linking" #"\x02\x05\x01\x00\x05\x01\x00"))))
+  ;; Duplicate WASM_SYMBOL_TABLE subsection
+  (match-define dup-sym-table
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        (encode-raw-custom-bytes #"linking" #"\x02\x08\x01\x00\x08\x01\x00"))))
+  ;; reloc.CODE targeting Type section (idx 0) instead of Code section (idx 2)
+  (match-define reloc-code-wrong-target
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        #"\x01\x04\x01\x60\x00\x00"
+        #"\x03\x02\x01\x00"
+        #"\x0A\x09\x01\x07\x00\x10\x00\x00\x00\x00\x0B"
+        (encode-raw-custom-bytes #"linking" #"\x02")
+        (encode-raw-custom-bytes #"reloc.CODE" #"\x00\x01\x00\x02\x00"))))
+  ;; reloc.CODE when there is no Code section
+  (match-define reloc-code-missing-code
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        (encode-raw-custom-bytes #"linking" #"\x02")
+        (encode-raw-custom-bytes #"reloc.CODE" #"\x00\x00"))))
+  ;; reloc.DATA targeting Type section
+  (match-define reloc-data-wrong-target
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        #"\x01\x04\x01\x60\x00\x00"
+        #"\x0B\x07\x01\x00\x41\x00\x0B\x01\x61"
+        (encode-raw-custom-bytes #"linking" #"\x02")
+        (encode-raw-custom-bytes #"reloc.DATA" #"\x00\x00"))))
+  ;; reloc.TYPE targeting Type section (not an ignored custom section)
+  (match-define reloc-unsupported-target
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        #"\x01\x04\x01\x60\x00\x00"
+        (encode-raw-custom-bytes #"linking" #"\x02")
+        (encode-raw-custom-bytes #"reloc.TYPE" #"\x00\x00"))))
+  ;; Global with out-of-range i32.const (2147483648 = 0x80 0x80 0x80 0x80 0x08)
+  (match-define bad-const-i32
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        #"\x06\x0A\x01\x7F\x00\x41\x80\x80\x80\x80\x08\x0B"
+        (encode-raw-custom-bytes #"linking" #"\x02"))))
+  ;; Import memory limits with min=5 > max=2
+  (match-define bad-limits-minmax
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        #"\x02\x09\x01\x01m\x01m\x02\x01\x05\x02"
+        (encode-raw-custom-bytes #"linking" #"\x02"))))
+  ;; Undefined function symbol with out-of-bounds import index 0 (no imports)
+  (match-define oob-func-sym-import
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        (encode-raw-custom-bytes #"linking" #"\x02\x08\x03\x01\x00\x10\x00"))))
+  ;; Undefined global symbol with out-of-bounds import index 0 (no imports)
+  (match-define oob-glob-sym-import
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        (encode-raw-custom-bytes #"linking" #"\x02\x08\x03\x01\x02\x10\x00"))))
+  ;; Mismatched Function (1) and Code (0) counts
+  (match-define mismatched-func-code
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        #"\x01\x04\x01\x60\x00\x00"
+        #"\x03\x02\x01\x00"
+        (encode-raw-custom-bytes #"linking" #"\x02"))))
+  ;; Mismatched Data (1) and WASM_SEGMENT_INFO (0) counts
+  (match-define mismatched-data-seginfo
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        #"\x0B\x07\x01\x00\x41\x00\x0B\x01\x61"
+        (encode-raw-custom-bytes #"linking" #"\x02\x05\x01\x00"))))
+  ;; Invalid target_features prefix byte 0x3F
+  (match-define bad-target-feature-prefix
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        (encode-raw-custom-bytes #"linking" #"\x02")
+        (encode-raw-custom-bytes #"target_features" #"\x01\x3F\x03foo"))))
+  ((and-check
+     (varargs list
+       (check-error #"")
+       (check-error #"notwasm!")
+       (check-error #"\x00asm\x02\x00\x00\x00")
+       (check-error non-linking-wasm)
+       (check-error bad-linking-ver)
+       (check-error oob-reloc)
+       (check-error header-reloc)
+       (check-error truncated-section-leb)
+       (check-error sec-size-bit63)
+       (check-error sec-size-gt-u32)
+       (check-error invalid-sec-id)
+       (check-error dup-type-sec)
+       (check-error out-of-order-sec)
+       (check-error dup-linking-sec)
+       (check-error dup-seg-info)
+       (check-error dup-sym-table)
+       (check-error reloc-code-wrong-target)
+       (check-error reloc-code-missing-code)
+       (check-error reloc-data-wrong-target)
+       (check-error reloc-unsupported-target)
+       (check-error bad-const-i32)
+       (check-error bad-limits-minmax)
+       (check-error oob-func-sym-import)
+       (check-error oob-glob-sym-import)
+       (check-error mismatched-func-code)
+       (check-error mismatched-data-seginfo)
+       (check-error bad-target-feature-prefix)))))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (yunit/main stderr
+    (varargs list
+      (test-case #"complex wasm object roundtrip" test-complex-roundtrip)
+      (test-case #"minimal wasm object roundtrip" test-minimal-object)
+      (test-case #"unsorted relocs canonicalized" test-unsorted-relocs-canonicalized)
+      (test-case #"external object variants" test-external-object-variants)
+      (test-case #"serialization errors" test-serialization-errors)
+      (test-case #"invalid wasm objects rejected" test-invalid-inputs))))
