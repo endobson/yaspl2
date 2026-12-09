@@ -42,7 +42,7 @@ For non-compiler changes, **keep using `prebuilt/saved/`** and **do not run `baz
 
 ### 1. Documentation and Non-Code Changes
 
-Applies to `README.md`, `CONTRIBUTING.md`, `.github/CODEOWNERS`, `todo-list`, and similar non-code files.
+Applies to `README.md`, `CONTRIBUTING.md`, `docs/*.md`, `.github/CODEOWNERS`, `todo-list`, and similar non-code files.
 
 - No Bazel build or test run is needed.
 - Verify Markdown formatting, relative links, file paths, script names, and any documented commands.
@@ -138,6 +138,10 @@ bazel test --keep_going --define yaspl_bootstrap=true //...
 ```
 
 Note: `cloudbuild/cloudbuild.yaml` uses Bazelisk (via pinned `gcr.io/bazel-public/ubuntu2404`), so Cloud Build automatically uses the Bazel version pinned in `.bazelversion`.
+
+## YASPL Style & API Conventions
+
+See [`docs/yaspl-style-guide.md`](docs/yaspl-style-guide.md) for YASPL module structure, API design conventions (such as fallible `(Maybe ...)` return types over panicking wrappers and avoiding sentinel `Int`s), and common syntax/type-system gotchas (`let`, `match-define`, `panic` kinds, and value vs. pattern exports).
 
 ## Linting, IR Validation, and Target Registration
 
