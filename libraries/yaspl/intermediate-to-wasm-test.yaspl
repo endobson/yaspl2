@@ -3,6 +3,23 @@
   (bytes)
   (data lifted-primitives)
   (dict)
+  (either)
+  {(formats web-assembly)
+    {#:types
+      Import}
+    {#:values
+      find-wasm-section
+      function-type
+      i64
+      parse-wasm-sections
+      type=?
+      value-type=?}
+    {#:patterns
+      function-import
+      global
+      global-type
+      import}}
+  (formats web-assembly-object)
   (intermediate-expression)
   (intermediate-language)
   (io)
@@ -17,6 +34,7 @@
   (yaspl intermediate-to-wasm)
   (yaspl math-operations)
   (yaspl var)
+  (yaspl wasm-linker)
   (yunit)
 }
 (export
@@ -501,23 +519,392 @@
       (bytes-constant keep-c #"WASM_DCE_KEEP_MARKER_123456")
       (bytes-constant dead-c #"WASM_DCE_DEAD_MARKER_987654"))))
 
-(define (contains-subbytes-at? [haystack : Bytes] [needle : Bytes] [offset : Int]) : Boolean
-  (if (> (+ offset (bytes-length needle)) (bytes-length haystack))
-      #f
-      (if (bytes=? (subbytes haystack offset (+ offset (bytes-length needle))) needle)
-          #t
-          (contains-subbytes-at? haystack needle (+ offset 1)))))
+(define (multi-mod-a) : Module
+  (match-define m-a (mod-name (varargs list #"mod_a")))
+  (match-define a-msg (top-level-name m-a #"msg"))
+  (match-define a-vname (top-level-name m-a #"box_vname"))
+  (match-define a-desc (top-level-name m-a #"box_desc"))
+  (match-define a-triv (top-level-name m-a #"box_triv"))
+  (match-define a-add (top-level-name m-a #"add_len"))
+  (match-define a-add-clos (top-level-name m-a #"add_len_clos"))
+  (match-define x-v (v #"x" 0))
+  (module
+    m-a
+    (empty-imports)
+    (empty-mod-exports)
+    (varargs list
+      (function-definition
+        a-add
+        (void-type)
+        (varargs list x-v)
+        (empty)
+        (var-number 1)
+        (prim-numeric-bin-op (add-op)
+          (local-var-expr x-v)
+          (bytes-length-expr (global-var-expr a-msg)))))
+    (varargs list
+      (bytes-constant a-msg #"hello-wasm")
+      (bytes-constant a-vname #"Box")
+      (variant-descriptor-constant a-desc a-vname 0 1)
+      (trivial-variant-constant a-triv a-desc (u8 0))
+      (closure-constant a-add-clos a-add))
+    (make-dict top-level-name-cmp)))
 
-(define (contains-subbytes? [haystack : Bytes] [needle : Bytes]) : Boolean
-  (contains-subbytes-at? haystack needle 0))
+(define (multi-mod-b) : Module
+  (match-define m-a (mod-name (varargs list #"mod_a")))
+  (match-define m-b (mod-name (varargs list #"mod_b")))
+  (match-define a-msg (top-level-name m-a #"msg"))
+  (match-define a-desc (top-level-name m-a #"box_desc"))
+  (match-define a-triv (top-level-name m-a #"box_triv"))
+  (match-define a-add (top-level-name m-a #"add_len"))
+  (match-define a-add-clos (top-level-name m-a #"add_len_clos"))
+  (match-define b-main (top-level-name m-b #"main"))
+  (match-define b-main-clos (top-level-name m-b #"main_closure"))
+  (match-define args-v (v #"args" 0))
+  (match-define in-v (v #"in" 1))
+  (match-define out-v (v #"out" 2))
+  (match-define err-v (v #"err" 3))
+  (match-define box-v (v #"box" 4))
+  (match-define sum-v (v #"sum" 5))
+  (match-define body
+    (let-expr box-v
+      (make-variant-expr
+        (variant-construction-info (u8 1) a-desc (varargs list (lifted-int 0)))
+        (varargs list (int-literal 12)))
+      (let-expr sum-v
+        (prim-numeric-bin-op (add-op)
+          (prim-numeric-bin-op (add-op)
+            (call-function-expr #f a-add (varargs list (int-literal 3)))
+            (call-closure-expr #f (global-var-expr a-add-clos) (varargs list (int-literal 5))))
+          (prim-numeric-bin-op (add-op)
+            (variant-field-ref-expr
+              (local-var-expr box-v)
+              0
+              (variant-destruction-info (u8 1) (empty) (varargs list (lifted-int 0))))
+            (call-function-expr #f (prim-name #"get_variant_i64_field_count")
+              (varargs list (global-var-expr a-triv)))))
+        (if-expr (prim-comparison-bin-op (equal-op) (local-var-expr sum-v) (int-literal 41))
+          (begin-expr
+            (varargs list
+              (call-function-expr #f (prim-name #"write_bytes")
+                (varargs list
+                  (global-var-expr a-msg)
+                  (local-var-expr out-v)
+                  (int-literal 0)
+                  (bytes-length-expr (global-var-expr a-msg)))))
+            (int-literal 0))
+          (int-literal 1)))))
+  (module
+    m-b
+    (empty-imports)
+    (empty-mod-exports)
+    (varargs list
+      (function-definition
+        b-main
+        (void-type)
+        (varargs list args-v in-v out-v err-v)
+        (empty)
+        (var-number 6)
+        body))
+    (varargs list (closure-constant b-main-clos b-main))
+    (make-dict top-level-name-cmp)))
+
+(define (serialize-wasm-object/panic [obj : WasmObject]) : Bytes
+  (case (serialize-wasm-object obj)
+    [(left err) (panic err)]
+    [(right bs) bs]))
+
+(define (compile-multi-module-wasm-bytes) : Bytes
+  (match-define main-clos
+    (top-level-name (mod-name (varargs list #"mod_b")) #"main_closure"))
+  (match-define obj-a-bytes (serialize-wasm-object/panic (compile-module->wasm-object (multi-mod-a))))
+  (match-define obj-b-bytes (serialize-wasm-object/panic (compile-module->wasm-object (multi-mod-b))))
+  (match-define stub-bytes (serialize-wasm-object/panic (compile-main-stub->wasm-object main-clos)))
+  (case (link-wasm-object-files (varargs list obj-a-bytes obj-b-bytes stub-bytes))
+    [(left err) (panic err)]
+    [(right bs) bs]))
+
+(define (roundtrip-wasm-object [obj : WasmObject]) : (Either Bytes WasmObject)
+  (case (serialize-wasm-object obj)
+    [(left err) (left err)]
+    [(right bs) (deserialize-wasm-object bs)]))
+
+(define (find-env-import [imps : (List Import)] [target : Bytes]) : (Maybe Import)
+  (findf
+    (lambda ([imp : Import]) : Boolean
+      (case imp
+        [(import mod name _)
+         (and (bytes=? mod #"env") (bytes=? name target))]))
+    imps))
+
+(define (has-env-import? [imps : (List Import)] [target : Bytes]) : Boolean
+  (case (find-env-import imps target)
+    [(just _) #t]
+    [(nothing) #f]))
+
+(define (wasm-symbol-name [sym : WasmSymbol]) : Bytes
+  (case sym
+    [(wasm-func-symbol _ _ name) name]
+    [(wasm-data-symbol _ name _) name]
+    [(wasm-global-symbol _ _ name) name]))
+
+(define (find-symbol [syms : (List WasmSymbol)] [target : Bytes]) : (Maybe WasmSymbol)
+  (findf
+    (lambda ([sym : WasmSymbol]) : Boolean
+      (bytes=? (wasm-symbol-name sym) target))
+    syms))
+
+(define (find-data-segment [segs : (List WasmObjectDataSegment)] [target : Bytes])
+  : (Maybe WasmObjectDataSegment)
+  (findf
+    (lambda ([seg : WasmObjectDataSegment]) : Boolean
+      (bytes=? (wasm-object-data-segment-name seg) target))
+    segs))
+
+(define (expect-defined-func-sym [syms : (List WasmSymbol)] [target : Bytes])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (find-symbol syms target)
+      [(nothing) (just (failure (bytes-append (varargs list #"Missing func symbol: " target))))]
+      [(just (wasm-func-symbol flags _ _))
+       (expect-equal/boolean (wasm-sym-undefined? flags) #f)]
+      [(just _) (just (failure (bytes-append (varargs list #"Expected func symbol: " target))))])))
+
+(define (expect-defined-data-sym [syms : (List WasmSymbol)] [target : Bytes])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (find-symbol syms target)
+      [(nothing) (just (failure (bytes-append (varargs list #"Missing data symbol: " target))))]
+      [(just (wasm-data-symbol flags _ mdef))
+       (case (expect-equal/boolean (wasm-sym-undefined? flags) #f)
+         [(just err) (just err)]
+         [(nothing)
+          (case mdef
+            [(just _) (nothing)]
+            [(nothing) (just (failure (bytes-append (varargs list #"Missing data def: " target))))])])]
+      [(just _) (just (failure (bytes-append (varargs list #"Expected data symbol: " target))))])))
+
+(define (expect-undef-data-sym [syms : (List WasmSymbol)] [target : Bytes])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (find-symbol syms target)
+      [(nothing) (just (failure (bytes-append (varargs list #"Missing undef data symbol: " target))))]
+      [(just (wasm-data-symbol flags _ mdef))
+       (case (expect-equal/boolean (wasm-sym-undefined? flags) #t)
+         [(just err) (just err)]
+         [(nothing)
+          (case mdef
+            [(nothing) (nothing)]
+            [(just _) (just (failure (bytes-append (varargs list #"Unexpected def on undef sym: " target))))])])]
+      [(just _) (just (failure (bytes-append (varargs list #"Expected data symbol: " target))))])))
 
 (define (check-dce) : (Maybe FailedAssertion)
   (match-define bs
     (compile-intermediate-modules->wasm-bytes (varargs list (dce-test-module)) (test-mod) #"main"))
-  (case (expect-equal/boolean (contains-subbytes? bs #"WASM_DCE_KEEP_MARKER_123456") #t)
+  (case (expect-equal/boolean (bytes-contains? bs #"WASM_DCE_KEEP_MARKER_123456") #t)
     [(just err) (just err)]
     [(nothing)
-     (expect-equal/boolean (contains-subbytes? bs #"WASM_DCE_DEAD_MARKER_987654") #f)]))
+     (expect-equal/boolean (bytes-contains? bs #"WASM_DCE_DEAD_MARKER_987654") #f)]))
+
+(define (check-multi-mod-a-object) : (Maybe FailedAssertion)
+  (case (roundtrip-wasm-object (compile-module->wasm-object (multi-mod-a)))
+    [(left err) (just (failure err))]
+    [(right obj)
+     (match-define imps (wasm-object-imports obj))
+     (match-define segs (wasm-object-data-segments obj))
+     (match-define syms (wasm-object-symbols obj))
+     ((and-check
+        (varargs list
+          (lambda () (expect-equal/int (length imps) 2))
+          (lambda () (expect-equal/boolean (has-env-import? imps #"__indirect_function_table") #t))
+          (lambda () (expect-equal/boolean (has-env-import? imps #"__linear_memory") #t))
+          (lambda () (expect-equal/boolean (has-env-import? imps #"__yaspl_alloc") #f))
+          (lambda () (expect-equal/boolean (has-env-import? imps #"__yaspl_bytes_eq") #f))
+          (lambda () (expect-equal/int (length (wasm-object-functions obj)) 1))
+          (lambda () (expect-equal/int (length segs) 5))
+          (lambda ()
+            (case (find-data-segment segs #".rodata.ymod_U_a_box_U_desc")
+              [(nothing) (just (failure #"Missing box_desc data segment"))]
+              [(just seg) (expect-equal/int (wasm-object-data-segment-p2align seg) 8)]))
+          (expect-defined-func-sym syms #"ymod_U_a_add_U_len")
+          (expect-defined-data-sym syms #"ymod_U_a_msg")
+          (expect-defined-data-sym syms #"ymod_U_a_box_U_vname")
+          (expect-defined-data-sym syms #"ymod_U_a_box_U_desc")
+          (expect-defined-data-sym syms #"ymod_U_a_box_U_triv")
+          (expect-defined-data-sym syms #"ymod_U_a_add_U_len_U_clos")
+          (expect-undef-data-sym syms #"yprim_bytes_variant_descriptor")
+          (expect-undef-data-sym syms #"yprim_trivial_closure_variant_descriptor"))))]))
+
+(define (check-multi-mod-b-object) : (Maybe FailedAssertion)
+  (case (roundtrip-wasm-object (compile-module->wasm-object (multi-mod-b)))
+    [(left err) (just (failure err))]
+    [(right obj)
+     (match-define imps (wasm-object-imports obj))
+     (match-define syms (wasm-object-symbols obj))
+     (match-define types (wasm-object-types obj))
+     (match-define expected-add-type
+       (function-type (varargs list (i64) (i64)) (varargs list (i64))))
+     ((and-check
+        (varargs list
+          (lambda () (expect-equal/boolean (has-env-import? imps #"__yaspl_alloc") #t))
+          (lambda () (expect-equal/boolean (has-env-import? imps #"__yaspl_bytes_eq") #f))
+          (lambda () (expect-equal/boolean (has-env-import? imps #"yprim_get_variant_i64_field_count") #t))
+          (lambda () (expect-equal/boolean (has-env-import? imps #"yprim_write_bytes") #t))
+          (lambda ()
+            (case (find-env-import imps #"ymod_U_a_add_U_len")
+              [(just (import _ _ (function-import tidx)))
+               (case (list-ref types tidx)
+                 [(nothing) (just (failure #"Invalid type index on ymod_U_a_add_U_len import"))]
+                 [(just ft) (expect-equal/boolean (type=? ft expected-add-type) #t)])]
+              [_ (just (failure #"Missing env.ymod_U_a_add_U_len function import"))]))
+          (expect-defined-func-sym syms #"ymod_U_b_main")
+          (expect-defined-data-sym syms #"ymod_U_b_main_U_closure")
+          (expect-undef-data-sym syms #"ymod_U_a_msg")
+          (expect-undef-data-sym syms #"ymod_U_a_box_U_desc")
+          (expect-undef-data-sym syms #"ymod_U_a_box_U_triv")
+          (expect-undef-data-sym syms #"ymod_U_a_add_U_len_U_clos"))))]))
+
+(define (check-main-stub-object) : (Maybe FailedAssertion)
+  (match-define main-clos
+    (top-level-name (mod-name (varargs list #"mod_b")) #"main_closure"))
+  (case (roundtrip-wasm-object (compile-main-stub->wasm-object main-clos))
+    [(left err) (just (failure err))]
+    [(right obj)
+     (match-define globs (wasm-object-globals obj))
+     (match-define syms (wasm-object-symbols obj))
+     ((and-check
+        (varargs list
+          (lambda () (expect-equal/int (length globs) 1))
+          (lambda ()
+            (case globs
+              [(cons (global (global-type mutable vt) _) (empty))
+               (case (expect-equal/boolean mutable #t)
+                 [(just err) (just err)]
+                 [(nothing) (expect-equal/boolean (value-type=? vt (i64)) #t)])]
+              [_ (just (failure #"Expected single global in main-stub"))]))
+          (lambda ()
+            (case (find-symbol syms #"_start")
+              [(just (wasm-func-symbol flags _ _))
+               ((and-check
+                  (varargs list
+                    (lambda () (expect-equal/boolean (wasm-sym-undefined? flags) #f))
+                    (lambda () (expect-equal/boolean (wasm-sym-exported? flags) #t))
+                    (lambda () (expect-equal/boolean (wasm-sym-no-strip? flags) #t)))))]
+              [_ (just (failure #"Missing _start function symbol"))]))
+          (expect-defined-func-sym syms #"__yaspl_alloc")
+          (expect-defined-func-sym syms #"__yaspl_bytes_eq")
+          (lambda ()
+            (case (find-symbol syms #"__yaspl_heap_ptr")
+              [(just (wasm-global-symbol flags _ _))
+               (expect-equal/boolean (wasm-sym-undefined? flags) #f)]
+              [_ (just (failure #"Missing __yaspl_heap_ptr global symbol"))]))
+          (expect-undef-data-sym syms #"__heap_base")
+          (expect-undef-data-sym syms #"ymod_U_b_main_U_closure"))))]))
+
+(define (check-multi-module-direct-func-link) : (Maybe FailedAssertion)
+  (match-define main-fn
+    (top-level-name (mod-name (varargs list #"mod_b")) #"main"))
+  (match-define obj-a-bytes (serialize-wasm-object/panic (compile-module->wasm-object (multi-mod-a))))
+  (match-define obj-b-bytes (serialize-wasm-object/panic (compile-module->wasm-object (multi-mod-b))))
+  (match-define stub-bytes
+    (serialize-wasm-object/panic (compile-main-stub->wasm-object/direct-func main-fn)))
+  (case (link-wasm-object-files (varargs list obj-a-bytes obj-b-bytes stub-bytes))
+    [(left err) (just (failure err))]
+    [(right bs)
+     (case (parse-wasm-sections bs)
+       [(left err) (just (failure err))]
+       [(right secs)
+        ((and-check
+           (varargs list
+             (lambda () (expect-equal/boolean (bytes-contains? bs #"hello-wasm") #t))
+             (lambda ()
+               (case (find-wasm-section secs 7)
+                 [(nothing) (just (failure #"Missing export section"))]
+                 [(just exp) (expect-equal/boolean (bytes-contains? exp #"_start") #t)])))))])]))
+
+(define (check-empty-module-object-and-link) : (Maybe FailedAssertion)
+  (match-define empty-mod (make-test-module (empty) (empty)))
+  (case (roundtrip-wasm-object (compile-module->wasm-object empty-mod))
+    [(left err) (just (failure err))]
+    [(right obj)
+     (match-define main-clos
+       (top-level-name (mod-name (varargs list #"mod_b")) #"main_closure"))
+     (match-define empty-bytes (serialize-wasm-object/panic obj))
+     (match-define obj-a-bytes (serialize-wasm-object/panic (compile-module->wasm-object (multi-mod-a))))
+     (match-define obj-b-bytes (serialize-wasm-object/panic (compile-module->wasm-object (multi-mod-b))))
+     (match-define stub-bytes (serialize-wasm-object/panic (compile-main-stub->wasm-object main-clos)))
+     ((and-check
+        (varargs list
+          (lambda () (expect-equal/int (length (wasm-object-imports obj)) 2))
+          (lambda () (expect-equal/int (length (wasm-object-functions obj)) 0))
+          (lambda () (expect-equal/int (length (wasm-object-data-segments obj)) 0))
+          (lambda () (expect-equal/int (length (wasm-object-symbols obj)) 0))
+          (lambda ()
+            (case (link-wasm-object-files (varargs list empty-bytes obj-a-bytes obj-b-bytes stub-bytes))
+              [(left err) (just (failure err))]
+              [(right bs)
+               (case (parse-wasm-sections bs)
+                 [(left err) (just (failure err))]
+                 [(right _) (nothing)])])))))]))
+
+(define (check-bytes-case-imports-bytes-eq) : (Maybe FailedAssertion)
+  (match-define args-v (v #"args" 0))
+  (match-define in-v (v #"in" 1))
+  (match-define out-v (v #"out" 2))
+  (match-define err-v (v #"err" 3))
+  (match-define c-lit (tname #"lit"))
+  (match-define mod
+    (make-test-module
+      (varargs list
+        (function-definition
+          (tname #"main")
+          (void-type)
+          (varargs list args-v in-v out-v err-v)
+          (empty)
+          (var-number 4)
+          (bytes-case-expr (local-var-expr args-v)
+            (bytes-case-clause c-lit (int-literal 1))
+            (default-case-clause (int-literal 0)))))
+      (varargs list (bytes-constant c-lit #"ok"))))
+  (case (roundtrip-wasm-object (compile-module->wasm-object mod))
+    [(left err) (just (failure err))]
+    [(right obj)
+     (match-define imps (wasm-object-imports obj))
+     (match-define mod-bytes (serialize-wasm-object/panic obj))
+     (match-define stub-bytes
+       (serialize-wasm-object/panic (compile-main-stub->wasm-object/direct-func (tname #"main"))))
+     ((and-check
+        (varargs list
+          (lambda () (expect-equal/boolean (has-env-import? imps #"__yaspl_bytes_eq") #t))
+          (lambda () (expect-equal/boolean (has-env-import? imps #"__yaspl_alloc") #f))
+          (lambda ()
+            (case (link-wasm-object-files (varargs list mod-bytes stub-bytes))
+              [(left err) (just (failure err))]
+              [(right bs)
+               (case (parse-wasm-sections bs)
+                 [(left err) (just (failure err))]
+                 [(right _) (nothing)])])))))]))
+
+(define (check-multi-module-sections) : (Maybe FailedAssertion)
+  (match-define bs (compile-multi-module-wasm-bytes))
+  (case (parse-wasm-sections bs)
+    [(left err) (just (failure err))]
+    [(right secs)
+     ((and-check
+        (varargs list
+          (lambda ()
+            (case (find-wasm-section secs 7)
+              [(nothing) (just (failure #"Missing export section"))]
+              [(just exp) (expect-equal/boolean (bytes-contains? exp #"_start") #t)]))
+          (lambda ()
+            (case (find-wasm-section secs 10)
+              [(nothing) (just (failure #"Missing code section"))]
+              [(just _) (nothing)]))
+          (lambda ()
+            (case (find-wasm-section secs 11)
+              [(nothing) (just (failure #"Missing data section"))]
+              [(just _) (nothing)]))
+          (lambda () (expect-equal/boolean (bytes-contains? bs #"hello-wasm") #t)))))]))
 
 (define (compile-case-bytes [name : Bytes]) : (Maybe Bytes)
   (cond
@@ -545,6 +932,8 @@
      (just (compile-intermediate-modules->wasm-bytes (varargs list (trap-oob-write-bytes-test-module)) (test-mod) #"main"))]
     [(bytes=? name #"trap_oob_bytes_ref")
      (just (compile-intermediate-modules->wasm-bytes (varargs list (trap-oob-bytes-ref-test-module)) (test-mod) #"main"))]
+    [(bytes=? name #"multi_module")
+     (just (compile-multi-module-wasm-bytes))]
     [else (nothing)]))
 
 (define (check-wasm-header [name : Bytes]) : (-> (Maybe FailedAssertion))
@@ -583,4 +972,12 @@
          (test-case #"compile trap_neg_make_bytes" (check-wasm-header #"trap_neg_make_bytes"))
          (test-case #"compile trap_oob_write_bytes" (check-wasm-header #"trap_oob_write_bytes"))
          (test-case #"compile trap_oob_bytes_ref" (check-wasm-header #"trap_oob_bytes_ref"))
-         (test-case #"dce prunes unreachable code and data" check-dce)))]))
+         (test-case #"compile multi_module closure main stub" (check-wasm-header #"multi_module"))
+         (test-case #"dce prunes unreachable code and data" check-dce)
+         (test-case #"multi_mod_a object roundtrip and symbols" check-multi-mod-a-object)
+         (test-case #"multi_mod_b object roundtrip and imports" check-multi-mod-b-object)
+         (test-case #"main_stub object exports _start and runtime syms" check-main-stub-object)
+         (test-case #"multi_module direct func stub linking" check-multi-module-direct-func-link)
+         (test-case #"empty module object roundtrip and linking" check-empty-module-object-and-link)
+         (test-case #"bytes_case imports __yaspl_bytes_eq without alloc" check-bytes-case-imports-bytes-eq)
+         (test-case #"linked multi_module contains expected sections" check-multi-module-sections)))]))

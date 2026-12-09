@@ -3,7 +3,9 @@
   (bytes)
   (data lifted-primitives)
   (dict)
+  (either)
   (formats web-assembly)
+  (formats web-assembly-object)
   (intermediate-expression)
   {(intermediate-language)
     {#:types
@@ -36,28 +38,72 @@
   (tuples)
   (variant-info)
   (yaspl intermediate-object-serialization)
+  (yaspl mangle-names)
   (yaspl math-operations)
   (yaspl var)
+  (yaspl wasm-linker)
   (yaspl wasm-runtime)
 }
 (export
   (#:values
-    compile-intermediate-modules->wasm
     compile-intermediate-modules->wasm-bytes
-    compile-intermediate-modules->wasm/top-level
-    compile-intermediate-objects->wasm-bytes))
+    compile-intermediate-objects->wasm-bytes
+    compile-main-stub->wasm-object
+    compile-main-stub->wasm-object/direct-func
+    compile-module->wasm-object))
+
+;; Lowering from YASPL Intermediate Language to relocatable WebAssembly `.o` objects.
+;;
+;; Compiles individual YASPL intermediate modules (`compile-module->wasm-object`) and the
+;; shared WASI runtime / `_start` stub (`compile-main-stub->wasm-object` and
+;; `compile-main-stub->wasm-object/direct-func`) into independent `WasmObject` values with
+;; placeholder padded immediates and standard `"linking"` v2 relocations. Whole-program
+;; wrappers (`compile-intermediate-modules->wasm-bytes` and
+;; `compile-intermediate-objects->wasm-bytes`) compile each unit independently and link them
+;; via `(yaspl wasm-linker)`.
+;;
+;; Symbol & relocation conventions:
+;;   - Top-level functions and constants use YASPL mangled symbol names (`mangle-top-level-name`).
+;;   - Cross-module functions and primitives are imported from `"env"` using explicit YASPL
+;;     closure types (`type-idx-for-yaspl-arity`), with arity conflicts rejected at scan time.
+;;   - Linear memory (`__linear_memory`), indirect table (`__indirect_function_table`), and
+;;     runtime helpers (`__yaspl_alloc`, `__yaspl_bytes_eq`, `__heap_base`) are linked via
+;;     `"env"` imports and relocation entries.
+;;   - Variant descriptors are emitted in 256-byte aligned data segments (`p2align = 8`).
 (types
-  (define-type ConstLayout
-    (const-layout
-      [addrs : (Dict TopLevelName LiftedInt)]
-      [heap-start : Int]))
+  (define-type MainStubTarget
+    (main-stub-closure [name : TopLevelName])
+    (main-stub-direct-func [name : TopLevelName]))
+
+  (define-type FuncRef
+    (func-ref [func-idx : Int] [sym-idx : Int]))
+
+  (define-type RefScan
+    (ref-scan
+      [max-arity : Int]
+      [needs-alloc : Boolean]
+      [needs-bytes-eq : Boolean]
+      [ext-funcs : (Dict TopLevelName (Maybe LiftedInt))]
+      [rev-ext-funcs : (List TopLevelName)]
+      [ext-consts : (Set TopLevelName)]
+      [rev-ext-consts : (List TopLevelName)]))
+
+  (define-type ImportEmitState
+    (import-emit-state
+      [rev-imports : (List Import)]
+      [rev-syms : (List WasmSymbol)]
+      [func-indices : (Dict TopLevelName LiftedInt)]
+      [func-syms : (Dict TopLevelName LiftedInt)]
+      [next-func-idx : Int]
+      [next-sym-idx : Int]))
 
   (define-type CompileEnv
     (compile-env
-      [const-addrs : (Dict TopLevelName LiftedInt)]
+      [const-syms : (Dict TopLevelName LiftedInt)]
       [func-indices : (Dict TopLevelName LiftedInt)]
-      [table-indices : (Dict TopLevelName LiftedInt)]
-      [trivial-closure-desc-addr : Int]))
+      [func-syms : (Dict TopLevelName LiftedInt)]
+      [alloc-ref : (Maybe FuncRef)]
+      [bytes-eq-ref : (Maybe FuncRef)]))
 
   (define-type ExprState
     (expr-state
@@ -68,47 +114,54 @@
     (local-env
       [vars : (Dict Var LiftedInt)]
       [join-vars : (Dict Var LiftedInt)]
-      [block-depth : Int]))
+      [block-depth : Int])))
 
-  (define-type ReachableState
-    (reachable-state
-      [funcs : (Set TopLevelName)]
-      [consts : (Set TopLevelName)]
-      [func-work : (List TopLevelName)]
-      [const-work : (List TopLevelName)])))
+;; Compiles a single intermediate `Module` into a standalone relocatable `WasmObject`.
+(define (compile-module->wasm-object [mod : i:Module]) : WasmObject
+  (compile-parts->wasm-object (module-constants mod) (module-definitions mod)))
 
+;; Compiles the WASI preview1 runtime and `_start` stub invoking `main-closure-name` indirectly.
+(define (compile-main-stub->wasm-object [main-closure-name : TopLevelName]) : WasmObject
+  (compile-main-stub->wasm-object* (main-stub-closure main-closure-name)))
+
+;; Compiles the WASI preview1 runtime and `_start` stub calling `main-func-name` directly.
+(define (compile-main-stub->wasm-object/direct-func [main-func-name : TopLevelName]) : WasmObject
+  (compile-main-stub->wasm-object* (main-stub-direct-func main-func-name)))
+
+;; Compiles a list of intermediate modules to per-module objects and links them with a direct main stub.
 (define (compile-intermediate-modules->wasm-bytes
           [mods : (List i:Module)]
           [main-mod : ModName]
           [main-name : Bytes]) : Bytes
-  (module->binary-bytes
-    (compile-intermediate-modules->wasm mods main-mod main-name)))
+  (match-define mod-objs (map compile-module->wasm-object mods))
+  (match-define stub-obj
+    (compile-main-stub->wasm-object/direct-func (top-level-name main-mod main-name)))
+  (case (link-wasm-objects (append mod-objs (varargs list stub-obj)))
+    [(left err) (panic err)]
+    [(right bs) bs]))
 
-(define (compile-intermediate-modules->wasm
-          [mods : (List i:Module)]
-          [main-mod : ModName]
-          [main-name : Bytes]) : Module
-  (compile-intermediate-modules->wasm/top-level
-    mods
-    (top-level-name main-mod main-name)))
-
-(define (compile-intermediate-modules->wasm/top-level
-          [mods : (List i:Module)]
-          [main-top-level : TopLevelName]) : Module
-  (compile-intermediate-parts->wasm
-    (append* (map module-constants mods))
-    (append* (map module-definitions mods))
-    main-top-level))
-
+;; Compiles serialized intermediate objects to per-module Wasm objects and links them with a direct main stub.
 (define (compile-intermediate-objects->wasm-bytes
           [objs : (List IntermediateObject)]
           [main-mod : ModName]
           [main-name : Bytes]) : Bytes
-  (module->binary-bytes
-    (compile-intermediate-parts->wasm
-      (append* (map intermediate-object-constants objs))
-      (append* (map intermediate-object-definitions objs))
-      (top-level-name main-mod main-name))))
+  (match-define mod-objs
+    (map (lambda ([o : IntermediateObject]) : WasmObject
+           (compile-parts->wasm-object
+             (intermediate-object-constants o)
+             (intermediate-object-definitions o)))
+         objs))
+  (match-define stub-obj
+    (compile-main-stub->wasm-object/direct-func (top-level-name main-mod main-name)))
+  (case (link-wasm-objects (append mod-objs (varargs list stub-obj)))
+    [(left err) (panic err)]
+    [(right bs) bs]))
+
+(define (require-func-ref [mref : (Maybe FuncRef)] [label : Bytes]) : FuncRef
+  (case mref
+    [(just ref) ref]
+    [(nothing)
+     (panic (bytes-append (varargs list #"Missing runtime helper in CompileEnv: " label)))]))
 
 (define (format-top-level-name [name : TopLevelName]) : Bytes
   (case name
@@ -122,496 +175,683 @@
     [(trivial-variant-constant name _ _) name]
     [(closure-constant name _) name]))
 
-(define (build-func-dict
+(define (collect-defined-func-set
           [funcs : (List i:FunctionDefinition)]
-          [prim-set : (Set TopLevelName)]
-          [acc : (Dict TopLevelName i:FunctionDefinition)]) : (Dict TopLevelName i:FunctionDefinition)
+          [forbidden : (Set TopLevelName)]
+          [acc : (Set TopLevelName)]) : (Set TopLevelName)
   (case funcs
     [(empty) acc]
     [(cons f rest)
      (match-define (function-definition name _ _ _ _ _) f)
-     (if (set-member? prim-set name)
+     (if (set-member? forbidden name)
          (panic (bytes-append (varargs list #"Duplicate prim/function definition: "
                                        (format-top-level-name name))))
-         (case (dict-ref acc name)
-           [(just _)
-            (panic (bytes-append (varargs list #"Duplicate function definition: "
-                                          (format-top-level-name name))))]
-           [(nothing)
-            (build-func-dict rest prim-set (dict-set acc name f))]))]))
+         (if (set-member? acc name)
+             (panic (bytes-append (varargs list #"Duplicate function definition: "
+                                           (format-top-level-name name))))
+             (collect-defined-func-set rest forbidden (set-add acc name))))]))
 
-(define (build-const-dict
+(define (collect-defined-const-set
           [consts : (List i:ConstantDefinition)]
-          [acc : (Dict TopLevelName i:ConstantDefinition)]) : (Dict TopLevelName i:ConstantDefinition)
+          [acc : (Set TopLevelName)]) : (Set TopLevelName)
   (case consts
     [(empty) acc]
     [(cons c rest)
      (match-define name (constant-def-name c))
-     (case (dict-ref acc name)
-       [(just _)
-        (panic (bytes-append (varargs list #"Duplicate constant definition: "
-                                      (format-top-level-name name))))]
-       [(nothing)
-        (build-const-dict rest (dict-set acc name c))])]))
+     (if (set-member? acc name)
+         (panic (bytes-append (varargs list #"Duplicate constant definition: "
+                                       (format-top-level-name name))))
+         (collect-defined-const-set rest (set-add acc name)))]))
 
-(define (mark-func-ref [name : TopLevelName] [prim-set : (Set TopLevelName)] [rs : ReachableState])
-  : ReachableState
-  (if (set-member? prim-set name)
+(define (scan-bump-arity [rs : RefScan] [arity : Int]) : RefScan
+  (case rs
+    [(ref-scan ma na nbe ef refs ec recs)
+     (ref-scan (if (> arity ma) arity ma) na nbe ef refs ec recs)]))
+
+(define (scan-mark-alloc [rs : RefScan]) : RefScan
+  (case rs
+    [(ref-scan ma _na nbe ef refs ec recs)
+     (ref-scan ma #t nbe ef refs ec recs)]))
+
+(define (scan-mark-bytes-eq [rs : RefScan]) : RefScan
+  (case rs
+    [(ref-scan ma na _nbe ef refs ec recs)
+     (ref-scan ma na #t ef refs ec recs)]))
+
+(define (scan-add-func-ref
+          [name : TopLevelName]
+          [m-arity : (Maybe LiftedInt)]
+          [def-funcs : (Set TopLevelName)]
+          [rs : RefScan]) : RefScan
+  (if (set-member? def-funcs name)
       rs
       (case rs
-        [(reachable-state funcs consts fwork cwork)
-         (if (set-member? funcs name)
+        [(ref-scan ma na nbe ef refs ec recs)
+         (case (dict-ref ef name)
+           [(nothing)
+            (ref-scan ma na nbe (dict-set ef name m-arity) (cons name refs) ec recs)]
+           [(just (nothing))
+            (case m-arity
+              [(nothing) rs]
+              [(just _) (ref-scan ma na nbe (dict-set ef name m-arity) refs ec recs)])]
+           [(just (just (lifted-int prev)))
+            (case m-arity
+              [(nothing) rs]
+              [(just (lifted-int a))
+               (if (= prev a)
+                   rs
+                   (panic (bytes-append
+                            (varargs list
+                              #"Conflicting arities for external function: "
+                              (format-top-level-name name)))))])])])))
+
+(define (scan-add-const-ref
+          [name : TopLevelName]
+          [def-consts : (Set TopLevelName)]
+          [rs : RefScan]) : RefScan
+  (if (set-member? def-consts name)
+      rs
+      (case rs
+        [(ref-scan ma na nbe ef refs ec recs)
+         (if (set-member? ec name)
              rs
-             (reachable-state (set-add funcs name) consts (cons name fwork) cwork))])))
+             (ref-scan ma na nbe ef refs (set-add ec name) (cons name recs)))])))
 
-(define (mark-const-ref [name : TopLevelName] [rs : ReachableState]) : ReachableState
-  (case rs
-    [(reachable-state funcs consts fwork cwork)
-     (if (set-member? consts name)
-         rs
-         (reachable-state funcs (set-add consts name) fwork (cons name cwork)))]))
+(define (scan-constants
+          [consts : (List i:ConstantDefinition)]
+          [def-funcs : (Set TopLevelName)]
+          [def-consts : (Set TopLevelName)]
+          [rs : RefScan]) : RefScan
+  (case consts
+    [(empty) rs]
+    [(cons c rest)
+     (match-define rs2
+       (case c
+         [(bytes-constant _ _)
+          (scan-add-const-ref (bytes-variant-descriptor-name) def-consts rs)]
+         [(variant-descriptor-constant _ vname-name _ _)
+          (scan-add-const-ref vname-name def-consts rs)]
+         [(trivial-variant-constant _ desc-name _)
+          (scan-add-const-ref desc-name def-consts rs)]
+         [(closure-constant _ fun-name)
+          (scan-add-func-ref
+            fun-name
+            (nothing)
+            def-funcs
+            (scan-add-const-ref (trivial-closure-variant-descriptor-name) def-consts rs))]))
+     (scan-constants rest def-funcs def-consts rs2)]))
 
-(define (collect-expr-list-refs
+(define (scan-functions
+          [funcs : (List i:FunctionDefinition)]
+          [def-funcs : (Set TopLevelName)]
+          [def-consts : (Set TopLevelName)]
+          [rs : RefScan]) : RefScan
+  (case funcs
+    [(empty) rs]
+    [(cons (function-definition _ _ args _ _ body) rest)
+     (match-define rs1 (scan-bump-arity rs (length args)))
+     (match-define rs2 (scan-expr body def-funcs def-consts rs1))
+     (scan-functions rest def-funcs def-consts rs2)]))
+
+(define (scan-exprs
           [es : (List Expression)]
-          [prim-set : (Set TopLevelName)]
-          [rs : ReachableState]) : ReachableState
+          [def-funcs : (Set TopLevelName)]
+          [def-consts : (Set TopLevelName)]
+          [rs : RefScan]) : RefScan
   (case es
     [(empty) rs]
     [(cons e rest)
-     (collect-expr-list-refs rest prim-set (collect-expr-refs e prim-set rs))]))
+     (scan-exprs rest def-funcs def-consts (scan-expr e def-funcs def-consts rs))]))
 
-(define (collect-variant-clause-refs
+(define (scan-variant-clauses
           [clauses : (List VariantCaseClause)]
-          [prim-set : (Set TopLevelName)]
-          [rs : ReachableState]) : ReachableState
+          [def-funcs : (Set TopLevelName)]
+          [def-consts : (Set TopLevelName)]
+          [rs : RefScan]) : RefScan
   (case clauses
     [(empty) rs]
     [(cons (variant-case-clause _ _ body) rest)
-     (collect-variant-clause-refs rest prim-set (collect-expr-refs body prim-set rs))]))
+     (scan-variant-clauses rest def-funcs def-consts (scan-expr body def-funcs def-consts rs))]))
 
-(define (collect-expr-refs
+(define (scan-expr
           [e : Expression]
-          [prim-set : (Set TopLevelName)]
-          [rs : ReachableState]) : ReachableState
+          [def-funcs : (Set TopLevelName)]
+          [def-consts : (Set TopLevelName)]
+          [rs : RefScan]) : RefScan
   (case e
     [(int-literal _) rs]
     [(boolean-literal _) rs]
     [(local-var-expr _) rs]
-    [(global-var-expr name) (mark-const-ref name rs)]
-    [(if-expr c t el)
-     (collect-expr-refs el prim-set
-       (collect-expr-refs t prim-set
-         (collect-expr-refs c prim-set rs)))]
-    [(begin-expr exprs last-e)
-     (collect-expr-refs last-e prim-set (collect-expr-list-refs exprs prim-set rs))]
+    [(global-var-expr name)
+     (scan-add-const-ref name def-consts rs)]
+    [(if-expr c t f)
+     (scan-expr f def-funcs def-consts
+       (scan-expr t def-funcs def-consts
+         (scan-expr c def-funcs def-consts rs)))]
+    [(begin-expr es last-e)
+     (scan-expr last-e def-funcs def-consts
+       (scan-exprs es def-funcs def-consts rs))]
     [(let-expr _ expr body)
-     (collect-expr-refs body prim-set (collect-expr-refs expr prim-set rs))]
+     (scan-expr body def-funcs def-consts
+       (scan-expr expr def-funcs def-consts rs))]
     [(join-point-expr _ expr body)
-     (collect-expr-refs body prim-set (collect-expr-refs expr prim-set rs))]
+     (scan-expr body def-funcs def-consts
+       (scan-expr expr def-funcs def-consts rs))]
     [(join-expr _) rs]
     [(create-closure-expr fun-name args)
-     (collect-expr-list-refs args prim-set (mark-func-ref fun-name prim-set rs))]
+     (match-define rs1
+       (scan-mark-alloc
+         (scan-add-const-ref
+           (trivial-closure-variant-descriptor-name)
+           def-consts
+           (scan-add-func-ref fun-name (nothing) def-funcs rs))))
+     (scan-exprs args def-funcs def-consts rs1)]
     [(call-function-expr _ fun-name args)
-     (collect-expr-list-refs args prim-set (mark-func-ref fun-name prim-set rs))]
+     (match-define arity (length args))
+     (match-define rs1
+       (scan-bump-arity
+         (scan-add-func-ref fun-name (just (lifted-int arity)) def-funcs rs)
+         arity))
+     (scan-exprs args def-funcs def-consts rs1)]
     [(call-closure-expr _ op args)
-     (collect-expr-list-refs args prim-set (collect-expr-refs op prim-set rs))]
+     (match-define rs1 (scan-bump-arity rs (length args)))
+     (scan-exprs args def-funcs def-consts
+       (scan-expr op def-funcs def-consts rs1))]
     [(make-variant-expr (variant-construction-info _ desc-name _) fields)
-     (collect-expr-list-refs fields prim-set (mark-const-ref desc-name rs))]
+     (match-define rs1
+       (scan-mark-alloc (scan-add-const-ref desc-name def-consts rs)))
+     (scan-exprs fields def-funcs def-consts rs1)]
     [(variant-field-ref-expr expr _ _)
-     (collect-expr-refs expr prim-set rs)]
-    [(variant-case-expr expr clauses default-clause)
-     (match-define rs1 (collect-variant-clause-refs clauses prim-set (collect-expr-refs expr prim-set rs)))
-     (case default-clause
+     (scan-expr expr def-funcs def-consts rs)]
+    [(variant-case-expr expr clauses def-clause)
+     (match-define rs1
+       (scan-variant-clauses clauses def-funcs def-consts
+         (scan-expr expr def-funcs def-consts rs)))
+     (case def-clause
        [(nothing) rs1]
-       [(just (default-case-clause d)) (collect-expr-refs d prim-set rs1)])]
+       [(just (default-case-clause d))
+        (scan-expr d def-funcs def-consts rs1)])]
     [(int-case-expr expr (int-case-clause _ body) (default-case-clause d))
-     (collect-expr-refs d prim-set
-       (collect-expr-refs body prim-set
-         (collect-expr-refs expr prim-set rs)))]
-    [(bytes-case-expr expr (bytes-case-clause cname body) (default-case-clause d))
-     (collect-expr-refs d prim-set
-       (collect-expr-refs body prim-set
-         (mark-const-ref cname
-           (collect-expr-refs expr prim-set rs))))]
-    [(bytes-length-expr b) (collect-expr-refs b prim-set rs)]
+     (scan-expr d def-funcs def-consts
+       (scan-expr body def-funcs def-consts
+         (scan-expr expr def-funcs def-consts rs)))]
+    [(bytes-case-expr expr (bytes-case-clause const-name body) (default-case-clause d))
+     (match-define rs1
+       (scan-mark-bytes-eq (scan-add-const-ref const-name def-consts rs)))
+     (scan-expr d def-funcs def-consts
+       (scan-expr body def-funcs def-consts
+         (scan-expr expr def-funcs def-consts rs1)))]
+    [(bytes-length-expr b)
+     (scan-expr b def-funcs def-consts rs)]
     [(bytes-ref-expr b off)
-     (collect-expr-refs off prim-set (collect-expr-refs b prim-set rs))]
+     (scan-expr off def-funcs def-consts (scan-expr b def-funcs def-consts rs))]
     [(bytes-set!-expr b off val)
-     (collect-expr-refs val prim-set
-       (collect-expr-refs off prim-set
-         (collect-expr-refs b prim-set rs)))]
+     (scan-expr val def-funcs def-consts
+       (scan-expr off def-funcs def-consts (scan-expr b def-funcs def-consts rs)))]
     [(prim-numeric-bin-op _ l r)
-     (collect-expr-refs r prim-set (collect-expr-refs l prim-set rs))]
+     (scan-expr r def-funcs def-consts (scan-expr l def-funcs def-consts rs))]
     [(prim-comparison-bin-op _ l r)
-     (collect-expr-refs r prim-set (collect-expr-refs l prim-set rs))]
+     (scan-expr r def-funcs def-consts (scan-expr l def-funcs def-consts rs))]
     [(prim-logical-bin-op _ l r)
-     (collect-expr-refs r prim-set (collect-expr-refs l prim-set rs))]
-    [(prim-logical-unary-op _ expr) (collect-expr-refs expr prim-set rs)]
-    [(no-op-cast-op _ _ v) (collect-expr-refs v prim-set rs)]
+     (scan-expr r def-funcs def-consts (scan-expr l def-funcs def-consts rs))]
+    [(prim-logical-unary-op _ expr)
+     (scan-expr expr def-funcs def-consts rs)]
+    [(no-op-cast-op _ _ v)
+     (scan-expr v def-funcs def-consts rs)]
     [(halt-expr) rs]))
 
-(define (propagate-reachability
-          [func-dict : (Dict TopLevelName i:FunctionDefinition)]
-          [const-dict : (Dict TopLevelName i:ConstantDefinition)]
-          [prim-set : (Set TopLevelName)]
-          [rs : ReachableState]) : ReachableState
-  (case rs
-    [(reachable-state funcs consts (cons fname frest) cwork)
-     (match-define rs1 (reachable-state funcs consts frest cwork))
-     (case (dict-ref func-dict fname)
-       [(nothing) (propagate-reachability func-dict const-dict prim-set rs1)]
-       [(just (function-definition _ _ _ _ _ body))
-        (propagate-reachability func-dict const-dict prim-set
-          (collect-expr-refs body prim-set rs1))])]
-    [(reachable-state funcs consts (empty) (cons cname crest))
-     (match-define rs1 (reachable-state funcs consts (empty) crest))
-     (case (dict-ref const-dict cname)
-       [(nothing) (propagate-reachability func-dict const-dict prim-set rs1)]
-       [(just cdef)
-        (match-define next-rs
-          (case cdef
-            [(bytes-constant _ _) rs1]
-            [(variant-descriptor-constant _ vname-const _ _)
-             (mark-const-ref vname-const rs1)]
-            [(trivial-variant-constant _ desc-name _)
-             (mark-const-ref desc-name rs1)]
-            [(closure-constant _ fun-name)
-             (mark-func-ref fun-name prim-set rs1)]))
-        (propagate-reachability func-dict const-dict prim-set next-rs)])]
-    [(reachable-state _ _ (empty) (empty)) rs]))
+(define (emit-ext-func-imports
+          [names : (List TopLevelName)]
+          [arities : (Dict TopLevelName (Maybe LiftedInt))]
+          [st : ImportEmitState]) : ImportEmitState
+  (case names
+    [(empty) st]
+    [(cons name rest)
+     (match-define arity : Int
+       (case (dict-ref arities name)
+         [(just (just (lifted-int a))) a]
+         [_
+          (panic/int
+            (bytes-append
+              (varargs list
+                #"Unknown arity for external function referenced only by closure: "
+                (format-top-level-name name))))]))
+     (match-define mangled (mangle-top-level-name name))
+     (match-define (import-emit-state rimps rsyms fidxs fsyms nf ns) st)
+     (match-define next-st
+       (import-emit-state
+         (cons (import #"env" mangled (function-import (type-idx-for-yaspl-arity arity))) rimps)
+         (cons (wasm-func-symbol (wasm-sym-undefined) nf mangled) rsyms)
+         (dict-set fidxs name (lifted-int nf))
+         (dict-set fsyms name (lifted-int ns))
+         (+ nf 1)
+         (+ ns 1)))
+     (emit-ext-func-imports rest arities next-st)]))
 
-(define (compile-intermediate-parts->wasm
-          [consts : (List i:ConstantDefinition)]
+(define (emit-defined-func-syms
           [funcs : (List i:FunctionDefinition)]
-          [main-top-level : TopLevelName]) : Module
-  (match-define prim-mod (prim-intermediate-module))
-  (match-define raw-consts
-    (append (wasm-runtime-constants)
-            (append (module-constants prim-mod) consts)))
-  (match-define raw-user-funcs
-    (append (module-definitions prim-mod) funcs))
-  (match-define prim-specs (wasm-runtime-prim-specs))
+          [st : ImportEmitState]) : ImportEmitState
+  (case funcs
+    [(empty) st]
+    [(cons (function-definition name _ _ _ _ _) rest)
+     (match-define mangled (mangle-top-level-name name))
+     (match-define (import-emit-state rimps rsyms fidxs fsyms nf ns) st)
+     (match-define next-st
+       (import-emit-state
+         rimps
+         (cons (wasm-func-symbol (wasm-sym-binding-global) nf mangled) rsyms)
+         (dict-set fidxs name (lifted-int nf))
+         (dict-set fsyms name (lifted-int ns))
+         (+ nf 1)
+         (+ ns 1)))
+     (emit-defined-func-syms rest next-st)]))
 
-  (match-define prim-set
-    (set-add-all
-      (make-set top-level-name-cmp)
-      (map prim-function-spec-name prim-specs)))
-  (match-define func-dict
-    (build-func-dict raw-user-funcs prim-set (make-dict top-level-name-cmp)))
-  (match-define const-dict
-    (build-const-dict raw-consts (make-dict top-level-name-cmp)))
+(define (emit-ext-const-syms
+          [names : (List TopLevelName)]
+          [sym-idx : Int]
+          [csyms : (Dict TopLevelName LiftedInt)]
+          [rev-syms : (List WasmSymbol)])
+  : (Tuple3 (Dict TopLevelName LiftedInt) (List WasmSymbol) LiftedInt)
+  (case names
+    [(empty) (tuple3 csyms rev-syms (lifted-int sym-idx))]
+    [(cons name rest)
+     (match-define mangled (mangle-top-level-name name))
+     (emit-ext-const-syms
+       rest
+       (+ sym-idx 1)
+       (dict-set csyms name (lifted-int sym-idx))
+       (cons (wasm-data-symbol (wasm-sym-undefined) mangled (nothing)) rev-syms))]))
 
-  (match-define main-closure-name
-    (case main-top-level
-      [(top-level-name m l)
-       (top-level-name m (bytes-append (varargs list l #"_closure")))]))
+(define (constant-byte-size [c : i:ConstantDefinition]) : Int
+  (case c
+    [(bytes-constant _ val) (+ 16 (bytes-length val))]
+    [(variant-descriptor-constant _ _ _ _) 24]
+    [(trivial-variant-constant _ _ _) 8]
+    [(closure-constant _ _) 16]))
 
-  (match-define init-rs
-    (reachable-state
-      (make-set top-level-name-cmp)
-      (make-set top-level-name-cmp)
-      (empty)
-      (empty)))
-  (match-define init-rs
-    (mark-func-ref main-top-level prim-set init-rs))
-  (match-define init-rs
-    (mark-const-ref (bytes-variant-descriptor-name) init-rs))
-  (match-define init-rs
-    (mark-const-ref (trivial-closure-variant-descriptor-name) init-rs))
-  (match-define init-rs
-    (case (dict-ref const-dict main-closure-name)
-      [(just _) (mark-const-ref main-closure-name init-rs)]
-      [(nothing) init-rs]))
+(define (emit-defined-const-syms
+          [consts : (List i:ConstantDefinition)]
+          [seg-idx : Int]
+          [sym-idx : Int]
+          [csyms : (Dict TopLevelName LiftedInt)]
+          [rev-syms : (List WasmSymbol)])
+  : (Tuple2 (Dict TopLevelName LiftedInt) (List WasmSymbol))
+  (case consts
+    [(empty) (tuple2 csyms rev-syms)]
+    [(cons c rest)
+     (match-define name (constant-def-name c))
+     (match-define mangled (mangle-top-level-name name))
+     (match-define seg-size (constant-byte-size c))
+     (emit-defined-const-syms
+       rest
+       (+ seg-idx 1)
+       (+ sym-idx 1)
+       (dict-set csyms name (lifted-int sym-idx))
+       (cons
+         (wasm-data-symbol
+           (wasm-sym-binding-global)
+           mangled
+           (just (wasm-data-symbol-def seg-idx 0 seg-size)))
+         rev-syms))]))
 
-  (match-define (reachable-state live-func-set live-const-set _ _)
-    (propagate-reachability func-dict const-dict prim-set init-rs))
+(define (build-constant-segment
+          [c : i:ConstantDefinition]
+          [const-syms : (Dict TopLevelName LiftedInt)]
+          [func-syms : (Dict TopLevelName LiftedInt)]) : WasmObjectDataSegment
+  (case c
+    [(bytes-constant name val)
+     (match-define mangled (mangle-top-level-name name))
+     (match-define desc-sym (lookup-top-level-int const-syms #"constant" (bytes-variant-descriptor-name)))
+     (match-define data
+       (bytes-append
+         (varargs list (make-bytes 8) (bytes/i64-le (bytes-length val)) val)))
+     (wasm-object-data-segment
+       (bytes-append (varargs list #".rodata." mangled))
+       3
+       0
+       data
+       (varargs list (wasm-relocation (r-wasm-memory-addr-i64) 0 desc-sym 0)))]
+    [(variant-descriptor-constant name vname-name star-count i64-count)
+     (match-define mangled (mangle-top-level-name name))
+     (match-define vname-sym (lookup-top-level-int const-syms #"constant" vname-name))
+     (match-define data
+       (bytes-append
+         (varargs list (make-bytes 8) (bytes/i64-le star-count) (bytes/i64-le i64-count))))
+     (wasm-object-data-segment
+       (bytes-append (varargs list #".rodata." mangled))
+       8
+       0
+       data
+       (varargs list (wasm-relocation (r-wasm-memory-addr-i64) 0 vname-sym 0)))]
+    [(trivial-variant-constant name desc-name tag)
+     (match-define mangled (mangle-top-level-name name))
+     (match-define desc-sym (lookup-top-level-int const-syms #"constant" desc-name))
+     (wasm-object-data-segment
+       (bytes-append (varargs list #".rodata." mangled))
+       3
+       0
+       (make-bytes 8)
+       (varargs list (wasm-relocation (r-wasm-memory-addr-i64) 0 desc-sym (u8->s64 tag))))]
+    [(closure-constant name fun-name)
+     (match-define mangled (mangle-top-level-name name))
+     (match-define desc-sym
+       (lookup-top-level-int const-syms #"constant" (trivial-closure-variant-descriptor-name)))
+     (match-define fn-sym (lookup-top-level-int func-syms #"table function" fun-name))
+     (wasm-object-data-segment
+       (bytes-append (varargs list #".rodata." mangled))
+       3
+       0
+       (make-bytes 16)
+       (varargs list
+         (wasm-relocation (r-wasm-memory-addr-i64) 0 desc-sym 0)
+         (wasm-relocation (r-wasm-table-index-i64) 8 fn-sym 0)))]))
 
-  (match-define all-consts
-    (filter
-      (lambda ([c : i:ConstantDefinition]) : Boolean
-        (set-member? live-const-set (constant-def-name c)))
-      raw-consts))
-  (match-define all-user-funcs
-    (filter
-      (lambda ([f : i:FunctionDefinition]) : Boolean
-        (case f [(function-definition name _ _ _ _ _) (set-member? live-func-set name)]))
-      raw-user-funcs))
+(define (build-types-for-max-arity [max-arity : Int]) : (List Type)
+  (append
+    (wasm-runtime-fixed-types)
+    (build-list (+ max-arity 1)
+      (lambda ([n : Int]) : Type
+        (function-type
+          (build-list (+ n 1) (lambda ([_ : Int]) : ValueType (i64)))
+          (varargs list (i64)))))))
 
-  ;; 1. Static data layout starting at (static-data-start)
-  (match-define (const-layout const-addrs heap-start)
-    (layout-constants all-consts))
+(define (compile-parts->wasm-object
+          [consts : (List i:ConstantDefinition)]
+          [funcs : (List i:FunctionDefinition)]) : WasmObject
+  (match-define def-funcs
+    (collect-defined-func-set funcs (ann (Set TopLevelName) (make-set top-level-name-cmp))
+                              (make-set top-level-name-cmp)))
+  (match-define def-consts
+    (collect-defined-const-set consts (make-set top-level-name-cmp)))
 
-  ;; 2. Assign function and indirect-call table indices starting at (first-prim-func-idx)
-  (match-define (tuple3 func-indices table-indices (lifted-int num-table-funcs))
-    (assign-func-and-table-indices prim-specs all-user-funcs (first-prim-func-idx)))
+  ;; Start max-arity at 1 so YASPL closure types for __yaspl_alloc (arity 0) and
+  ;; __yaspl_bytes_eq (arity 1) are always emitted in the object's type section.
+  (match-define init-scan
+    (ref-scan
+      1
+      #f
+      #f
+      (ann (Dict TopLevelName (Maybe LiftedInt)) (make-dict top-level-name-cmp))
+      (ann (List TopLevelName) (empty))
+      (ann (Set TopLevelName) (make-set top-level-name-cmp))
+      (ann (List TopLevelName) (empty))))
+  (match-define scan1 (scan-constants consts def-funcs def-consts init-scan))
+  (match-define scan2 (scan-functions funcs def-funcs def-consts scan1))
+  (match-define (ref-scan max-arity needs-alloc needs-bytes-eq ext-funcs rev-ext-funcs _ rev-ext-consts)
+    scan2)
 
-  ;; 3. Build type table: fixed WASI/_start types + (i64)^(n+1) -> (i64) for n = 0..max-arity.
-  ;;    Keep floor >= 4 so alloc (arity 0), bytes_eq (arity 1), and 4-arg main always exist.
-  (match-define max-arity
-    (max-list
-      (append
-        (map (lambda ([s : PrimFunctionSpec]) : LiftedInt
-               (lifted-int (prim-function-spec-arity s)))
-             prim-specs)
-        (append
-          (map (lambda ([f : i:FunctionDefinition]) : LiftedInt
-                 (case f [(function-definition _ _ args _ _ _) (lifted-int (length args))]))
-               all-user-funcs)
-          (map (lambda ([f : i:FunctionDefinition]) : LiftedInt
-                 (case f [(function-definition _ _ _ _ _ body)
-                          (lifted-int (max-call-closure-arity-expr body))]))
-               all-user-funcs)))
-      4))
-  (match-define types
-    (append
-      (wasm-runtime-fixed-types)
-      (build-list (+ max-arity 1)
-        (lambda ([n : Int]) : Type
-          (function-type (build-list (+ n 1) (lambda ([_ : Int]) : ValueType (i64)))
-                         (varargs list (i64)))))))
+  (match-define base-imports : (List Import)
+    (varargs list
+      (import #"env" #"__indirect_function_table" (table-import (funcref-reftype) (limits-min 0)))
+      (import #"env" #"__linear_memory" (memory-import (limits-min 0)))))
 
-  ;; 4. Second pass for constants that need table indices (closure-constant)
-  (match-define patched-static-bytes
-    (emit-constants-bytes all-consts const-addrs table-indices))
+  (match-define st0
+    (import-emit-state
+      base-imports
+      (ann (List WasmSymbol) (empty))
+      (ann (Dict TopLevelName LiftedInt) (make-dict top-level-name-cmp))
+      (ann (Dict TopLevelName LiftedInt) (make-dict top-level-name-cmp))
+      0
+      0))
 
-  (match-define bytes-desc-addr
-    (lookup-top-level-int const-addrs #"constant" (bytes-variant-descriptor-name)))
-  (match-define trivial-closure-desc-addr
-    (lookup-top-level-int const-addrs #"constant" (trivial-closure-variant-descriptor-name)))
-  (match-define main-func-idx
-    (lookup-top-level-int func-indices #"function" main-top-level))
-  (match-define make-bytes-func-idx
-    (lookup-top-level-int func-indices #"function" (prim-name #"make_bytes")))
-  (match-define main-closure-addr
-    (case (dict-ref const-addrs main-closure-name)
-      [(just (lifted-int addr)) addr]
-      [(nothing) 0]))
+  (match-define (tuple2 alloc-ref st1) : (Tuple2 (Maybe FuncRef) ImportEmitState)
+    (if needs-alloc
+        (case st0
+          [(import-emit-state rimps rsyms fidxs fsyms nf ns)
+           (match-define aname (wasm-runtime-alloc-symbol-name))
+           (tuple2
+             (just (func-ref nf ns))
+             (import-emit-state
+               (cons (import #"env" aname (function-import (type-idx-for-yaspl-arity 0))) rimps)
+               (cons (wasm-func-symbol (wasm-sym-undefined) nf aname) rsyms)
+               fidxs fsyms (+ nf 1) (+ ns 1)))])
+        (tuple2 (nothing) st0)))
 
-  (match-define rt-ctx
-    (runtime-build-context
-      bytes-desc-addr
-      main-func-idx
-      main-closure-addr
-      make-bytes-func-idx))
+  (match-define (tuple2 bytes-eq-ref st2) : (Tuple2 (Maybe FuncRef) ImportEmitState)
+    (if needs-bytes-eq
+        (case st1
+          [(import-emit-state rimps rsyms fidxs fsyms nf ns)
+           (match-define bname (wasm-runtime-bytes-eq-symbol-name))
+           (tuple2
+             (just (func-ref nf ns))
+             (import-emit-state
+               (cons (import #"env" bname (function-import (type-idx-for-yaspl-arity 1))) rimps)
+               (cons (wasm-func-symbol (wasm-sym-undefined) nf bname) rsyms)
+               fidxs fsyms (+ nf 1) (+ ns 1)))])
+        (tuple2 (nothing) st1)))
 
-  (match-define rt-funcs (wasm-runtime-functions rt-ctx))
+  (match-define st3
+    (emit-ext-func-imports (reverse rev-ext-funcs) ext-funcs st2))
+  (match-define st4 (emit-defined-func-syms funcs st3))
+  (match-define (import-emit-state rev-imports rev-syms func-indices func-syms _nf next-sym) st4)
+
+  (match-define (tuple3 csyms1 rev-syms1 (lifted-int next-sym1))
+    (emit-ext-const-syms
+      (reverse rev-ext-consts)
+      next-sym
+      (ann (Dict TopLevelName LiftedInt) (make-dict top-level-name-cmp))
+      rev-syms))
+  (match-define (tuple2 const-syms rev-syms2)
+    (emit-defined-const-syms consts 0 next-sym1 csyms1 rev-syms1))
+
   (match-define cenv
     (compile-env
-      const-addrs
+      const-syms
       func-indices
-      table-indices
-      trivial-closure-desc-addr))
-  (match-define user-funcs
-    (map (lambda ([f : i:FunctionDefinition]) : Function
-           (compile-function f cenv))
-         all-user-funcs))
+      func-syms
+      alloc-ref
+      bytes-eq-ref))
 
-  (match-define initial-pages
-    (let ([p (quotient (+ heap-start 65535) 65536)])
-      (if (< p 1) 1 p)))
+  (match-define obj-funcs
+    (map (lambda ([f : i:FunctionDefinition]) : WasmObjectFunction
+           (compile-function-object f cenv))
+         funcs))
+  (match-define obj-segs
+    (map (lambda ([c : i:ConstantDefinition]) : WasmObjectDataSegment
+           (build-constant-segment c const-syms func-syms))
+         consts))
 
-  (match-define table-elem-indices
-    (build-list num-table-funcs
-      (lambda ([i : Int]) : LiftedInt
-        (lifted-int (+ (first-prim-func-idx) i)))))
+  (wasm-object
+    (build-types-for-max-arity max-arity)
+    (reverse rev-imports)
+    obj-funcs
+    (ann (List Global) (empty))
+    obj-segs
+    (reverse rev-syms2)
+    (varargs list (wasm-target-feature (feature-used) #"tail-call"))))
 
-  (module
-    types
-    (wasm-runtime-imports)
-    (append rt-funcs user-funcs)
-    (varargs list
-      (table (funcref-reftype) (limits-min-max num-table-funcs num-table-funcs)))
-    (varargs list
-      (memory (limits-min initial-pages)))
-    (varargs list
-      (global (global-type #t (i64)) (varargs list (const-i64-inst heap-start))))
-    (varargs list
-      (export #"memory" (memory-export 0))
-      (export #"_start" (function-export (start-func-idx))))
-    (no-start)
-    (varargs list
-      (active-element 0 (varargs list (const-i32-inst 0)) table-elem-indices))
-    (if (= (bytes-length patched-static-bytes) 0)
-        (empty)
-        (varargs list
-          (active-data 0 (varargs list (const-i32-inst (static-data-start))) patched-static-bytes)))))
+(define (emit-wasi-import-syms
+          [imps : (List Import)]
+          [f-idx : Int]
+          [rev-syms : (List WasmSymbol)]) : (List WasmSymbol)
+  (case imps
+    [(empty) rev-syms]
+    [(cons (import _ name (function-import _)) rest)
+     (emit-wasi-import-syms
+       rest (+ f-idx 1)
+       (cons (wasm-func-symbol (wasm-sym-undefined) f-idx name) rev-syms))]
+    [(cons _ rest)
+     (emit-wasi-import-syms rest f-idx rev-syms)]))
 
-(define (max-list [xs : (List LiftedInt)] [acc : Int]) : Int
-  (case xs
-    [(empty) acc]
-    [(cons (lifted-int x) xs) (max-list xs (if (> x acc) x acc))]))
+(define (emit-prim-spec-func-syms
+          [specs : (List PrimFunctionSpec)]
+          [st : ImportEmitState]) : ImportEmitState
+  (case specs
+    [(empty) st]
+    [(cons spec rest)
+     (match-define name (prim-function-spec-name spec))
+     (match-define mangled (mangle-top-level-name name))
+     (match-define (import-emit-state rimps rsyms fidxs fsyms nf ns) st)
+     (match-define next-st
+       (import-emit-state
+         rimps
+         (cons (wasm-func-symbol (wasm-sym-binding-global) nf mangled) rsyms)
+         (dict-set fidxs name (lifted-int nf))
+         (dict-set fsyms name (lifted-int ns))
+         (+ nf 1)
+         (+ ns 1)))
+     (emit-prim-spec-func-syms rest next-st)]))
 
-(define (assign-func-and-table-indices
-          [prim-specs : (List PrimFunctionSpec)]
-          [user-funcs : (List i:FunctionDefinition)]
-          [start-idx : Int])
-  : (Tuple3 (Dict TopLevelName LiftedInt) (Dict TopLevelName LiftedInt) LiftedInt)
-  (match-define all-names
+(define (compile-main-stub->wasm-object* [target : MainStubTarget]) : WasmObject
+  (match-define prim-mod (prim-intermediate-module))
+  (match-define prim-mod-funcs (module-definitions prim-mod))
+  (match-define prim-mod-consts (module-constants prim-mod))
+  (match-define prim-specs (wasm-runtime-prim-specs))
+  (match-define rt-consts (wasm-runtime-constants))
+  (match-define all-consts (append rt-consts prim-mod-consts))
+
+  (match-define prim-spec-set
+    (foldl
+      (lambda ([s : PrimFunctionSpec] [acc : (Set TopLevelName)]) : (Set TopLevelName)
+        (set-add acc (prim-function-spec-name s)))
+      prim-specs
+      (ann (Set TopLevelName) (make-set top-level-name-cmp))))
+  (match-define def-prim-mod-funcs
+    (collect-defined-func-set prim-mod-funcs prim-spec-set (make-set top-level-name-cmp)))
+  (match-define def-funcs
+    (foldl
+      (lambda ([s : PrimFunctionSpec] [acc : (Set TopLevelName)]) : (Set TopLevelName)
+        (set-add acc (prim-function-spec-name s)))
+      prim-specs
+      def-prim-mod-funcs))
+  (match-define def-consts
+    (collect-defined-const-set all-consts (make-set top-level-name-cmp)))
+
+  ;; Start max-arity at 4 so the YASPL closure type for _start calling 4-arg main is always emitted.
+  (match-define init-scan
+    (ref-scan
+      4
+      #f
+      #f
+      (ann (Dict TopLevelName (Maybe LiftedInt)) (make-dict top-level-name-cmp))
+      (ann (List TopLevelName) (empty))
+      (ann (Set TopLevelName) (make-set top-level-name-cmp))
+      (ann (List TopLevelName) (empty))))
+  (match-define scan1 (scan-constants all-consts def-funcs def-consts init-scan))
+  (match-define scan2 (scan-functions prim-mod-funcs def-funcs def-consts scan1))
+  (match-define scan3
+    (foldl
+      (lambda ([s : PrimFunctionSpec] [rs : RefScan]) : RefScan
+        (scan-bump-arity rs (prim-function-spec-arity s)))
+      prim-specs
+      scan2))
+  (match-define scan4
+    (case target
+      [(main-stub-closure clos-name)
+       (scan-add-const-ref clos-name def-consts scan3)]
+      [(main-stub-direct-func fn-name)
+       (scan-add-func-ref fn-name (just (lifted-int 4)) def-funcs scan3)]))
+
+  (match-define (ref-scan max-arity _needs-alloc _needs-bytes-eq ext-funcs rev-ext-funcs _ rev-ext-consts)
+    scan4)
+
+  (match-define wasi-imps (wasm-runtime-imports))
+  (match-define num-wasi-imps (length wasi-imps))
+  (match-define base-imports : (List Import)
     (append
-      (map (lambda ([s : PrimFunctionSpec]) : TopLevelName (prim-function-spec-name s)) prim-specs)
-      (map (lambda ([f : i:FunctionDefinition]) : TopLevelName
-             (case f [(function-definition name _ _ _ _ _) name]))
-           user-funcs)))
-  (assign-indices-loop
-    all-names
-    start-idx
-    0
-    (make-dict top-level-name-cmp)
-    (make-dict top-level-name-cmp)))
+      (reverse wasi-imps)
+      (varargs list
+        (import #"env" #"__indirect_function_table" (table-import (funcref-reftype) (limits-min 0)))
+        (import #"env" #"__linear_memory" (memory-import (limits-min 0))))))
+  ;; WASI imports occupy indices 0..num-wasi-imps-1 and symbol indices 0..num-wasi-imps-1.
+  (match-define wasi-syms (emit-wasi-import-syms wasi-imps 0 (ann (List WasmSymbol) (empty))))
+  (match-define st0
+    (import-emit-state
+      base-imports
+      wasi-syms
+      (ann (Dict TopLevelName LiftedInt) (make-dict top-level-name-cmp))
+      (ann (Dict TopLevelName LiftedInt) (make-dict top-level-name-cmp))
+      num-wasi-imps
+      num-wasi-imps))
+  (match-define st1 (emit-ext-func-imports (reverse rev-ext-funcs) ext-funcs st0))
 
-(define (assign-indices-loop
-          [names : (List TopLevelName)]
-          [func-idx : Int]
-          [table-idx : Int]
-          [f-dict : (Dict TopLevelName LiftedInt)]
-          [t-dict : (Dict TopLevelName LiftedInt)])
-  : (Tuple3 (Dict TopLevelName LiftedInt) (Dict TopLevelName LiftedInt) LiftedInt)
-  (case names
-    [(empty) (tuple3 f-dict t-dict (lifted-int table-idx))]
-    [(cons name rest)
-     (assign-indices-loop
-       rest
-       (+ func-idx 1)
-       (+ table-idx 1)
-       (dict-set f-dict name (lifted-int func-idx))
-       (dict-set t-dict name (lifted-int table-idx)))]))
+  ;; Runtime defined functions: alloc, bytes_eq, _start
+  (match-define (import-emit-state rimps2 rsyms2 fidxs2 fsyms2 alloc-fidx alloc-sidx) st1)
+  (match-define bytes-eq-fidx (+ alloc-fidx 1))
+  (match-define bytes-eq-sidx (+ alloc-sidx 1))
+  (match-define start-fidx (+ alloc-fidx 2))
+  (match-define rsyms3
+    (cons
+      (wasm-func-symbol
+        (bitwise-ior (wasm-sym-exported) (wasm-sym-no-strip))
+        start-fidx
+        #"_start")
+      (cons
+        (wasm-func-symbol (wasm-sym-binding-global) bytes-eq-fidx (wasm-runtime-bytes-eq-symbol-name))
+        (cons
+          (wasm-func-symbol (wasm-sym-binding-global) alloc-fidx (wasm-runtime-alloc-symbol-name))
+          rsyms2))))
+  (match-define st2
+    (import-emit-state rimps2 rsyms3 fidxs2 fsyms2 (+ alloc-fidx 3) (+ alloc-sidx 3)))
+  (match-define st3 (emit-prim-spec-func-syms prim-specs st2))
+  (match-define st4 (emit-defined-func-syms prim-mod-funcs st3))
+  (match-define (import-emit-state rev-imports rev-syms4 func-indices func-syms _nf next-sym) st4)
 
-(define (align-up [n : Int] [align : Int]) : Int
-  (bitwise-and (+ n (- align 1)) (- 0 align)))
+  ;; Global 0: __yaspl_heap_ptr (i64 mut = 0, initialized from __heap_base in _start)
+  (match-define heap-ptr-sym-idx next-sym)
+  (match-define heap-base-sym-idx (+ next-sym 1))
+  (match-define rev-syms5
+    (cons
+      (wasm-data-symbol (wasm-sym-undefined) (wasm-runtime-heap-base-symbol-name) (nothing))
+      (cons
+        (wasm-global-symbol (wasm-sym-binding-global) 0 (wasm-runtime-heap-ptr-symbol-name))
+        rev-syms4)))
 
-(define (layout-constants [consts : (List i:ConstantDefinition)]) : ConstLayout
-  (match-define (tuple2 addrs (lifted-int end-offset))
-    (layout-constants-pass1 consts (static-data-start) (make-dict top-level-name-cmp)))
-  (match-define heap-start (align-up end-offset 8))
-  (const-layout addrs heap-start))
+  (match-define (tuple3 csyms1 rev-syms6 (lifted-int next-sym2))
+    (emit-ext-const-syms
+      (reverse rev-ext-consts)
+      (+ next-sym 2)
+      (ann (Dict TopLevelName LiftedInt) (make-dict top-level-name-cmp))
+      rev-syms5))
+  (match-define (tuple2 const-syms rev-syms7)
+    (emit-defined-const-syms all-consts 0 next-sym2 csyms1 rev-syms6))
 
-(define (layout-constants-pass1
-          [consts : (List i:ConstantDefinition)]
-          [offset : Int]
-          [addrs : (Dict TopLevelName LiftedInt)])
-  : (Tuple2 (Dict TopLevelName LiftedInt) LiftedInt)
-  (case consts
-    [(empty) (tuple2 addrs (lifted-int offset))]
-    [(cons c rest)
-     (case c
-       [(bytes-constant name val)
-        (let ([addr (align-up offset 8)])
-          (layout-constants-pass1
-            rest
-            (+ addr (+ 16 (bytes-length val)))
-            (dict-set addrs name (lifted-int addr))))]
-       [(variant-descriptor-constant name _ _ _)
-        (let ([addr (align-up offset 256)])
-          (layout-constants-pass1
-            rest
-            (+ addr 24)
-            (dict-set addrs name (lifted-int addr))))]
-       [(trivial-variant-constant name _ _)
-        (let ([addr (align-up offset 8)])
-          (layout-constants-pass1
-            rest
-            (+ addr 8)
-            (dict-set addrs name (lifted-int addr))))]
-       [(closure-constant name _)
-        (let ([addr (align-up offset 8)])
-          (layout-constants-pass1
-            rest
-            (+ addr 16)
-            (dict-set addrs name (lifted-int addr))))])]))
+  (match-define start-target
+    (case target
+      [(main-stub-closure clos-name)
+       (wasm-start-by-closure (lookup-top-level-int const-syms #"main closure" clos-name))]
+      [(main-stub-direct-func fn-name)
+       (wasm-start-by-func
+         (lookup-top-level-int func-syms #"main function" fn-name)
+         (lookup-top-level-int func-indices #"main function" fn-name))]))
 
-(define (emit-constants-bytes
-          [consts : (List i:ConstantDefinition)]
-          [addrs : (Dict TopLevelName LiftedInt)]
-          [table-indices : (Dict TopLevelName LiftedInt)]) : Bytes
-  (match-define bytes-desc-addr
-    (lookup-top-level-int addrs #"constant" (bytes-variant-descriptor-name)))
-  (match-define trivial-closure-desc-addr
-    (lookup-top-level-int addrs #"constant" (trivial-closure-variant-descriptor-name)))
-  (match-define jl
-    (emit-constants-loop
-      consts
-      (static-data-start)
-      addrs
-      table-indices
-      bytes-desc-addr
-      trivial-closure-desc-addr
-      (empty-jl)))
-  (bytes-append (jl->list jl)))
+  (match-define rt-env
+    (runtime-reloc-env
+      0 1 2 3 4 5
+      alloc-sidx
+      alloc-fidx
+      heap-ptr-sym-idx
+      heap-base-sym-idx
+      (lookup-top-level-int const-syms #"constant" (bytes-variant-descriptor-name))
+      (lookup-top-level-int func-syms #"prim function" (prim-name #"make_bytes"))
+      (lookup-top-level-int func-indices #"prim function" (prim-name #"make_bytes"))
+      start-target))
 
-(define (emit-constants-loop
-          [consts : (List i:ConstantDefinition)]
-          [offset : Int]
-          [addrs : (Dict TopLevelName LiftedInt)]
-          [table-indices : (Dict TopLevelName LiftedInt)]
-          [bytes-desc-addr : Int]
-          [trivial-closure-desc-addr : Int]
-          [acc : (JoinList Bytes)]) : (JoinList Bytes)
-  (case consts
-    [(empty) acc]
-    [(cons c rest)
-     (case c
-       [(bytes-constant name val)
-        (let ([addr (lookup-top-level-int addrs #"constant" name)])
-          (let ([pad (- addr offset)])
-            (let ([acc (if (> pad 0) (snoc-jl acc (make-bytes pad)) acc)])
-              (let ([acc
-                     (varargs append-jl*
-                       acc
-                       (single-jl (i64->le-bytes bytes-desc-addr))
-                       (single-jl (i64->le-bytes (bytes-length val)))
-                       (single-jl val))])
-                (emit-constants-loop
-                  rest (+ addr (+ 16 (bytes-length val)))
-                  addrs table-indices bytes-desc-addr trivial-closure-desc-addr acc)))))]
-       [(variant-descriptor-constant name variant-name-name star-count i64-count)
-        (let ([addr (lookup-top-level-int addrs #"constant" name)])
-          (let ([pad (- addr offset)])
-            (let ([acc (if (> pad 0) (snoc-jl acc (make-bytes pad)) acc)])
-              (let ([vname-addr (lookup-top-level-int addrs #"constant" variant-name-name)])
-                (let ([acc
-                       (varargs append-jl*
-                         acc
-                         (single-jl (i64->le-bytes vname-addr))
-                         (single-jl (i64->le-bytes star-count))
-                         (single-jl (i64->le-bytes i64-count)))])
-                  (emit-constants-loop
-                    rest (+ addr 24)
-                    addrs table-indices bytes-desc-addr trivial-closure-desc-addr acc))))))]
-       [(trivial-variant-constant name desc-name tag)
-        (let ([addr (lookup-top-level-int addrs #"constant" name)])
-          (let ([pad (- addr offset)])
-            (let ([acc (if (> pad 0) (snoc-jl acc (make-bytes pad)) acc)])
-              (let ([desc-addr (lookup-top-level-int addrs #"constant" desc-name)])
-                (let ([acc
-                       (snoc-jl acc (i64->le-bytes (+ desc-addr (u8->s64 tag))))])
-                  (emit-constants-loop
-                    rest (+ addr 8)
-                    addrs table-indices bytes-desc-addr trivial-closure-desc-addr acc))))))]
-       [(closure-constant name fun-name)
-        (let ([addr (lookup-top-level-int addrs #"constant" name)])
-          (let ([pad (- addr offset)])
-            (let ([acc (if (> pad 0) (snoc-jl acc (make-bytes pad)) acc)])
-              (let ([tidx (lookup-top-level-int table-indices #"table function" fun-name)])
-                (let ([acc
-                       (varargs append-jl*
-                         acc
-                         (single-jl (i64->le-bytes trivial-closure-desc-addr))
-                         (single-jl (i64->le-bytes tidx)))])
-                  (emit-constants-loop
-                    rest (+ addr 16)
-                    addrs table-indices bytes-desc-addr trivial-closure-desc-addr acc))))))])]))
+  (match-define rt-funcs (wasm-runtime-object-functions rt-env))
+  (match-define cenv
+    (compile-env
+      const-syms
+      func-indices
+      func-syms
+      (just (func-ref alloc-fidx alloc-sidx))
+      (just (func-ref bytes-eq-fidx bytes-eq-sidx))))
+  (match-define prim-obj-funcs
+    (map (lambda ([f : i:FunctionDefinition]) : WasmObjectFunction
+           (compile-function-object f cenv))
+         prim-mod-funcs))
+  (match-define obj-segs
+    (map (lambda ([c : i:ConstantDefinition]) : WasmObjectDataSegment
+           (build-constant-segment c const-syms func-syms))
+         all-consts))
 
-(define (i64->le-bytes [v : Int]) : Bytes
-  (bytes-append
-    (varargs list
-      (bytes/1 (u8 (bitwise-and v 255)))
-      (bytes/1 (u8 (bitwise-and (logical-shift-right v 8) 255)))
-      (bytes/1 (u8 (bitwise-and (logical-shift-right v 16) 255)))
-      (bytes/1 (u8 (bitwise-and (logical-shift-right v 24) 255)))
-      (bytes/1 (u8 (bitwise-and (logical-shift-right v 32) 255)))
-      (bytes/1 (u8 (bitwise-and (logical-shift-right v 40) 255)))
-      (bytes/1 (u8 (bitwise-and (logical-shift-right v 48) 255)))
-      (bytes/1 (u8 (bitwise-and (logical-shift-right v 56) 255))))))
+  (wasm-object
+    (build-types-for-max-arity max-arity)
+    (reverse rev-imports)
+    (append rt-funcs prim-obj-funcs)
+    (varargs list (global (global-type #t (i64)) (varargs list (const-i64-inst 0))))
+    obj-segs
+    (reverse rev-syms7)
+    (varargs list (wasm-target-feature (feature-used) #"tail-call"))))
 
 (define (lookup-top-level-int
           [dict : (Dict TopLevelName LiftedInt)]
@@ -620,11 +860,9 @@
   (case (dict-ref dict name)
     [(just (lifted-int v)) v]
     [(nothing)
-     (case name
-       [(top-level-name _ local)
-        (panic/int (bytes-append (varargs list #"Unknown " kind #": " local)))])]))
+     (panic/int (bytes-append (varargs list #"Unknown " kind #": " (format-top-level-name name))))]))
 
-(define (compile-function [f : i:FunctionDefinition] [cenv : CompileEnv]) : Function
+(define (compile-function-object [f : i:FunctionDefinition] [cenv : CompileEnv]) : WasmObjectFunction
   (match-define (function-definition _name _type args free-vars _next-var body) f)
   (match-define num-args (length args))
   (match-define closure-param-idx num-args)
@@ -645,10 +883,10 @@
     (compile-expr body lenv cenv st))
 
   (match-define num-locals (- final-next-local first-local))
-  (function
-    type-idx
-    (build-list num-locals (lambda ([_ : Int]) : ValueType (i64)))
-    (jl->list final-insts)))
+  (match-define locals (build-list num-locals (lambda ([_ : Int]) : ValueType (i64))))
+  (match-define (tuple2 encoded-body relocs)
+    (encode-function-body/relocs locals (jl->list final-insts)))
+  (wasm-object-function type-idx encoded-body relocs))
 
 (define (bind-indexed-vars
           [vars : (List Var)]
@@ -732,8 +970,8 @@
        [(nothing)
         (panic (bytes-append (varargs list #"Unbound local var: " (var->bytes v))))])]
     [(global-var-expr name)
-     (emit-inst st
-       (const-i64-inst (lookup-top-level-int (compile-env-const-addrs cenv) #"constant" name)))]
+     (match-define sym-idx (lookup-top-level-int (compile-env-const-syms cenv) #"constant" name))
+     (emit-inst st (reloc-const-i64-memory-addr-inst sym-idx 0))]
     [(if-expr cond then-e else-e)
      (match-define st (compile-expr cond lenv cenv st))
      (match-define st (emit-inst st (wrap-i64-i32-inst)))
@@ -774,20 +1012,27 @@
         (panic (bytes-append (varargs list #"Unbound join var: " (var->bytes join-var))))])]
     [(create-closure-expr fun-name args)
      (match-define (tuple2 (lifted-int clos-local) st) (fresh-local st))
-     (match-define tidx (lookup-top-level-int (compile-env-table-indices cenv) #"table function" fun-name))
+     (match-define fn-sym (lookup-top-level-int (compile-env-func-syms cenv) #"table function" fun-name))
+     (match-define tclos-desc-sym
+       (lookup-top-level-int
+         (compile-env-const-syms cenv)
+         #"constant"
+         (trivial-closure-variant-descriptor-name)))
+     (match-define (func-ref alloc-fidx alloc-sidx)
+       (require-func-ref (compile-env-alloc-ref cenv) #"__yaspl_alloc"))
      (match-define total-bytes (* 8 (+ 2 (length args))))
      (match-define st
        (emit-insts st
          (varargs list
            (const-i64-inst total-bytes)
-           (call-inst (alloc-func-idx))
+           (reloc-call-inst alloc-sidx alloc-fidx)
            (local-tee-inst clos-local)
            (wrap-i64-i32-inst)
-           (const-i64-inst (compile-env-trivial-closure-desc-addr cenv))
+           (reloc-const-i64-memory-addr-inst tclos-desc-sym 0)
            (store-i64-inst 3 0)
            (local-get-inst clos-local)
            (wrap-i64-i32-inst)
-           (const-i64-inst tidx)
+           (reloc-const-i64-table-index-inst fn-sym)
            (store-i64-inst 3 8))))
      (match-define st (store-closure-args args 0 clos-local lenv cenv st))
      (emit-inst st (local-get-inst clos-local))]
@@ -795,7 +1040,8 @@
      (match-define st (compile-exprs args lenv cenv st))
      (match-define st (emit-inst st (const-i64-inst 0)))
      (match-define fidx (lookup-top-level-int (compile-env-func-indices cenv) #"function" fun-name))
-     (emit-inst st (if tail-pos (return-call-inst fidx) (call-inst fidx)))]
+     (match-define fsym (lookup-top-level-int (compile-env-func-syms cenv) #"function" fun-name))
+     (emit-inst st (if tail-pos (reloc-return-call-inst fsym fidx) (reloc-call-inst fsym fidx)))]
     [(call-closure-expr tail-pos op args)
      (match-define (tuple2 (lifted-int clos-local) st) (fresh-local st))
      (match-define st (compile-expr op lenv cenv st))
@@ -810,21 +1056,23 @@
          (load-i64-inst 3 8)
          (wrap-i64-i32-inst)
          (if tail-pos
-             (return-call-indirect-inst type-idx 0)
-             (call-indirect-inst type-idx 0))))]
+             (reloc-return-call-indirect-inst type-idx 0)
+             (reloc-call-indirect-inst type-idx 0))))]
     [(make-variant-expr (variant-construction-info tag desc-name indices) fields)
      (match-define (tuple2 field-locals st) (eval-exprs-to-locals fields lenv cenv st))
      (match-define (tuple2 (lifted-int var-local) st) (fresh-local st))
-     (match-define desc-addr (lookup-top-level-int (compile-env-const-addrs cenv) #"constant" desc-name))
+     (match-define desc-sym (lookup-top-level-int (compile-env-const-syms cenv) #"constant" desc-name))
+     (match-define (func-ref alloc-fidx alloc-sidx)
+       (require-func-ref (compile-env-alloc-ref cenv) #"__yaspl_alloc"))
      (match-define total-bytes (* 8 (+ 1 (length fields))))
      (match-define st
        (emit-insts st
          (varargs list
            (const-i64-inst total-bytes)
-           (call-inst (alloc-func-idx))
+           (reloc-call-inst alloc-sidx alloc-fidx)
            (local-tee-inst var-local)
            (wrap-i64-i32-inst)
-           (const-i64-inst (+ desc-addr (u8->s64 tag)))
+           (reloc-const-i64-memory-addr-inst desc-sym (u8->s64 tag))
            (store-i64-inst 3 0))))
      (match-define st (store-variant-fields field-locals indices var-local st))
      (emit-inst st (local-get-inst var-local))]
@@ -863,14 +1111,16 @@
      (match-define (tuple2 else-insts st) (compile-sub-expr default-e inner-lenv cenv st))
      (emit-inst st (if-inst (value-block-type (i64)) then-insts else-insts))]
     [(bytes-case-expr expr (bytes-case-clause const-name body) (default-case-clause default-e))
-     (match-define const-addr
-       (lookup-top-level-int (compile-env-const-addrs cenv) #"constant" const-name))
+     (match-define const-sym
+       (lookup-top-level-int (compile-env-const-syms cenv) #"constant" const-name))
+     (match-define (func-ref beq-fidx beq-sidx)
+       (require-func-ref (compile-env-bytes-eq-ref cenv) #"__yaspl_bytes_eq"))
      (match-define st (compile-expr expr lenv cenv st))
      (match-define st
        (emit-insts st
          (varargs list
-           (const-i64-inst const-addr)
-           (call-inst (bytes-eq-func-idx))
+           (reloc-const-i64-memory-addr-inst const-sym 0)
+           (reloc-call-inst beq-sidx beq-fidx)
            (wrap-i64-i32-inst))))
      (match-define inner-lenv (lenv-inc-depth lenv 1))
      (match-define (tuple2 then-insts st) (compile-sub-expr body inner-lenv cenv st))
@@ -1112,97 +1362,9 @@
 
 (define (comparison-bin-op->wasm [op : ComparisonBinOp]) : Instruction
   (case op
+    [(equal-op) (eq-i64-inst)]
+    [(not-equal-op) (ne-i64-inst)]
     [(less-than-op) (lt-s-i64-inst)]
     [(less-than-or-equal-op) (le-s-i64-inst)]
-    [(equal-op) (eq-i64-inst)]
-    [(greater-than-or-equal-op) (ge-s-i64-inst)]
     [(greater-than-op) (gt-s-i64-inst)]
-    [(not-equal-op) (ne-i64-inst)]))
-
-(define (max-int [a : Int] [b : Int]) : Int
-  (if (> a b) a b))
-
-(define (max-call-closure-arity-exprs [es : (List Expression)]) : Int
-  (case es
-    [(empty) 0]
-    [(cons e rest)
-     (max-int (max-call-closure-arity-expr e)
-              (max-call-closure-arity-exprs rest))]))
-
-(define (max-call-closure-arity-clauses [clauses : (List VariantCaseClause)]) : Int
-  (case clauses
-    [(empty) 0]
-    [(cons (variant-case-clause _ _ body) rest)
-     (max-int (max-call-closure-arity-expr body)
-              (max-call-closure-arity-clauses rest))]))
-
-(define (max-call-closure-arity-expr [e : Expression]) : Int
-  (case e
-    [(int-literal _) 0]
-    [(boolean-literal _) 0]
-    [(local-var-expr _) 0]
-    [(global-var-expr _) 0]
-    [(if-expr c t el)
-     (max-int (max-call-closure-arity-expr c)
-              (max-int (max-call-closure-arity-expr t)
-                       (max-call-closure-arity-expr el)))]
-    [(begin-expr exprs last-e)
-     (max-int (max-call-closure-arity-exprs exprs)
-              (max-call-closure-arity-expr last-e))]
-    [(let-expr _ expr body)
-     (max-int (max-call-closure-arity-expr expr)
-              (max-call-closure-arity-expr body))]
-    [(join-point-expr _ expr body)
-     (max-int (max-call-closure-arity-expr expr)
-              (max-call-closure-arity-expr body))]
-    [(join-expr _) 0]
-    [(create-closure-expr _ args)
-     (max-call-closure-arity-exprs args)]
-    [(call-function-expr _ _ args)
-     (max-call-closure-arity-exprs args)]
-    [(call-closure-expr _ op args)
-     (max-int (length args)
-              (max-int (max-call-closure-arity-expr op)
-                       (max-call-closure-arity-exprs args)))]
-    [(make-variant-expr _ fields)
-     (max-call-closure-arity-exprs fields)]
-    [(variant-field-ref-expr expr _ _)
-     (max-call-closure-arity-expr expr)]
-    [(variant-case-expr expr clauses default-clause)
-     (max-int (max-call-closure-arity-expr expr)
-              (max-int (max-call-closure-arity-clauses clauses)
-                       (case default-clause
-                         [(nothing) 0]
-                         [(just (default-case-clause d))
-                          (max-call-closure-arity-expr d)])))]
-    [(int-case-expr expr (int-case-clause _ body) (default-case-clause d))
-     (max-int (max-call-closure-arity-expr expr)
-              (max-int (max-call-closure-arity-expr body)
-                       (max-call-closure-arity-expr d)))]
-    [(bytes-case-expr expr (bytes-case-clause _ body) (default-case-clause d))
-     (max-int (max-call-closure-arity-expr expr)
-              (max-int (max-call-closure-arity-expr body)
-                       (max-call-closure-arity-expr d)))]
-    [(bytes-length-expr b)
-     (max-call-closure-arity-expr b)]
-    [(bytes-ref-expr b off)
-     (max-int (max-call-closure-arity-expr b)
-              (max-call-closure-arity-expr off))]
-    [(bytes-set!-expr b off val)
-     (max-int (max-call-closure-arity-expr b)
-              (max-int (max-call-closure-arity-expr off)
-                       (max-call-closure-arity-expr val)))]
-    [(prim-numeric-bin-op _ l r)
-     (max-int (max-call-closure-arity-expr l)
-              (max-call-closure-arity-expr r))]
-    [(prim-comparison-bin-op _ l r)
-     (max-int (max-call-closure-arity-expr l)
-              (max-call-closure-arity-expr r))]
-    [(prim-logical-bin-op _ l r)
-     (max-int (max-call-closure-arity-expr l)
-              (max-call-closure-arity-expr r))]
-    [(prim-logical-unary-op _ expr)
-     (max-call-closure-arity-expr expr)]
-    [(no-op-cast-op _ _ v)
-     (max-call-closure-arity-expr v)]
-    [(halt-expr) 0]))
+    [(greater-than-or-equal-op) (ge-s-i64-inst)]))

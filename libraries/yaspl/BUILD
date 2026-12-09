@@ -164,13 +164,15 @@ yaspl_test(
     ],
 )
 
-yaspl_library(
+yaspl_bootstrap_library(
     name = "intermediate-to-wasm",
     srcs = ["intermediate-to-wasm.yaspl"],
     deps = [
         ":intermediate-object-serialization",
+        ":mangle-names",
         ":math-operations",
         ":var",
+        ":wasm-linker",
         ":wasm-runtime",
         "//libraries:intermediate-expression",
         "//libraries:intermediate-language",
@@ -182,6 +184,7 @@ yaspl_library(
         "//libraries:variant-info",
         "//libraries/data:bytes",
         "//libraries/data:dict",
+        "//libraries/data:either",
         "//libraries/data:join-list",
         "//libraries/data:lifted-primitives",
         "//libraries/data:list",
@@ -189,6 +192,7 @@ yaspl_library(
         "//libraries/data:set",
         "//libraries/data:tuples",
         "//libraries/formats:web-assembly",
+        "//libraries/formats:web-assembly-object",
     ],
 )
 
@@ -199,6 +203,7 @@ yaspl_test(
         ":intermediate-to-wasm",
         ":math-operations",
         ":var",
+        ":wasm-linker",
         "//libraries:intermediate-expression",
         "//libraries:intermediate-language",
         "//libraries:io",
@@ -210,9 +215,12 @@ yaspl_test(
         "//libraries:yunit",
         "//libraries/data:bytes",
         "//libraries/data:dict",
+        "//libraries/data:either",
         "//libraries/data:lifted-primitives",
         "//libraries/data:list",
         "//libraries/data:maybe",
+        "//libraries/formats:web-assembly",
+        "//libraries/formats:web-assembly-object",
     ],
 )
 
@@ -353,7 +361,7 @@ yaspl_test(
     ],
 )
 
-yaspl_library(
+yaspl_bootstrap_library(
     name = "wasm-runtime",
     srcs = ["wasm-runtime.yaspl"],
     deps = [
@@ -362,7 +370,9 @@ yaspl_library(
         "//libraries:top-level-name",
         "//libraries/data:bytes",
         "//libraries/data:list",
+        "//libraries/data:tuples",
         "//libraries/formats:web-assembly",
+        "//libraries/formats:web-assembly-object",
     ],
 )
 
