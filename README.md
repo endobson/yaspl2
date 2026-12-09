@@ -1,6 +1,6 @@
 # YASPL2
 
-YASPL2 is a self-hosted programming language, compiler, linker, and toolchain targeting `x86-64` (Linux, macOS, and an experimental bare-metal/UEFI OS target `yasplos`), built with Bazel.
+YASPL2 is a self-hosted programming language, compiler, linker, and toolchain targeting `x86-64` (Linux, macOS, and an experimental bare-metal/UEFI OS target `yasplos`) and `wasm32` (`WASI`), built with Bazel.
 
 ## Repository Layout
 
@@ -39,6 +39,23 @@ bazel build //examples:hello-world
 ```
 
 To build from scratch without `prebuilt/saved/`, pass `--define yaspl_bootstrap=true` to Bazel.
+
+## WebAssembly (WASI)
+
+Target `--platforms=//constraints/platforms:wasm32_wasi` to compile `yaspl_library`, `yaspl_binary`, and `yaspl_test` targets incrementally into WASI Preview 1 `.wasm` modules and run them via Node.js:
+
+```bash
+bazel test --platforms=//constraints/platforms:wasm32_wasi //:all_tests
+bazel run --platforms=//constraints/platforms:wasm32_wasi //examples:hello-world
+bazel build --platforms=//constraints/platforms:wasm32_wasi --output_groups=wasm //examples:hello-world
+```
+
+(Add `--define yaspl_bootstrap=true` if `prebuilt/saved/` is not populated, or replace `//:all_tests` with `//...` to build and test every Wasm-compatible target in the repository.)
+
+Current Wasm/WASI runtime limitations (see [`docs/execution-model.md`](docs/execution-model.md) for memory layout, runtime details, and cross-backend semantic differences):
+- **No filesystem I/O or networking yet:** file open/delete/mkdir, socket, `ioctl`, `mmap_anon`, stack/memory inspection, and Mach IPC primitives are stubbed as `unreachable` traps (and `libraries/yaspl/wasi-runner.mjs` provides no preopens). Host-only targets (`bootstrap/`, `meta/`, OCI images, `core_library`, `prim_library`, and native-only tests such as `//libraries:buffered-port-test`) are marked `@platforms//cpu:x86_64` and skipped automatically on `wasm32_wasi`.
+- **Linear-memory allocator:** uses a monotonic 8-byte-aligned bump allocator over Wasm32 linear memory with no garbage collection.
+- **Tail calls required:** emitted `.wasm` binaries require the WebAssembly Tail Calls proposal (`return_call` / `return_call_indirect`, supported by the hermetic Node.js toolchain).
 
 ## Contributing
 
