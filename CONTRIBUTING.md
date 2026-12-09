@@ -37,8 +37,8 @@ For non-compiler changes, **keep using `prebuilt/saved/`** and **do not run `baz
 | 2. Racket-only non-bootstrap utilities (`libraries/os/*.rkt`) | `bazel test //libraries/os:compression-test_test` and build modified `racket_binary` targets | YASPL tests, `//meta:lint-test`, `//meta:validate-ir-test`, bootstrap |
 | 3. Non-compiler YASPL code, tools, examples, tests | `bazel test //path/to/pkg:... //meta:lint-test` & `bazel build //path/to/pkg:...` (or `//:all_tests` / `//:all_binaries` for shared libraries) | `--define yaspl_bootstrap=true`, `./scripts/prebuild-binaries.sh`, `//meta:validate-ir-test` (`bazel test //...`) |
 | 4. Shared bootstrap libraries (non-compiler logic) | `bazel test //:all_tests //meta:lint-test` and `bazel build //bootstrap:bootstrap_library_compiler` (or affected `//bootstrap:bootstrap_*`) | `--define yaspl_bootstrap=true //...` and `//meta:validate-ir-test` (unless compiler output/IR changes) |
-| 5. Compiler, linker, IR/codegen, `prim-language`, `core-language`, runtime, IR validator | `bazel test --keep_going --define yaspl_bootstrap=true //...` and `bazel build --define yaspl_bootstrap=true //:all_binaries` | — (also refresh `./scripts/prebuild-binaries.sh` afterwards) |
-| 6. Bootstrapper (`bootstrap/`), `.bzl` rules, `MODULE.bazel`, toolchain | `bazel test --keep_going --define yaspl_bootstrap=true //...` | — |
+| 5. Compiler, linker, IR/codegen, `prim-language`, `core-language`, runtime, IR validator | `bazel test --keep_going --define yaspl_bootstrap=true //...`, `bazel test --keep_going --platforms=//constraints/platforms:wasm32_wasi --define yaspl_bootstrap=true //...`, and `bazel build --define yaspl_bootstrap=true //:all_binaries` | — (also refresh `./scripts/prebuild-binaries.sh` afterwards) |
+| 6. Bootstrapper (`bootstrap/`), `.bzl` rules, `MODULE.bazel`, toolchain | `bazel test --keep_going --define yaspl_bootstrap=true //...` and `bazel test --keep_going --platforms=//constraints/platforms:wasm32_wasi --define yaspl_bootstrap=true //...` | — |
 
 ### 1. Documentation and Non-Code Changes
 
@@ -111,8 +111,13 @@ While iterating, run targeted tests incrementally using `prebuilt/saved/` (plus 
 
 ```bash
 bazel test --keep_going --define yaspl_bootstrap=true //...
+bazel test --keep_going --platforms=//constraints/platforms:wasm32_wasi --define yaspl_bootstrap=true //...
 bazel build --define yaspl_bootstrap=true //:all_binaries
 ```
+
+(When changing only non-bootstrap Wasm backend files such as `libraries/yaspl/intermediate-to-wasm.yaspl`, `libraries/yaspl/wasm-runtime.yaspl`, or `libraries/wasm-linker-main.yaspl` without touching bootstrap compilers or `libraries/yaspl/intermediate-object-serialization.yaspl`, `bazel test --keep_going --platforms=//constraints/platforms:wasm32_wasi //:all_tests` works incrementally with `prebuilt/saved/`.)
+
+See [`docs/execution-model.md`](docs/execution-model.md#cross-backend-semantic-differences) for known Wasm vs. x86-64 semantic differences (bounds checking, narrow integer casts, WASI vs. POSIX errnos, and `panic` behavior).
 
 Refresh `prebuilt/saved/` afterwards so future incremental builds pick up the updated compiler:
 
@@ -131,10 +136,11 @@ bazel test --build_tests_only //bootstrap/... //libraries/os:compression-test_te
 bazel build //bootstrap:bootstrapper
 ```
 
-Before submitting the PR, run the full bootstrapped test suite:
+Before submitting the PR, run the full bootstrapped test suites (native and Wasm):
 
 ```bash
 bazel test --keep_going --define yaspl_bootstrap=true //...
+bazel test --keep_going --platforms=//constraints/platforms:wasm32_wasi --define yaspl_bootstrap=true //...
 ```
 
 Note: `cloudbuild/cloudbuild.yaml` uses Bazelisk (via pinned `gcr.io/bazel-public/ubuntu2404`), so Cloud Build automatically uses the Bazel version pinned in `.bazelversion`.
