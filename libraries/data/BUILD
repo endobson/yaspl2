@@ -143,6 +143,33 @@ yaspl_bootstrap_library(
 )
 
 yaspl_bootstrap_library(
+    name = "index-tree",
+    srcs = ["index-tree.yaspl"],
+    deps = [
+        ":lifted-primitives",
+        ":list",
+        ":maybe",
+        ":tuples",
+    ],
+)
+
+yaspl_test(
+    name = "index-tree-test",
+    size = "small",
+    srcs = ["index-tree-test.yaspl"],
+    deps = [
+        ":bytes",
+        ":index-tree",
+        ":lifted-primitives",
+        ":list",
+        ":maybe",
+        ":numbers",
+        ":tuples",
+        "//libraries:yunit",
+    ],
+)
+
+yaspl_bootstrap_library(
     name = "indexed-set",
     srcs = ["indexed-set.yaspl"],
     deps = [

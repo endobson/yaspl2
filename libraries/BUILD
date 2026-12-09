@@ -449,6 +449,7 @@ yaspl_bootstrap_library(
         "//libraries/data:aligned-bytes",
         "//libraries/data:bytes",
         "//libraries/data:either",
+        "//libraries/data:index-tree",
         "//libraries/data:list",
         "//libraries/data:maybe",
         "//libraries/data:numbers",
@@ -483,8 +484,27 @@ yaspl_bootstrap_library(
         ":structured-native-code",
         "//libraries/data:aligned-bytes",
         "//libraries/data:either",
+        "//libraries/data:index-tree",
         "//libraries/data:list",
         "//libraries/data:maybe",
+        "//libraries/formats:mach-o",
+    ],
+)
+
+yaspl_test(
+    name = "structured-mach-o-test",
+    size = "small",
+    srcs = ["structured-mach-o-test.yaspl"],
+    deps = [
+        ":structured-mach-o",
+        ":structured-native-code",
+        ":yunit",
+        "//libraries/data:bytes",
+        "//libraries/data:either",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:numbers",
+        "//libraries/data:tuples",
         "//libraries/formats:mach-o",
     ],
 )

@@ -2,6 +2,7 @@
 #:import {
   (aligned-bytes)
   (bytes)
+  (data index-tree)
   (data lifted-primitives)
   (either)
   (io)
@@ -12,7 +13,7 @@
 }
 (export
   (#:types PeFile CoffHeader SymbolTableEntry SectionHeader Section RelocationEntry)
-  (#:values read-pe section-header-name section-header-raw-data-size
+  (#:values read-pe read-pe-bytes section-header-name section-header-raw-data-size
             section-name section-characteristics)
   (#:patterns pe-file coff-header symbol-table-entry section-header
               section relocation-entry))
@@ -67,8 +68,9 @@
 
 
 (define (read-pe [input : InputPort]) : (Either Bytes PeFile)
-  (match-define raw-contents (read-all-bytes input))
+  (read-pe-bytes (read-all-bytes input)))
 
+(define (read-pe-bytes [raw-contents : Bytes]) : (Either Bytes PeFile)
   (case (parse-coff-header raw-contents)
     [(left v) (left v)]
     [(right coff)
@@ -83,12 +85,15 @@
         (case (parse-symbol-table symbol-table-offset num-symbols 0 raw-contents)
           [(left v) (left v)]
           [(right sym-table)
-           (match-define sections
-             (map/indexed
-               (lambda ([header : SectionHeader] [index : Int])
-                 (parse-section (+ index 1) header sym-table raw-contents))
-               section-headers))
-           (right (pe-file coff section-headers sym-table sections raw-contents))])])]))
+           (case (sorted-list->index-tree symbol-table-entry-index symbol-table-entry-name sym-table)
+             [(nothing) (left #"PE symbol table indices are not strictly increasing")]
+             [(just sym-names)
+              (match-define sections
+                (map/indexed
+                  (lambda ([header : SectionHeader] [index : Int])
+                    (parse-section (+ index 1) header sym-names raw-contents))
+                  section-headers))
+              (right (pe-file coff section-headers sym-table sections raw-contents))])])])]))
 
 (define (parse-coff-header [raw-contents : Bytes]) : (Either Bytes CoffHeader)
   (case (bytes-ref/u16-le raw-contents 0)
@@ -153,7 +158,7 @@
 (define (parse-section
           [index : Int]
           [section-header : SectionHeader]
-          [sym-table : (List SymbolTableEntry)]
+          [sym-names : (IndexTree Bytes)]
           [contents : Bytes]) : Section
   (match-define (section-header name _ _ data-offset data-size relocation-offset num-relocations
                                 characteristics) section-header)
@@ -172,20 +177,17 @@
   (match-define relocations
     (build-list num-relocations
       (lambda ([index : Int])
-        (parse-relocation-entry contents (+ relocation-offset (* index 10)) sym-table))))
+        (parse-relocation-entry contents (+ relocation-offset (* index 10)) sym-names))))
 
   (section index name section-contents characteristics relocations))
 
 (define (parse-relocation-entry [contents : Bytes] [offset : Int]
-                                [sym-table : (List SymbolTableEntry)]) : RelocationEntry
+                                [sym-names : (IndexTree Bytes)]) : RelocationEntry
   (match-define sym-index (bytes-ref/quad-le contents (+ offset 4)))
-  ;; TODO
   (match-define sym-name : Bytes
-    (case (findf (lambda ([sym : SymbolTableEntry])
-                   (= (symbol-table-entry-index sym) sym-index))
-                 sym-table)
+    (case (index-tree-ref sym-names sym-index)
       [(nothing) (bytes-append (varargs list #"UNKNOWN_" (integer->decimal-bytes sym-index)))]
-      [(just (symbol-table-entry _ sym-name _ _ _)) sym-name]))
+      [(just name) name]))
   (relocation-entry
     (bytes-ref/quad-le contents (+ offset 0))
     sym-name

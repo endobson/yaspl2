@@ -1,0 +1,162 @@
+#:module (data index-tree)
+#:import {
+  (data lifted-primitives)
+  (list)
+  (maybe)
+  (prim)
+  (tuples)
+}
+(export
+  (#:types IndexTree)
+  (#:values list->index-tree list->index-tree/map
+            sorted-list->index-tree
+            index-tree-ref index-tree-size))
+
+;; Immutable, statically balanced binary search tree keyed by unboxed Ints.
+;;
+;; Designed for read-heavy lookup tables built once from an indexed or
+;; pre-sorted list (such as ELF, Mach-O, and COFF/PE symbol tables). Compared
+;; to (Dict LiftedInt), IndexTree:
+;;   - Builds in O(N) time directly from a list without rebalancing rotations.
+;;   - Looks up keys in O(log N) time via unboxed Int comparisons, without
+;;     allocating LiftedInt keys or calling a comparator closure.
+;;
+;; Construction supports two modes:
+;;   - Dense 0..N-1 indices: `list->index-tree` and `list->index-tree/map`.
+;;   - Sparse strictly-increasing Int keys: `sorted-list->index-tree` returning
+;;     (Maybe (IndexTree B)) (e.g., COFF/PE symbol tables with aux-symbol gaps).
+;;
+;; Queries: `index-tree-ref` (O(log N) lookup) and `index-tree-size` (O(1) count).
+(types
+  ;; `size` caches the entry count for O(1) lookup via the exported record
+  ;; accessor `index-tree-size`; `root` holds the statically balanced BST.
+  (define-type (IndexTree A)
+    (index-tree [size : Int] [root : (IndexTreeNode A)]))
+  ;; Internal binary search tree node.
+  ;;
+  ;; Invariants:
+  ;;   - Strict BST order: all keys in `left` < `key` < all keys in `right`
+  ;;     (keys are unique).
+  ;;   - Static balance: a subtree of size k splits into floor(k/2) left nodes,
+  ;;     1 root node, and k - floor(k/2) - 1 right nodes, bounding height to
+  ;;     floor(log2(N)) + 1.
+  (define-type (IndexTreeNode A)
+    (index-node-empty)
+    (index-node [key : Int]
+                [value : A]
+                [left : (IndexTreeNode A)]
+                [right : (IndexTreeNode A)])))
+
+;; Build a balanced IndexTree mapping 0-based indices 0..N-1 to the elements of
+;; `xs` in O(N) time and O(log N) stack space.
+(define [A] (list->index-tree [xs : (List A)]) : (IndexTree A)
+  (list->index-tree/map (lambda ([x : A]) x) xs))
+
+;; Build a balanced IndexTree mapping 0-based index i to (f elem_i) in O(N)
+;; time and O(log N) stack space without allocating an intermediate mapped list.
+(define [A B] (list->index-tree/map [f : (A -> B)] [xs : (List A)]) : (IndexTree B)
+  (let ([n (length xs)])
+    (case (build-dense-tree f 0 n xs)
+      [(tuple2 root _) (index-tree n root)])))
+
+;; In-order recursive builder consuming `count` elements from `xs`, assigning
+;; sequential keys start .. start + count - 1 and transforming values with `f`.
+;; Returns (tuple2 subtree remaining-xs) so each list cell is visited once.
+(define [A B] (build-dense-tree
+                [f : (A -> B)]
+                [start : Int]
+                [count : Int]
+                [xs : (List A)])
+  : (Tuple2 (IndexTreeNode B) (List A))
+  (if (<= count 0)
+      (tuple2 (index-node-empty) xs)
+      (let ([left-count (quotient count 2)])
+        (case (build-dense-tree f start left-count xs)
+          [(tuple2 left rest1)
+           (case rest1
+             ;; Defensive fallback when count > (length xs).
+             [(empty) (tuple2 left (empty))]
+             [(cons mid rest2)
+              (let ([mid-idx (+ start left-count)])
+                (let ([right-count (- count (+ left-count 1))])
+                  (case (build-dense-tree f (+ mid-idx 1) right-count rest2)
+                    [(tuple2 right rest3)
+                     (tuple2 (index-node mid-idx (f mid) left right) rest3)])))])]))))
+
+;; Validate that (key-fn elem) is strictly increasing across `xs` in a single
+;; pass, returning (just (lifted-int n)) on success or (nothing) if duplicate
+;; or out-of-order keys are encountered.
+(define [A] (sorted-list-length [key-fn : (A -> Int)] [xs : (List A)]) : (Maybe LiftedInt)
+  (case xs
+    [(empty) (just (lifted-int 0))]
+    [(cons x rest)
+     (sorted-list-length* key-fn (key-fn x) 1 rest)]))
+
+;; Tail-recursive helper for `sorted-list-length` keeping `acc` unboxed until
+;; completion.
+(define [A] (sorted-list-length*
+              [key-fn : (A -> Int)]
+              [prev-key : Int]
+              [acc : Int]
+              [xs : (List A)]) : (Maybe LiftedInt)
+  (case xs
+    [(empty) (just (lifted-int acc))]
+    [(cons x rest)
+     (let ([k (key-fn x)])
+       (if (< prev-key k)
+           (sorted-list-length* key-fn k (+ acc 1) rest)
+           (nothing)))]))
+
+;; O(N) constructor for sparse or non-zero-based Int keys (such as COFF/PE
+;; symbol tables with auxiliary-symbol gaps). Validates that `key-fn` produces
+;; strictly increasing keys across `xs`, returning (nothing) on duplicate or
+;; out-of-order keys or (just tree) mapping (key-fn elem) to (val-fn elem).
+;; Note that `key-fn` is invoked during both validation and tree construction,
+;; so it should be cheap and pure.
+(define [A B] (sorted-list->index-tree
+                [key-fn : (A -> Int)]
+                [val-fn : (A -> B)]
+                [xs : (List A)]) : (Maybe (IndexTree B))
+  (case (sorted-list-length key-fn xs)
+    [(nothing) (nothing)]
+    [(just (lifted-int n))
+     (case (build-keyed-tree key-fn val-fn n xs)
+       [(tuple2 root _) (just (index-tree n root))])]))
+
+;; In-order recursive builder consuming `count` elements from a validated
+;; strictly-increasing list `xs`, preserving the strict BST key invariant.
+;; Returns (tuple2 subtree remaining-xs).
+(define [A B] (build-keyed-tree
+                [key-fn : (A -> Int)]
+                [val-fn : (A -> B)]
+                [count : Int]
+                [xs : (List A)])
+  : (Tuple2 (IndexTreeNode B) (List A))
+  (if (<= count 0)
+      (tuple2 (index-node-empty) xs)
+      (let ([left-count (quotient count 2)])
+        (case (build-keyed-tree key-fn val-fn left-count xs)
+          [(tuple2 left rest1)
+           (case rest1
+             ;; Defensive fallback when count > (length xs).
+             [(empty) (tuple2 left (empty))]
+             [(cons mid rest2)
+              (let ([right-count (- count (+ left-count 1))])
+                (case (build-keyed-tree key-fn val-fn right-count rest2)
+                  [(tuple2 right rest3)
+                   (tuple2 (index-node (key-fn mid) (val-fn mid) left right) rest3)]))])]))))
+
+;; Look up `target` in `tree` in O(log N) time and O(1) stack space, returning
+;; (just value) if present or (nothing) if absent.
+(define [A] (index-tree-ref [tree : (IndexTree A)] [target : Int]) : (Maybe A)
+  (index-node-ref (index-tree-root tree) target))
+
+;; Tail-recursive binary search over `IndexTreeNode` using unboxed Int comparisons.
+(define [A] (index-node-ref [node : (IndexTreeNode A)] [target : Int]) : (Maybe A)
+  (case node
+    [(index-node-empty) (nothing)]
+    [(index-node key value left right)
+     (cond
+       [(< target key) (index-node-ref left target)]
+       [(> target key) (index-node-ref right target)]
+       [else (just value)])]))

@@ -1,0 +1,171 @@
+#:module (data index-tree-test)
+#:import {
+  (bytes)
+  (data index-tree)
+  (data lifted-primitives)
+  (list)
+  (maybe)
+  (numbers)
+  (prim)
+  (tuples)
+  (yunit)
+}
+(export
+  (#:values main))
+(types)
+
+(define (make-labels [idx : Int] [remaining : Int]) : (List Bytes)
+  (if (<= remaining 0)
+      (empty)
+      (cons
+        (bytes-append (varargs list #"item_" (integer->decimal-bytes idx)))
+        (make-labels (+ idx 1) (- remaining 1)))))
+
+(define (check-dense-range [tree : (IndexTree Bytes)] [idx : Int] [n : Int])
+  : (Maybe FailedAssertion)
+  (if (= idx n)
+      (nothing)
+      (case ((expect-equal (eq/maybe (eq/bytes)))
+             (index-tree-ref tree idx)
+             (just (bytes-append (varargs list #"item_" (integer->decimal-bytes idx)))))
+        [(just f) (just f)]
+        [(nothing) (check-dense-range tree (+ idx 1) n)])))
+
+(define (test-dense-size [n : Int]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (let ([tree (list->index-tree (make-labels 0 n))])
+      ((and-check
+         (varargs list
+           (lambda () (expect-equal/int (index-tree-size tree) n))
+           (lambda () (check-dense-range tree 0 n))
+           (lambda ()
+             ((expect-equal (eq/maybe (eq/bytes)))
+              (index-tree-ref tree (- 0 1))
+              (nothing)))
+           (lambda ()
+             ((expect-equal (eq/maybe (eq/bytes)))
+              (index-tree-ref tree n)
+              (nothing)))
+           (lambda ()
+             ((expect-equal (eq/maybe (eq/bytes)))
+              (index-tree-ref tree (+ n 100))
+              (nothing)))))))))
+
+(define (test-dense-map) : (Maybe FailedAssertion)
+  (let ([tree (list->index-tree/map
+                (lambda ([x : LiftedInt]) : Bytes
+                  (match-define (lifted-int v) x)
+                  (bytes-append (varargs list #"v_" (integer->decimal-bytes (* v 10)))))
+                (varargs list (lifted-int 1) (lifted-int 2) (lifted-int 3) (lifted-int 4)))])
+    ((and-check
+       (varargs list
+         (lambda () (expect-equal/int (index-tree-size tree) 4))
+         (lambda () ((expect-equal (eq/maybe (eq/bytes))) (index-tree-ref tree 0) (just #"v_10")))
+         (lambda () ((expect-equal (eq/maybe (eq/bytes))) (index-tree-ref tree 1) (just #"v_20")))
+         (lambda () ((expect-equal (eq/maybe (eq/bytes))) (index-tree-ref tree 2) (just #"v_30")))
+         (lambda () ((expect-equal (eq/maybe (eq/bytes))) (index-tree-ref tree 3) (just #"v_40")))
+         (lambda () ((expect-equal (eq/maybe (eq/bytes))) (index-tree-ref tree 4) (nothing))))))))
+
+(define (entry-key [e : (Tuple2 LiftedInt Bytes)]) : Int
+  (match-define (tuple2 (lifted-int k) _) e)
+  k)
+
+(define (entry-val [e : (Tuple2 LiftedInt Bytes)]) : Bytes
+  (match-define (tuple2 _ v) e)
+  v)
+
+(define (test-sorted-empty) : (Maybe FailedAssertion)
+  (let ([empty-entries (ann (List (Tuple2 LiftedInt Bytes)) (empty))])
+    (case (sorted-list->index-tree entry-key entry-val empty-entries)
+      [(nothing) (just (failure #"Expected sorted-list->index-tree on empty list to succeed"))]
+      [(just tree)
+       ((and-check
+          (varargs list
+            (lambda () (expect-equal/int (index-tree-size tree) 0))
+            (lambda () ((expect-equal (eq/maybe (eq/bytes))) (index-tree-ref tree 0) (nothing))))))])))
+
+(define (test-sorted-sparse-and-negative) : (Maybe FailedAssertion)
+  (let ([entries
+         (varargs list
+           (tuple2 (lifted-int (- 0 10)) #"neg10")
+           (tuple2 (lifted-int (- 0 3)) #"neg3")
+           (tuple2 (lifted-int 0) #"k0")
+           (tuple2 (lifted-int 2) #"k2")
+           (tuple2 (lifted-int 5) #"k5")
+           (tuple2 (lifted-int 6) #"k6")
+           (tuple2 (lifted-int 10) #"k10")
+           (tuple2 (lifted-int 13) #"k13")
+           (tuple2 (lifted-int 20) #"k20"))])
+    (case (sorted-list->index-tree entry-key entry-val entries)
+      [(nothing) (just (failure #"Expected valid sparse sorted list to succeed"))]
+      [(just tree)
+       ((and-check
+          (cons
+            (lambda () (expect-equal/int (index-tree-size tree) 9))
+            (append
+              (map
+                (lambda ([e : (Tuple2 LiftedInt Bytes)])
+                  (let ([k (entry-key e)])
+                    (let ([v (entry-val e)])
+                      (lambda ()
+                        ((expect-equal (eq/maybe (eq/bytes)))
+                         (index-tree-ref tree k)
+                         (just v))))))
+                entries)
+              (map
+                (lambda ([missing : LiftedInt])
+                  (match-define (lifted-int k) missing)
+                  (lambda ()
+                    ((expect-equal (eq/maybe (eq/bytes)))
+                     (index-tree-ref tree k)
+                     (nothing))))
+                (varargs list
+                  (lifted-int (- 0 11))
+                  (lifted-int (- 0 1))
+                  (lifted-int 1)
+                  (lifted-int 3)
+                  (lifted-int 4)
+                  (lifted-int 11)
+                  (lifted-int 21)))))))])))
+
+(define (test-sorted-duplicate-rejected) : (Maybe FailedAssertion)
+  (let ([entries
+         (varargs list
+           (tuple2 (lifted-int 1) #"a")
+           (tuple2 (lifted-int 3) #"b")
+           (tuple2 (lifted-int 3) #"c")
+           (tuple2 (lifted-int 5) #"d"))])
+    (case (sorted-list->index-tree entry-key entry-val entries)
+      [(nothing) (nothing)]
+      [(just _) (just (failure #"Expected duplicate keys to return (nothing)"))])))
+
+(define (test-sorted-descending-rejected) : (Maybe FailedAssertion)
+  (let ([entries
+         (varargs list
+           (tuple2 (lifted-int 1) #"a")
+           (tuple2 (lifted-int 5) #"b")
+           (tuple2 (lifted-int 3) #"c"))])
+    (case (sorted-list->index-tree entry-key entry-val entries)
+      [(nothing) (nothing)]
+      [(just _) (just (failure #"Expected unsorted keys to return (nothing)"))])))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (yunit/main stderr
+    (varargs list
+      (test-case #"dense: size 0" (test-dense-size 0))
+      (test-case #"dense: size 1" (test-dense-size 1))
+      (test-case #"dense: size 2" (test-dense-size 2))
+      (test-case #"dense: size 3" (test-dense-size 3))
+      (test-case #"dense: size 4" (test-dense-size 4))
+      (test-case #"dense: size 7" (test-dense-size 7))
+      (test-case #"dense: size 8" (test-dense-size 8))
+      (test-case #"dense: size 15" (test-dense-size 15))
+      (test-case #"dense: size 16" (test-dense-size 16))
+      (test-case #"dense: size 31" (test-dense-size 31))
+      (test-case #"dense: size 32" (test-dense-size 32))
+      (test-case #"dense: size 64" (test-dense-size 64))
+      (test-case #"dense: map" test-dense-map)
+      (test-case #"sorted: empty" test-sorted-empty)
+      (test-case #"sorted: sparse with gaps and negative keys" test-sorted-sparse-and-negative)
+      (test-case #"sorted: duplicate key rejected" test-sorted-duplicate-rejected)
+      (test-case #"sorted: descending key rejected" test-sorted-descending-rejected))))

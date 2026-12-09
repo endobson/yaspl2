@@ -1,0 +1,274 @@
+#:module (structured-mach-o-test)
+#:import {
+  (bytes)
+  (either)
+  (formats mach-o)
+  (list)
+  (maybe)
+  (numbers)
+  (prim)
+  (structured-mach-o)
+  (structured-native-code)
+  (tuples)
+  (yunit)
+}
+(export
+  (#:values main))
+(types
+  (define-type TestSymbolSpec
+    (test-sym-spec
+      [name : Bytes]
+      [type : U8]
+      [section : U8]
+      [value : Int]))
+  (define-type TestRelocSpec
+    (test-reloc-spec
+      [addr : U32]
+      [sym-num : U32]
+      [type : U8])))
+
+(define (make-test-symbols [prefix : Bytes] [type : U8] [section : U8] [idx : Int] [remaining : Int])
+  : (List TestSymbolSpec)
+  (if (<= remaining 0)
+      (empty)
+      (cons
+        (test-sym-spec
+          (bytes-append (varargs list prefix (integer->decimal-bytes idx)))
+          type
+          section
+          (* (+ idx 1) 16))
+        (make-test-symbols prefix type section (+ idx 1) (- remaining 1)))))
+
+(define (encode-symbol-table [specs : (List TestSymbolSpec)]) : (Tuple2 Bytes Bytes)
+  (let ([sym-bytes (make-bytes (* 16 (length specs)))])
+    (let ([str-bytes (encode-symbol-table* specs sym-bytes 0 (empty) 0)])
+      (tuple2 sym-bytes str-bytes))))
+
+(define (encode-symbol-table*
+          [specs : (List TestSymbolSpec)]
+          [sym-bytes : Bytes]
+          [sym-offset : Int]
+          [rev-strings : (List Bytes)]
+          [str-offset : Int]) : Bytes
+  (case specs
+    [(empty) (bytes-append (reverse rev-strings))]
+    [(cons (test-sym-spec name type section value) rest)
+     (let ([null-name (make-null-terminated name)])
+       (begin
+         (bytes-set!/quad-le sym-bytes sym-offset (u32 str-offset))
+         (bytes-set! sym-bytes (+ sym-offset 4) type)
+         (bytes-set! sym-bytes (+ sym-offset 5) section)
+         (bytes-set!/u64-le sym-bytes (+ sym-offset 8) (u64 value))
+         (encode-symbol-table*
+           rest
+           sym-bytes
+           (+ sym-offset 16)
+           (cons null-name rev-strings)
+           (+ str-offset (bytes-length null-name)))))]))
+
+(define (encode-relocations [relocs : (List TestRelocSpec)]) : Bytes
+  (let ([buf (make-bytes (* 8 (length relocs)))])
+    (begin
+      (encode-relocations* relocs buf 0)
+      buf)))
+
+(define (encode-relocations* [relocs : (List TestRelocSpec)] [buf : Bytes] [offset : Int]) : Void
+  (case relocs
+    [(empty) (void)]
+    [(cons (test-reloc-spec addr sym-num type) rest)
+     (begin
+       (bytes-set!/quad-le buf offset addr)
+       (bytes-set!/quad-le buf (+ offset 4) sym-num)
+       (bytes-set! buf (+ offset 7) type)
+       (encode-relocations* rest buf (+ offset 8)))]))
+
+(define (build-mach-o-relocs
+          [specs : (List TestSymbolSpec)]
+          [sym-idx : Int]
+          [addr : Int]
+          [kind-cycle : Int]) : (List TestRelocSpec)
+  (case specs
+    [(empty) (empty)]
+    [(cons _ rest)
+     (let ([type-byte
+            (case kind-cycle
+              [0 (u8 #x2D)]
+              [1 (u8 #x1D)]
+              [_ (u8 #x0E)])])
+       (let ([next-cycle (if (= kind-cycle 2) 0 (+ kind-cycle 1))])
+         (cons
+           (test-reloc-spec (u32 addr) (u32 sym-idx) type-byte)
+           (build-mach-o-relocs rest (+ sym-idx 1) (+ addr 8) next-cycle))))]))
+
+(define (check-mach-o-reloc-kind
+          [actual : MachORelocationKind]
+          [expected-cycle : Int]) : (Maybe FailedAssertion)
+  (case expected-cycle
+    [0
+     (case actual
+       [(mach-o-branch-relocation) (nothing)]
+       [_ (just (failure #"Expected mach-o-branch-relocation"))])]
+    [1
+     (case actual
+       [(mach-o-signed-relocation) (nothing)]
+       [_ (just (failure #"Expected mach-o-signed-relocation"))])]
+    [_
+     (case actual
+       [(mach-o-unsigned-relocation) (nothing)]
+       [_ (just (failure #"Expected mach-o-unsigned-relocation"))])]))
+
+(define (check-mach-o-relocations
+          [actual : (List (Relocation MachORelocationKind))]
+          [specs : (List TestSymbolSpec)]
+          [expected-addr : Int]
+          [kind-cycle : Int]) : (Maybe FailedAssertion)
+  (case actual
+    [(empty)
+     (case specs
+       [(empty) (nothing)]
+       [(cons _ _) (just (failure #"Fewer Mach-O relocations than expected"))])]
+    [(cons (relocation a-kind a-addr a-sym) a-rest)
+     (case specs
+       [(empty) (just (failure #"More Mach-O relocations than expected"))]
+       [(cons (test-sym-spec e-name _ _ _) s-rest)
+        (let ([next-cycle (if (= kind-cycle 2) 0 (+ kind-cycle 1))])
+          ((and-check
+             (varargs list
+               (lambda () (check-mach-o-reloc-kind a-kind kind-cycle))
+               (lambda () (expect-equal/int a-addr expected-addr))
+               (lambda () (expect-equal/bytes a-sym e-name))
+               (lambda () (check-mach-o-relocations a-rest s-rest (+ expected-addr 8) next-cycle))))))])]))
+
+(define (check-defined-symbols
+          [actual : (List DefinedSymbol)]
+          [specs : (List TestSymbolSpec)]
+          [base-addr : Int]) : (Maybe FailedAssertion)
+  (case actual
+    [(empty)
+     (case specs
+       [(empty) (nothing)]
+       [(cons _ _) (just (failure #"Fewer defined Mach-O symbols than expected"))])]
+    [(cons (defined-symbol a-name a-off) a-rest)
+     (case specs
+       [(empty) (just (failure #"More defined Mach-O symbols than expected"))]
+       [(cons (test-sym-spec e-name _ _ e-val) s-rest)
+        ((and-check
+           (varargs list
+             (lambda () (expect-equal/bytes a-name e-name))
+             (lambda () (expect-equal/int a-off (- e-val base-addr)))
+             (lambda () (check-defined-symbols a-rest s-rest base-addr)))))])]))
+
+(define (test-round-trip-mach-o
+          [text-n : Int]
+          [const-n : Int]
+          [bss-n : Int]
+          [undef-n : Int]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (let ([text-specs (make-test-symbols #"m_text_" (u8 #x0f) (u8 1) 0 text-n)])
+      (let ([const-specs (make-test-symbols #"m_const_" (u8 #x0f) (u8 2) 0 const-n)])
+        (let ([bss-specs (make-test-symbols #"m_bss_" (u8 #x0f) (u8 3) 0 bss-n)])
+          (let ([undef-specs (make-test-symbols #"m_undef_" (u8 #x01) (u8 0) 0 undef-n)])
+            (let ([all-specs (append* (varargs list text-specs const-specs bss-specs undef-specs))])
+              (match-define (tuple2 sym-bytes str-bytes) (encode-symbol-table all-specs))
+              (let ([text-reloc-entries (build-mach-o-relocs all-specs 0 4 0)])
+                (let ([const-reloc-entries (build-mach-o-relocs all-specs 0 8 1)])
+                  (let ([text-reloc-bytes (encode-relocations text-reloc-entries)])
+                    (let ([const-reloc-bytes (encode-relocations const-reloc-entries)])
+                      (let ([text-data (make-bytes 64)])
+                        (let ([const-data (make-bytes 32)])
+                          (let ([text-off 0])
+                            (let ([const-off (bytes-length text-data)])
+                              (let ([text-reloc-off (+ const-off (bytes-length const-data))])
+                                (let ([const-reloc-off (+ text-reloc-off (bytes-length text-reloc-bytes))])
+                                  (let ([sym-off (+ const-reloc-off (bytes-length const-reloc-bytes))])
+                                    (let ([str-off (+ sym-off (bytes-length sym-bytes))])
+                                      (let ([image
+                                             (bytes-append
+                                               (varargs list
+                                                 text-data
+                                                 const-data
+                                                 text-reloc-bytes
+                                                 const-reloc-bytes
+                                                 sym-bytes
+                                                 str-bytes))])
+                                        (let ([mach-o
+                                               (mach-o-file
+                                                 (mach-o-header
+                                                   (u32 #xFEEDFACF)
+                                                   (u32 #x01000007)
+                                                   (u32 3)
+                                                   (u32 1)
+                                                   (u32 2)
+                                                   (u32 0)
+                                                   (u32 0)
+                                                   (u32 0))
+                                                 (varargs list
+                                                   (lc-load-segment64
+                                                     (load-segment64
+                                                       #""
+                                                       (u64 0)
+                                                       (u64 256)
+                                                       (u64 0)
+                                                       (u64 (+ const-off (bytes-length const-data)))
+                                                       (u32 7)
+                                                       (u32 7)
+                                                       (u32 0)
+                                                       (varargs list
+                                                         (section64
+                                                           #"__text" #"__TEXT"
+                                                           (u64 0) (u64 (bytes-length text-data))
+                                                           (u32 text-off) (u32 4)
+                                                           (u32 text-reloc-off) (u32 (length text-reloc-entries))
+                                                           (u32 0))
+                                                         (section64
+                                                           #"__const" #"__TEXT"
+                                                           (u64 64) (u64 (bytes-length const-data))
+                                                           (u32 const-off) (u32 3)
+                                                           (u32 const-reloc-off) (u32 (length const-reloc-entries))
+                                                           (u32 0))
+                                                         (section64
+                                                           #"__common" #"__DATA"
+                                                           (u64 128) (u64 64)
+                                                           (u32 0) (u32 3)
+                                                           (u32 0) (u32 0)
+                                                           (u32 1)))))
+                                                   (lc-symbol-table
+                                                     (symbol-table
+                                                       (u32 sym-off)
+                                                       (u32 (length all-specs))
+                                                       (u32 str-off)
+                                                       (u32 (bytes-length str-bytes)))))
+                                                 (mach-o-raw-contents-abstract
+                                                   (lambda ([start : Int] [size : Int])
+                                                     (subbytes image start (+ start size)))))])
+                                          (case (parse-mach-o mach-o)
+                                            [(left err) (just (failure err))]
+                                            [(right parsed)
+                                             (match-define (program-section _ parsed-text-relocs parsed-text-syms _)
+                                               (parsed-mach-o-text-section parsed))
+                                             (match-define (program-section _ parsed-const-relocs parsed-const-syms _)
+                                               (parsed-mach-o-const-section parsed))
+                                             (match-define (zero-data-section _ _ parsed-bss-syms)
+                                               (parsed-mach-o-zero-data-section parsed))
+                                             ((and-check
+                                                (varargs list
+                                                  (lambda ()
+                                                    (check-mach-o-relocations parsed-text-relocs all-specs 4 0))
+                                                  (lambda ()
+                                                    (check-mach-o-relocations parsed-const-relocs all-specs 8 1))
+                                                  (lambda ()
+                                                    (check-defined-symbols parsed-text-syms text-specs 0))
+                                                  (lambda ()
+                                                    (check-defined-symbols parsed-const-syms const-specs 64))
+                                                  (lambda ()
+                                                    (check-defined-symbols parsed-bss-syms bss-specs 128)))))]))))))))))))))))))))))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (yunit/main stderr
+    (varargs list
+      (test-case #"round-trip: 0 symbols" (test-round-trip-mach-o 0 0 0 0))
+      (test-case #"round-trip: 1 symbol" (test-round-trip-mach-o 1 0 0 0))
+      (test-case #"round-trip: 2 symbols" (test-round-trip-mach-o 1 1 0 0))
+      (test-case #"round-trip: 7 symbols (all kinds)" (test-round-trip-mach-o 2 2 1 2))
+      (test-case #"round-trip: 16 symbols (power of 2)" (test-round-trip-mach-o 5 4 3 4))
+      (test-case #"round-trip: 25 symbols (deep tree)" (test-round-trip-mach-o 7 6 5 7)))))

@@ -1,6 +1,7 @@
 #:module (structured-mach-o)
 #:import {
   (aligned-bytes)
+  (data index-tree)
   (either)
   (formats mach-o)
   (list)
@@ -133,36 +134,36 @@
      (= (u8->s64 section) 3)]))
 
 
-(define (lookup-symbol [symbols : (List SymbolTableEntry)] [symbol-num : Int])
-  : (Maybe SymbolTableEntry)
-  (list-ref symbols symbol-num))
-
 (define (resolve-relocations
           [relocations : (List RelocationEntry)]
-          [symbols : (List SymbolTableEntry)]) : (List (Relocation MachORelocationKind))
+          [symbol-names : (IndexTree Bytes)]) : (List (Relocation MachORelocationKind))
   (map
     (lambda ([entry : RelocationEntry]) : (Relocation MachORelocationKind)
       (case entry
         [(relocation-entry address symbol-num type)
-         (case (lookup-symbol symbols (u32->s64 symbol-num))
+         (case (index-tree-ref symbol-names (u32->s64 symbol-num))
            [(nothing) (panic #"Not a valid symbol number")]
-           [(just symbol-entry)
+           [(just symbol-name)
             (relocation
               (u8->relocation-kind type)
               (u32->s64 address)
-              (symbol-table-entry-name symbol-entry))])]))
+              symbol-name)])]))
     relocations))
 
 
 (define (parse-mach-o [mach-o : MachOFile]) : (Either Bytes ParsedMachO)
   (match-define all-symbols (read-symbol-table mach-o))
+  (match-define symbol-names (list->index-tree/map symbol-table-entry-name all-symbols))
   (right
     (parsed-mach-o
-      (parse-text-section mach-o all-symbols)
-      (parse-const-section mach-o all-symbols)
+      (parse-text-section mach-o all-symbols symbol-names)
+      (parse-const-section mach-o all-symbols symbol-names)
       (parse-common-data-section mach-o all-symbols))))
 
-(define (parse-text-section [mach-o : MachOFile] [symbols : (List SymbolTableEntry)])
+(define (parse-text-section
+          [mach-o : MachOFile]
+          [symbols : (List SymbolTableEntry)]
+          [symbol-names : (IndexTree Bytes)])
   : (ProgramSection MachORelocationKind)
   (case mach-o
     [(mach-o-file _header load-commands contents)
@@ -176,11 +177,14 @@
         (match-define address (u64->s64 address))
         (program-section
           (aligned-bytes (mach-o-raw-contents-subbytes contents offset size) alignment)
-          (resolve-relocations (read-relocations num-relocations relocation-offset contents) symbols)
+          (resolve-relocations (read-relocations num-relocations relocation-offset contents) symbol-names)
           (symbol-entries->defined-symbols address (filter text-symbol? symbols))
           (empty))])]))
 
-(define (parse-const-section [mach-o : MachOFile] [symbols : (List SymbolTableEntry)])
+(define (parse-const-section
+          [mach-o : MachOFile]
+          [symbols : (List SymbolTableEntry)]
+          [symbol-names : (IndexTree Bytes)])
   : (ProgramSection MachORelocationKind)
   (case mach-o
     [(mach-o-file _header load-commands contents)
@@ -194,7 +198,7 @@
         (match-define address (u64->s64 address))
         (program-section
           (aligned-bytes (mach-o-raw-contents-subbytes contents offset size) alignment)
-          (resolve-relocations (read-relocations num-relocations relocation-offset contents) symbols)
+          (resolve-relocations (read-relocations num-relocations relocation-offset contents) symbol-names)
           (symbol-entries->defined-symbols address (filter const-symbol? symbols))
           (empty))])]))
 
