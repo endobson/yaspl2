@@ -316,6 +316,43 @@ yaspl_bootstrap_library(
     ],
 )
 
+yaspl_bootstrap_library(
+    name = "wasm-linker",
+    srcs = ["wasm-linker.yaspl"],
+    deps = [
+        "//libraries/data:bytes",
+        "//libraries/data:dict",
+        "//libraries/data:either",
+        "//libraries/data:join-list",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:numbers",
+        "//libraries/data:ordering",
+        "//libraries/data:set",
+        "//libraries/data:tuples",
+        "//libraries/formats:web-assembly",
+        "//libraries/formats:web-assembly-object",
+    ],
+)
+
+yaspl_test(
+    name = "wasm-linker-test",
+    srcs = ["wasm-linker-test.yaspl"],
+    deps = [
+        ":wasm-linker",
+        "//libraries:yunit",
+        "//libraries/data:bytes",
+        "//libraries/data:either",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:tuples",
+        "//libraries/formats:web-assembly",
+        "//libraries/formats:web-assembly-object",
+    ],
+)
+
 yaspl_library(
     name = "wasm-runtime",
     srcs = ["wasm-runtime.yaspl"],
