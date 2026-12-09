@@ -2,11 +2,13 @@
 #:import {
   (bytes)
   (data lifted-primitives)
+  (either)
   (formats web-assembly)
   (join-list)
   (list)
   (maybe)
   (prim)
+  (tuples)
   (yunit)
 }
 (export
@@ -76,7 +78,7 @@
            (bytes-append
              (varargs list
                #"\x00asm\x01\x00\x00\x00"
-               ;; Section 1: Type (1: () -> (), actually (i32) -> (i64))
+               ;; Section 1: Type (i32) -> (i64)
                #"\x01\x06\x01\x60\x01\x7F\x01\x7E"
                ;; Section 2: Import ("m" "f" func 0)
                #"\x02\x07\x01\x01m\x01f\x00\x00"
@@ -163,145 +165,527 @@
                #"\x0A\x0B\x01\x09\x03\x02\x7E\x01\x7F\x01\x7E\x01\x0B"))])
       (expect-equal/bytes (module->binary-bytes m) expected))))
 
+(define (check-uleb5-roundtrip [v : Int] [expected : Bytes]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (unsigned-leb128/5 v)
+      [(nothing) (just (failure #"Expected Just from unsigned-leb128/5"))]
+      [(just encoded)
+       (case (expect-equal/bytes encoded expected)
+         [(just err) (just err)]
+         [(nothing)
+          (case (read-unsigned-leb128 encoded 0 (bytes-length encoded))
+            [(left err) (just (failure err))]
+            [(right (tuple2 (lifted-int decoded) (lifted-int end)))
+             ((and-check
+                (varargs list
+                  (lambda () (expect-equal/int decoded v))
+                  (lambda () (expect-equal/int end 5)))))])])])))
+
+(define (check-sleb5-roundtrip [v : Int] [expected : Bytes]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (signed-leb128/5 v)
+      [(nothing) (just (failure #"Expected Just from signed-leb128/5"))]
+      [(just encoded)
+       (case (expect-equal/bytes encoded expected)
+         [(just err) (just err)]
+         [(nothing)
+          (case (read-signed-leb128 encoded 0 (bytes-length encoded))
+            [(left err) (just (failure err))]
+            [(right (tuple2 (lifted-int decoded) (lifted-int end)))
+             ((and-check
+                (varargs list
+                  (lambda () (expect-equal/int decoded v))
+                  (lambda () (expect-equal/int end 5)))))])])])))
+
+(define (check-uleb10-roundtrip [v : Int]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (unsigned-leb128/10 v)
+      [(nothing) (just (failure #"Expected Just from unsigned-leb128/10"))]
+      [(just encoded)
+       (case (expect-equal/int (bytes-length encoded) 10)
+         [(just err) (just err)]
+         [(nothing)
+          (case (read-unsigned-leb128 encoded 0 (bytes-length encoded))
+            [(left err) (just (failure err))]
+            [(right (tuple2 (lifted-int decoded) (lifted-int end)))
+             ((and-check
+                (varargs list
+                  (lambda () (expect-equal/int decoded v))
+                  (lambda () (expect-equal/int end 10)))))])])])))
+
+(define (check-sleb10-roundtrip [v : Int]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (let ([encoded (signed-leb128/10 v)])
+      (case (expect-equal/int (bytes-length encoded) 10)
+        [(just err) (just err)]
+        [(nothing)
+         (case (read-signed-leb128 encoded 0 (bytes-length encoded))
+           [(left err) (just (failure err))]
+           [(right (tuple2 (lifted-int decoded) (lifted-int end)))
+            ((and-check
+               (varargs list
+                 (lambda () (expect-equal/int decoded v))
+                 (lambda () (expect-equal/int end 10)))))])]))))
+
+(define (check-nothing-bytes [m : (Maybe Bytes)]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    ((expect-equal (eq/maybe (eq/bytes))) m (nothing))))
+
+(define (check-just-bytes [m : (Maybe Bytes)] [expected : Bytes]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    ((expect-equal (eq/maybe (eq/bytes))) m (just expected))))
+
+(define (check-decode-fails [res : (Either Bytes (Tuple2 LiftedInt LiftedInt))])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case res
+      [(left _) (nothing)]
+      [(right _) (just (failure #"Expected LEB128 decode failure"))])))
+
+(define (check-decode-ok
+          [res : (Either Bytes (Tuple2 LiftedInt LiftedInt))]
+          [expected-val : Int]
+          [expected-end : Int])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case res
+      [(left err) (just (failure err))]
+      [(right (tuple2 (lifted-int val) (lifted-int end)))
+       ((and-check
+          (varargs list
+            (lambda () (expect-equal/int val expected-val))
+            (lambda () (expect-equal/int end expected-end)))))])))
+
+(define (test-bytes-le-helpers) : (Maybe FailedAssertion)
+  (match-define buf (make-bytes 10))
+  (begin
+    (bytes-set!/i64-le buf 1 (bitwise-ior (logical-shift-left #x01020304 32) #x05060708))
+    ((and-check
+       (varargs list
+         (check-just-bytes (bytes/i32-le 0) #"\x00\x00\x00\x00")
+         (check-just-bytes (bytes/i32-le (- 0 1)) #"\xFF\xFF\xFF\xFF")
+         (check-just-bytes (bytes/i32-le (- 0 2147483648)) #"\x00\x00\x00\x80")
+         (check-just-bytes (bytes/i32-le 2147483647) #"\xFF\xFF\xFF\x7F")
+         (check-just-bytes (bytes/i32-le 4294967295) #"\xFF\xFF\xFF\xFF")
+         (check-just-bytes (bytes/i32-le #x12345678) #"\x78\x56\x34\x12")
+         ;; Construct -2147483649 via shift so the x86-64 compiler doesn't fold a negative imm64.
+         (check-nothing-bytes (bytes/i32-le (- 0 (+ (logical-shift-left 1 31) 1))))
+         (check-nothing-bytes (bytes/i32-le 4294967296))
+         (lambda () (expect-equal/bytes (bytes/i64-le 0) #"\x00\x00\x00\x00\x00\x00\x00\x00"))
+         (lambda () (expect-equal/bytes (bytes/i64-le (- 0 1)) #"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF"))
+         (lambda ()
+           (expect-equal/bytes
+             (bytes/i64-le (- 0 (logical-shift-left 1 63)))
+             #"\x00\x00\x00\x00\x00\x00\x00\x80"))
+         (lambda ()
+           (expect-equal/bytes
+             (bytes/i64-le 9223372036854775807)
+             #"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x7F"))
+         (lambda ()
+           (expect-equal/bytes buf #"\x00\x08\x07\x06\x05\x04\x03\x02\x01\x00")))))))
+
+(define (check-reloc-entry
+          [r : WasmRelocation]
+          [off : Int]
+          [idx : Int]
+          [addend : Int]
+          [code : Int]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    ((and-check
+       (varargs list
+         (lambda () (expect-equal/int (wasm-relocation-offset r) off))
+         (lambda () (expect-equal/int (wasm-relocation-index r) idx))
+         (lambda () (expect-equal/int (wasm-relocation-addend r) addend))
+         (lambda () (expect-equal/int (wasm-reloc-type->code (wasm-relocation-type r)) code)))))))
+
+(define (test-all-reloc-instructions) : (Maybe FailedAssertion)
+  (match-define encoded+relocs
+    (encode-function-body/relocs
+      (varargs list (i64))
+      (varargs list
+        (reloc-const-i64-memory-addr-inst 3 4)
+        (block-inst (empty-block-type)
+          (varargs list
+            (reloc-call-inst 7 0)
+            (reloc-global-get-inst 9 0)))
+        (loop-inst (empty-block-type)
+          (varargs list
+            (reloc-global-set-inst 10 1)
+            (reloc-call-indirect-inst 4 0)))
+        (if-inst (empty-block-type)
+          (varargs list (reloc-return-call-inst 12 3))
+          (empty))
+        (if-inst (value-block-type (i64))
+          (varargs list (reloc-const-i64-table-index-inst 11))
+          (varargs list (reloc-return-call-indirect-inst 2 0))))))
+  (match-define (tuple2 body relocs) encoded+relocs)
+  ;; locals: [0x01, 0x01, 0x7E] = 3 bytes (pos=3)
+  ;; const-i64-memory-addr: 11 bytes (pos=14), reloc at 4
+  ;; block (2): pos=16; call (6): reloc at 17, pos=22; global.get (6): reloc at 23, pos=28; end (1): pos=29
+  ;; loop (2): pos=31; global.set (6): reloc at 32, pos=37; call_indirect (7): reloc at 38, pos=44; end (1): pos=45
+  ;; if (2): pos=47; return_call (6): reloc at 48, pos=53; end (1): pos=54
+  ;; if i64 (2): pos=56; table_index (11): reloc at 57, pos=67; else (1): pos=68; return_call_indirect (7): reloc at 69, pos=75; end (1): pos=76
+  ;; end func (1): len=77
+  (case (expect-equal/int (bytes-length body) 77)
+    [(just err) (just err)]
+    [(nothing)
+     (case (expect-equal/int (length relocs) 8)
+       [(just err) (just err)]
+       [(nothing)
+        (case relocs
+          [(cons r0 (cons r1 (cons r2 (cons r3 (cons r4 (cons r5 (cons r6 (cons r7 (empty)))))))))
+           ((and-check
+              (varargs list
+                (check-reloc-entry r0 4 3 4 15)
+                (check-reloc-entry r1 17 7 0 0)
+                (check-reloc-entry r2 23 9 0 7)
+                (check-reloc-entry r3 32 10 0 7)
+                (check-reloc-entry r4 38 4 0 6)
+                (check-reloc-entry r5 48 12 0 0)
+                (check-reloc-entry r6 57 11 0 18)
+                (check-reloc-entry r7 69 2 0 6)
+                (lambda () (expect-equal/int (u8->s64 (bytes-ref body 47)) #x12))
+                (lambda () (expect-equal/bytes (subbytes body 48 53) #"\x83\x80\x80\x80\x00")))))]
+          [_ (just (failure #"Unexpected relocation list"))])])]))
+
+(define (check-reloc-meta
+          [rt : WasmRelocType]
+          [expected-code : Int]
+          [expected-addend : Boolean]
+          [expected-width : Int]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (match-define code (wasm-reloc-type->code rt))
+    ((and-check
+       (varargs list
+         (lambda () (expect-equal/int code expected-code))
+         (lambda ()
+           (case (code->wasm-reloc-type code)
+             [(nothing) (just (failure #"Expected Just from code->wasm-reloc-type"))]
+             [(just rt2) (expect-equal/int (wasm-reloc-type->code rt2) expected-code)]))
+         (lambda () (expect-equal/boolean (wasm-reloc-has-addend? rt) expected-addend))
+         (lambda () (expect-equal/int (wasm-reloc-byte-width rt) expected-width)))))))
+
+(define (test-reloc-type-metadata) : (Maybe FailedAssertion)
+  ((and-check
+     (varargs list
+       (check-reloc-meta (r-wasm-function-index-leb) 0 #f 5)
+       (check-reloc-meta (r-wasm-table-index-sleb) 1 #f 5)
+       (check-reloc-meta (r-wasm-table-index-i32) 2 #f 4)
+       (check-reloc-meta (r-wasm-memory-addr-leb) 3 #t 5)
+       (check-reloc-meta (r-wasm-memory-addr-sleb) 4 #t 5)
+       (check-reloc-meta (r-wasm-memory-addr-i32) 5 #t 4)
+       (check-reloc-meta (r-wasm-type-index-leb) 6 #f 5)
+       (check-reloc-meta (r-wasm-global-index-leb) 7 #f 5)
+       (check-reloc-meta (r-wasm-memory-addr-leb64) 14 #t 10)
+       (check-reloc-meta (r-wasm-memory-addr-sleb64) 15 #t 10)
+       (check-reloc-meta (r-wasm-memory-addr-i64) 16 #t 8)
+       (check-reloc-meta (r-wasm-table-index-sleb64) 18 #f 10)
+       (check-reloc-meta (r-wasm-table-index-i64) 19 #f 8)
+       (lambda () (expect-equal/boolean (case (code->wasm-reloc-type (- 0 1)) [(nothing) #t] [_ #f]) #t))
+       (lambda () (expect-equal/boolean (case (code->wasm-reloc-type 8) [(nothing) #t] [_ #f]) #t))
+       (lambda () (expect-equal/boolean (case (code->wasm-reloc-type 13) [(nothing) #t] [_ #f]) #t))
+       (lambda () (expect-equal/boolean (case (code->wasm-reloc-type 20) [(nothing) #t] [_ #f]) #t))))))
+
+(define (test-value-and-type-equality) : (Maybe FailedAssertion)
+  (match-define t1 (function-type (varargs list (i64) (i32)) (varargs list (i64))))
+  (match-define t2 (function-type (varargs list (i64) (i32)) (varargs list (i64))))
+  (match-define t3 (function-type (varargs list (i64)) (varargs list (i64))))
+  (match-define t4 (function-type (varargs list (i64) (i32)) (varargs list (i32))))
+  ((and-check
+     (varargs list
+       (lambda () (expect-equal/boolean (value-type=? (i32) (i32)) #t))
+       (lambda () (expect-equal/boolean (value-type=? (f32) (f32)) #t))
+       (lambda () (expect-equal/boolean (value-type=? (f64) (f64)) #t))
+       (lambda () (expect-equal/boolean (value-type=? (funcref) (funcref)) #t))
+       (lambda () (expect-equal/boolean (value-type=? (i32) (i64)) #f))
+       (lambda () (expect-equal/boolean (list-value-type=? (empty) (empty)) #t))
+       (lambda () (expect-equal/boolean (list-value-type=? (varargs list (i32)) (varargs list (i32) (i64))) #f))
+       (lambda () (expect-equal/boolean (type=? t1 t2) #t))
+       (lambda () (expect-equal/boolean (type=? t1 t3) #f))
+       (lambda () (expect-equal/boolean (type=? t1 t4) #f))))))
+
+(define (test-global-and-limits-equality) : (Maybe FailedAssertion)
+  (match-define gt1 (global-type #t (i64)))
+  (match-define gt2 (global-type #t (i64)))
+  (match-define gt3 (global-type #f (i64)))
+  (match-define gt4 (global-type #t (i32)))
+  (match-define l1 (limits-min 1))
+  (match-define l2 (limits-min 2))
+  (match-define l3 (limits-min-max 1 4))
+  (match-define l4 (limits-min-max 1 5))
+  ((and-check
+     (varargs list
+       (lambda () (expect-equal/boolean (global-type=? gt1 gt2) #t))
+       (lambda () (expect-equal/boolean (global-type=? gt1 gt3) #f))
+       (lambda () (expect-equal/boolean (global-type=? gt1 gt4) #f))
+       (lambda () (expect-equal/boolean (limits=? l1 (limits-min 1)) #t))
+       (lambda () (expect-equal/boolean (limits=? l1 l2) #f))
+       (lambda () (expect-equal/boolean (limits=? l3 (limits-min-max 1 4)) #t))
+       (lambda () (expect-equal/boolean (limits=? l3 l4) #f))
+       (lambda () (expect-equal/boolean (limits=? l1 l3) #f))))))
+
+(define (test-import-equality) : (Maybe FailedAssertion)
+  (match-define gt1 (global-type #t (i64)))
+  (match-define l1 (limits-min 1))
+  (match-define l3 (limits-min-max 1 4))
+  (match-define imp-fn1 (import #"wasi_snapshot_preview1" #"fd_write" (function-import 0)))
+  (match-define imp-fn2 (import #"wasi_snapshot_preview1" #"fd_write" (function-import 0)))
+  (match-define imp-fn3 (import #"env" #"fd_write" (function-import 0)))
+  (match-define imp-fn4 (import #"wasi_snapshot_preview1" #"fd_read" (function-import 0)))
+  (match-define imp-fn5 (import #"wasi_snapshot_preview1" #"fd_write" (function-import 1)))
+  (match-define imp-tbl (import #"env" #"tbl" (table-import (funcref-reftype) (limits-min 0))))
+  (match-define imp-mem (import #"env" #"mem" (memory-import l1)))
+  (match-define imp-glb (import #"env" #"g" (global-import gt1)))
+  ((and-check
+     (varargs list
+       (lambda () (expect-equal/boolean (import-description=? (function-import 0) (function-import 0)) #t))
+       (lambda () (expect-equal/boolean (import-description=? (function-import 0) (table-import (funcref-reftype) l1)) #f))
+       (lambda () (expect-equal/boolean (import-description=? (memory-import l3) (memory-import l3)) #t))
+       (lambda () (expect-equal/boolean (import=? imp-fn1 imp-fn2) #t))
+       (lambda () (expect-equal/boolean (import=? imp-fn1 imp-fn3) #f))
+       (lambda () (expect-equal/boolean (import=? imp-fn1 imp-fn4) #f))
+       (lambda () (expect-equal/boolean (import=? imp-fn1 imp-fn5) #f))
+       (lambda () (expect-equal/boolean (import=? imp-tbl imp-tbl) #t))
+       (lambda () (expect-equal/boolean (import=? imp-mem imp-mem) #t))
+       (lambda () (expect-equal/boolean (import=? imp-glb imp-glb) #t))
+       (lambda () (expect-equal/boolean (import=? imp-tbl imp-mem) #f))))))
+
+(define (test-decode-leb128-boundaries) : (Maybe FailedAssertion)
+  ((and-check
+     (varargs list
+       (check-decode-fails (read-unsigned-leb128 #"\x80" 0 1))
+       (check-decode-fails (read-unsigned-leb128 #"\x80\x01" 0 1))
+       (check-decode-ok (read-unsigned-leb128 #"\x80\x01" 0 2) 128 2)
+       (check-decode-fails (read-unsigned-leb128 #"\x00" 0 0))
+       (check-decode-fails (read-unsigned-leb128 #"\x00" (- 0 1) 1))
+       (check-decode-fails (read-unsigned-leb128 #"\x00" 0 (- 0 1)))
+       (check-decode-fails
+         (read-unsigned-leb128 #"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x01" 0 10))
+       (check-decode-fails
+         (read-unsigned-leb128 #"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x00" 0 11))
+       (check-decode-ok
+         (read-unsigned-leb128 #"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x00" 0 10)
+         9223372036854775807 10)
+       (check-decode-fails (read-signed-leb128 #"\xC0\x00" 0 1))
+       (check-decode-ok (read-signed-leb128 #"\xC0\x00" 0 2) 64 2)
+       (check-decode-fails (read-signed-leb128 #"\x00" (- 0 1) 1))
+       (check-decode-fails (read-signed-leb128 #"\x00" 0 (- 0 1)))
+       (check-decode-fails
+         (read-signed-leb128 #"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x02" 0 10))
+       (check-decode-fails
+         (read-signed-leb128 #"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x7E" 0 10))
+       (check-decode-fails
+         (read-signed-leb128 #"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x00" 0 11))))))
+
+(define (leb-tests) : (List TestCase)
+  (varargs list
+    ;; unsigned LEB128
+    (test-case #"uleb 0" (check-uleb 0 #"\x00"))
+    (test-case #"uleb 127" (check-uleb 127 #"\x7F"))
+    (test-case #"uleb 128" (check-uleb 128 #"\x80\x01"))
+    (test-case #"uleb 129" (check-uleb 129 #"\x81\x01"))
+    (test-case #"uleb 16383" (check-uleb 16383 #"\xFF\x7F"))
+    (test-case #"uleb 16384" (check-uleb 16384 #"\x80\x80\x01"))
+    (test-case #"uleb 624485" (check-uleb 624485 #"\xE5\x8E\x26"))
+    ;; signed LEB128
+    (test-case #"sleb 0" (check-sleb 0 #"\x00"))
+    (test-case #"sleb 63" (check-sleb 63 #"\x3F"))
+    (test-case #"sleb 64" (check-sleb 64 #"\xC0\x00"))
+    (test-case #"sleb 127" (check-sleb 127 #"\xFF\x00"))
+    (test-case #"sleb 128" (check-sleb 128 #"\x80\x01"))
+    (test-case #"sleb -1" (check-sleb (- 0 1) #"\x7F"))
+    (test-case #"sleb -64" (check-sleb (- 0 64) #"\x40"))
+    (test-case #"sleb -65" (check-sleb (- 0 65) #"\xBF\x7F"))
+    (test-case #"sleb -128" (check-sleb (- 0 128) #"\x80\x7F"))
+    (test-case #"sleb -129" (check-sleb (- 0 129) #"\xFF\x7E"))
+    (test-case #"sleb -123456" (check-sleb (- 0 123456) #"\xC0\xBB\x78"))
+    (test-case #"sleb -624485" (check-sleb (- 0 624485) #"\x9B\xF1\x59"))
+    (test-case #"sleb INT64_MIN"
+      (check-sleb (- 0 (logical-shift-left 1 63))
+                  #"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x7F"))
+    (test-case #"sleb INT64_MAX"
+      (check-sleb 9223372036854775807
+                  #"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x00"))))
+
+(define (section-and-cmp-tests) : (List TestCase)
+  (varargs list
+    ;; module sections
+    (test-case #"empty module" test-empty-module)
+    (test-case #"all sections 1..11" test-all-sections)
+    (test-case #"imports and exports" test-imports-and-exports)
+    (test-case #"run-length encoded locals" test-rle-locals)
+    ;; constants
+    (test-case #"const-i32-inst" (check-inst (const-i32-inst (- 0 65)) #"\x41\xBF\x7F"))
+    (test-case #"const-i32-inst INT32_MIN"
+      (check-inst (const-i32-inst (- 0 2147483648)) #"\x41\x80\x80\x80\x80\x78"))
+    (test-case #"const-i32-inst INT32_MAX"
+      (check-inst (const-i32-inst 2147483647) #"\x41\xFF\xFF\xFF\xFF\x07"))
+    (test-case #"const-i64-inst" (check-inst (const-i64-inst (- 0 129)) #"\x42\xFF\x7E"))
+    ;; i32 comparisons
+    (test-case #"eqz-i32-inst" (check-inst (eqz-i32-inst) #"\x45"))
+    (test-case #"eq-i32-inst" (check-inst (eq-i32-inst) #"\x46"))
+    (test-case #"ne-i32-inst" (check-inst (ne-i32-inst) #"\x47"))
+    (test-case #"lt-s-i32-inst" (check-inst (lt-s-i32-inst) #"\x48"))
+    (test-case #"lt-u-i32-inst" (check-inst (lt-u-i32-inst) #"\x49"))
+    (test-case #"gt-s-i32-inst" (check-inst (gt-s-i32-inst) #"\x4A"))
+    (test-case #"gt-u-i32-inst" (check-inst (gt-u-i32-inst) #"\x4B"))
+    (test-case #"le-s-i32-inst" (check-inst (le-s-i32-inst) #"\x4C"))
+    (test-case #"le-u-i32-inst" (check-inst (le-u-i32-inst) #"\x4D"))
+    (test-case #"ge-s-i32-inst" (check-inst (ge-s-i32-inst) #"\x4E"))
+    (test-case #"ge-u-i32-inst" (check-inst (ge-u-i32-inst) #"\x4F"))
+    ;; i64 comparisons
+    (test-case #"eqz-i64-inst" (check-inst (eqz-i64-inst) #"\x50"))
+    (test-case #"eq-i64-inst" (check-inst (eq-i64-inst) #"\x51"))
+    (test-case #"ne-i64-inst" (check-inst (ne-i64-inst) #"\x52"))
+    (test-case #"lt-s-i64-inst" (check-inst (lt-s-i64-inst) #"\x53"))
+    (test-case #"lt-u-i64-inst" (check-inst (lt-u-i64-inst) #"\x54"))
+    (test-case #"gt-s-i64-inst" (check-inst (gt-s-i64-inst) #"\x55"))
+    (test-case #"gt-u-i64-inst" (check-inst (gt-u-i64-inst) #"\x56"))
+    (test-case #"le-s-i64-inst" (check-inst (le-s-i64-inst) #"\x57"))
+    (test-case #"le-u-i64-inst" (check-inst (le-u-i64-inst) #"\x58"))
+    (test-case #"ge-s-i64-inst" (check-inst (ge-s-i64-inst) #"\x59"))
+    (test-case #"ge-u-i64-inst" (check-inst (ge-u-i64-inst) #"\x5A"))))
+
+(define (arith-tests) : (List TestCase)
+  (varargs list
+    ;; i32 arithmetic & bitwise
+    (test-case #"add-i32-inst" (check-inst (add-i32-inst) #"\x6A"))
+    (test-case #"sub-i32-inst" (check-inst (sub-i32-inst) #"\x6B"))
+    (test-case #"mul-i32-inst" (check-inst (mul-i32-inst) #"\x6C"))
+    (test-case #"div-s-i32-inst" (check-inst (div-s-i32-inst) #"\x6D"))
+    (test-case #"div-u-i32-inst" (check-inst (div-u-i32-inst) #"\x6E"))
+    (test-case #"rem-s-i32-inst" (check-inst (rem-s-i32-inst) #"\x6F"))
+    (test-case #"rem-u-i32-inst" (check-inst (rem-u-i32-inst) #"\x70"))
+    (test-case #"and-i32-inst" (check-inst (and-i32-inst) #"\x71"))
+    (test-case #"or-i32-inst" (check-inst (or-i32-inst) #"\x72"))
+    (test-case #"xor-i32-inst" (check-inst (xor-i32-inst) #"\x73"))
+    (test-case #"shl-i32-inst" (check-inst (shl-i32-inst) #"\x74"))
+    (test-case #"shr-s-i32-inst" (check-inst (shr-s-i32-inst) #"\x75"))
+    (test-case #"shr-u-i32-inst" (check-inst (shr-u-i32-inst) #"\x76"))
+    ;; i64 arithmetic & bitwise
+    (test-case #"add-i64-inst" (check-inst (add-i64-inst) #"\x7C"))
+    (test-case #"sub-i64-inst" (check-inst (sub-i64-inst) #"\x7D"))
+    (test-case #"mul-i64-inst" (check-inst (mul-i64-inst) #"\x7E"))
+    (test-case #"div-s-i64-inst" (check-inst (div-s-i64-inst) #"\x7F"))
+    (test-case #"div-u-i64-inst" (check-inst (div-u-i64-inst) #"\x80"))
+    (test-case #"rem-s-i64-inst" (check-inst (rem-s-i64-inst) #"\x81"))
+    (test-case #"rem-u-i64-inst" (check-inst (rem-u-i64-inst) #"\x82"))
+    (test-case #"and-i64-inst" (check-inst (and-i64-inst) #"\x83"))
+    (test-case #"or-i64-inst" (check-inst (or-i64-inst) #"\x84"))
+    (test-case #"xor-i64-inst" (check-inst (xor-i64-inst) #"\x85"))
+    (test-case #"shl-i64-inst" (check-inst (shl-i64-inst) #"\x86"))
+    (test-case #"shr-s-i64-inst" (check-inst (shr-s-i64-inst) #"\x87"))
+    (test-case #"shr-u-i64-inst" (check-inst (shr-u-i64-inst) #"\x88"))
+    ;; conversions
+    (test-case #"wrap-i64-i32-inst" (check-inst (wrap-i64-i32-inst) #"\xA7"))
+    (test-case #"extend-i32-s-i64-inst" (check-inst (extend-i32-s-i64-inst) #"\xAC"))
+    (test-case #"extend-i32-u-i64-inst" (check-inst (extend-i32-u-i64-inst) #"\xAD"))))
+
+(define (memory-and-control-tests) : (List TestCase)
+  (varargs list
+    ;; memory ops
+    (test-case #"load-i32-inst" (check-inst (load-i32-inst 2 16) #"\x28\x02\x10"))
+    (test-case #"load-i64-inst" (check-inst (load-i64-inst 3 128) #"\x29\x03\x80\x01"))
+    (test-case #"load8-u-i32-inst" (check-inst (load8-u-i32-inst 0 0) #"\x2D\x00\x00"))
+    (test-case #"load8-s-i64-inst" (check-inst (load8-s-i64-inst 0 1) #"\x30\x00\x01"))
+    (test-case #"load8-u-i64-inst" (check-inst (load8-u-i64-inst 0 2) #"\x31\x00\x02"))
+    (test-case #"load32-s-i64-inst" (check-inst (load32-s-i64-inst 2 4) #"\x34\x02\x04"))
+    (test-case #"load32-u-i64-inst" (check-inst (load32-u-i64-inst 2 8) #"\x35\x02\x08"))
+    (test-case #"store-i32-inst" (check-inst (store-i32-inst 2 0) #"\x36\x02\x00"))
+    (test-case #"store-i64-inst" (check-inst (store-i64-inst 3 8) #"\x37\x03\x08"))
+    (test-case #"store8-i32-inst" (check-inst (store8-i32-inst 0 3) #"\x3A\x00\x03"))
+    (test-case #"store8-i64-inst" (check-inst (store8-i64-inst 0 4) #"\x3C\x00\x04"))
+    (test-case #"store32-i64-inst" (check-inst (store32-i64-inst 2 12) #"\x3E\x02\x0C"))
+    (test-case #"memory-size-inst" (check-inst (memory-size-inst) #"\x3F\x00"))
+    (test-case #"memory-grow-inst" (check-inst (memory-grow-inst) #"\x40\x00"))
+    ;; locals & globals
+    (test-case #"local-get-inst" (check-inst (local-get-inst 128) #"\x20\x80\x01"))
+    (test-case #"local-set-inst" (check-inst (local-set-inst 1) #"\x21\x01"))
+    (test-case #"local-tee-inst" (check-inst (local-tee-inst 2) #"\x22\x02"))
+    (test-case #"global-get-inst" (check-inst (global-get-inst 3) #"\x23\x03"))
+    (test-case #"global-set-inst" (check-inst (global-set-inst 4) #"\x24\x04"))
+    ;; control flow
+    (test-case #"unreachable-inst" (check-inst (unreachable-inst) #"\x00"))
+    (test-case #"nop-inst" (check-inst (nop-inst) #"\x01"))
+    (test-case #"block-inst"
+      (check-inst (block-inst (empty-block-type) (varargs list (nop-inst))) #"\x02\x40\x01\x0B"))
+    (test-case #"loop-inst"
+      (check-inst (loop-inst (value-block-type (i32)) (varargs list (const-i32-inst 1))) #"\x03\x7F\x41\x01\x0B"))
+    (test-case #"if-inst no else"
+      (check-inst (if-inst (type-index-block-type 0) (varargs list (nop-inst)) (empty)) #"\x04\x00\x01\x0B"))
+    (test-case #"if-inst with else"
+      (check-inst (if-inst (empty-block-type) (varargs list (nop-inst)) (varargs list (unreachable-inst)))
+                  #"\x04\x40\x01\x05\x00\x0B"))
+    (test-case #"br-inst" (check-inst (br-inst 0) #"\x0C\x00"))
+    (test-case #"br-if-inst" (check-inst (br-if-inst 1) #"\x0D\x01"))
+    (test-case #"br-table-inst"
+      (check-inst (br-table-inst (varargs list (lifted-int 0) (lifted-int 1)) 2) #"\x0E\x02\x00\x01\x02"))
+    (test-case #"return-inst" (check-inst (return-inst) #"\x0F"))
+    (test-case #"call-inst" (check-inst (call-inst 5) #"\x10\x05"))
+    (test-case #"call-indirect-inst" (check-inst (call-indirect-inst 1 0) #"\x11\x01\x00"))
+    (test-case #"return-call-inst" (check-inst (return-call-inst 2) #"\x12\x02"))
+    (test-case #"return-call-indirect-inst" (check-inst (return-call-indirect-inst 3 0) #"\x13\x03\x00"))
+    (test-case #"drop-inst" (check-inst (drop-inst) #"\x1A"))
+    (test-case #"select-inst" (check-inst (select-inst) #"\x1B"))))
+
+(define (fixed-leb-tests) : (List TestCase)
+  (varargs list
+    (test-case #"uleb5 0" (check-uleb5-roundtrip 0 #"\x80\x80\x80\x80\x00"))
+    (test-case #"uleb5 3" (check-uleb5-roundtrip 3 #"\x83\x80\x80\x80\x00"))
+    (test-case #"uleb5 UINT32_MAX"
+      (check-uleb5-roundtrip 4294967295 #"\xFF\xFF\xFF\xFF\x0F"))
+    (test-case #"uleb5 out of range"
+      (and-check
+        (varargs list
+          (check-nothing-bytes (unsigned-leb128/5 (- 0 1)))
+          (check-nothing-bytes (unsigned-leb128/5 4294967296)))))
+    (test-case #"sleb5 0" (check-sleb5-roundtrip 0 #"\x80\x80\x80\x80\x00"))
+    (test-case #"sleb5 -1" (check-sleb5-roundtrip (- 0 1) #"\xFF\xFF\xFF\xFF\x7F"))
+    (test-case #"sleb5 INT32_MIN"
+      (check-sleb5-roundtrip (- 0 2147483648) #"\x80\x80\x80\x80\x78"))
+    (test-case #"sleb5 INT32_MAX"
+      (check-sleb5-roundtrip 2147483647 #"\xFF\xFF\xFF\xFF\x07"))
+    (test-case #"sleb5 out of range"
+      (and-check
+        (varargs list
+          ;; Construct -2147483649 via shift so the x86-64 compiler doesn't fold a negative imm64.
+          (check-nothing-bytes (signed-leb128/5 (- 0 (+ (logical-shift-left 1 31) 1))))
+          (check-nothing-bytes (signed-leb128/5 2147483648))
+          (check-nothing-bytes (signed-leb128/5 4294967295)))))
+    (test-case #"uleb10 0" (check-uleb10-roundtrip 0))
+    (test-case #"uleb10 1" (check-uleb10-roundtrip 1))
+    (test-case #"uleb10 UINT32_MAX" (check-uleb10-roundtrip 4294967295))
+    (test-case #"uleb10 INT64_MAX" (check-uleb10-roundtrip 9223372036854775807))
+    (test-case #"uleb10 out of range"
+      (and-check
+        (varargs list
+          (check-nothing-bytes (unsigned-leb128/10 (- 0 1)))
+          (check-nothing-bytes (unsigned-leb128/10 (- 0 (logical-shift-left 1 63))))
+          (check-nothing-bytes (unsigned-leb128/10 (logical-shift-left 1 63))))))
+    (test-case #"sleb10 0" (check-sleb10-roundtrip 0))
+    (test-case #"sleb10 -1" (check-sleb10-roundtrip (- 0 1)))
+    (test-case #"sleb10 -1234567890123"
+      (check-sleb10-roundtrip (- 0 (+ (logical-shift-left 287 32) 1912275531))))
+    (test-case #"sleb10 INT64_MIN" (check-sleb10-roundtrip (- 0 (logical-shift-left 1 63))))
+    (test-case #"sleb10 INT64_MAX" (check-sleb10-roundtrip 9223372036854775807))))
+
+(define (reloc-tests) : (List TestCase)
+  (varargs list
+    (test-case #"decode LEB128 boundaries and errors" test-decode-leb128-boundaries)
+    (test-case #"bytes LE helpers" test-bytes-le-helpers)
+    (test-case #"all reloc instructions" test-all-reloc-instructions)
+    (test-case #"reloc type metadata" test-reloc-type-metadata)
+    (test-case #"value and type equality" test-value-and-type-equality)
+    (test-case #"global and limits equality" test-global-and-limits-equality)
+    (test-case #"import equality" test-import-equality)))
+
 (define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
   (yunit/main stderr
-    (varargs list
-      ;; unsigned LEB128
-      (test-case #"uleb 0" (check-uleb 0 #"\x00"))
-      (test-case #"uleb 127" (check-uleb 127 #"\x7F"))
-      (test-case #"uleb 128" (check-uleb 128 #"\x80\x01"))
-      (test-case #"uleb 129" (check-uleb 129 #"\x81\x01"))
-      (test-case #"uleb 16383" (check-uleb 16383 #"\xFF\x7F"))
-      (test-case #"uleb 16384" (check-uleb 16384 #"\x80\x80\x01"))
-      (test-case #"uleb 624485" (check-uleb 624485 #"\xE5\x8E\x26"))
-      ;; signed LEB128
-      (test-case #"sleb 0" (check-sleb 0 #"\x00"))
-      (test-case #"sleb 63" (check-sleb 63 #"\x3F"))
-      (test-case #"sleb 64" (check-sleb 64 #"\xC0\x00"))
-      (test-case #"sleb 127" (check-sleb 127 #"\xFF\x00"))
-      (test-case #"sleb 128" (check-sleb 128 #"\x80\x01"))
-      (test-case #"sleb -1" (check-sleb (- 0 1) #"\x7F"))
-      (test-case #"sleb -64" (check-sleb (- 0 64) #"\x40"))
-      (test-case #"sleb -65" (check-sleb (- 0 65) #"\xBF\x7F"))
-      (test-case #"sleb -128" (check-sleb (- 0 128) #"\x80\x7F"))
-      (test-case #"sleb -129" (check-sleb (- 0 129) #"\xFF\x7E"))
-      (test-case #"sleb -123456" (check-sleb (- 0 123456) #"\xC0\xBB\x78"))
-      (test-case #"sleb -624485" (check-sleb (- 0 624485) #"\x9B\xF1\x59"))
-      (test-case #"sleb INT64_MIN"
-        (check-sleb (logical-shift-left 1 63)
-                    #"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x7F"))
-      (test-case #"sleb INT64_MAX"
-        (check-sleb (- (logical-shift-left 1 63) 1)
-                    #"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x00"))
-      ;; module sections
-      (test-case #"empty module" test-empty-module)
-      (test-case #"all sections 1..11" test-all-sections)
-      (test-case #"imports and exports" test-imports-and-exports)
-      (test-case #"run-length encoded locals" test-rle-locals)
-      ;; constants
-      (test-case #"const-i32-inst" (check-inst (const-i32-inst (- 0 65)) #"\x41\xBF\x7F"))
-      (test-case #"const-i32-inst INT32_MIN"
-        (check-inst (const-i32-inst (- 0 2147483648)) #"\x41\x80\x80\x80\x80\x78"))
-      (test-case #"const-i32-inst INT32_MAX"
-        (check-inst (const-i32-inst 2147483647) #"\x41\xFF\xFF\xFF\xFF\x07"))
-      (test-case #"const-i64-inst" (check-inst (const-i64-inst (- 0 129)) #"\x42\xFF\x7E"))
-      ;; i32 comparisons
-      (test-case #"eqz-i32-inst" (check-inst (eqz-i32-inst) #"\x45"))
-      (test-case #"eq-i32-inst" (check-inst (eq-i32-inst) #"\x46"))
-      (test-case #"ne-i32-inst" (check-inst (ne-i32-inst) #"\x47"))
-      (test-case #"lt-s-i32-inst" (check-inst (lt-s-i32-inst) #"\x48"))
-      (test-case #"lt-u-i32-inst" (check-inst (lt-u-i32-inst) #"\x49"))
-      (test-case #"gt-s-i32-inst" (check-inst (gt-s-i32-inst) #"\x4A"))
-      (test-case #"gt-u-i32-inst" (check-inst (gt-u-i32-inst) #"\x4B"))
-      (test-case #"le-s-i32-inst" (check-inst (le-s-i32-inst) #"\x4C"))
-      (test-case #"le-u-i32-inst" (check-inst (le-u-i32-inst) #"\x4D"))
-      (test-case #"ge-s-i32-inst" (check-inst (ge-s-i32-inst) #"\x4E"))
-      (test-case #"ge-u-i32-inst" (check-inst (ge-u-i32-inst) #"\x4F"))
-      ;; i64 comparisons
-      (test-case #"eqz-i64-inst" (check-inst (eqz-i64-inst) #"\x50"))
-      (test-case #"eq-i64-inst" (check-inst (eq-i64-inst) #"\x51"))
-      (test-case #"ne-i64-inst" (check-inst (ne-i64-inst) #"\x52"))
-      (test-case #"lt-s-i64-inst" (check-inst (lt-s-i64-inst) #"\x53"))
-      (test-case #"lt-u-i64-inst" (check-inst (lt-u-i64-inst) #"\x54"))
-      (test-case #"gt-s-i64-inst" (check-inst (gt-s-i64-inst) #"\x55"))
-      (test-case #"gt-u-i64-inst" (check-inst (gt-u-i64-inst) #"\x56"))
-      (test-case #"le-s-i64-inst" (check-inst (le-s-i64-inst) #"\x57"))
-      (test-case #"le-u-i64-inst" (check-inst (le-u-i64-inst) #"\x58"))
-      (test-case #"ge-s-i64-inst" (check-inst (ge-s-i64-inst) #"\x59"))
-      (test-case #"ge-u-i64-inst" (check-inst (ge-u-i64-inst) #"\x5A"))
-      ;; i32 arithmetic & bitwise
-      (test-case #"add-i32-inst" (check-inst (add-i32-inst) #"\x6A"))
-      (test-case #"sub-i32-inst" (check-inst (sub-i32-inst) #"\x6B"))
-      (test-case #"mul-i32-inst" (check-inst (mul-i32-inst) #"\x6C"))
-      (test-case #"div-s-i32-inst" (check-inst (div-s-i32-inst) #"\x6D"))
-      (test-case #"div-u-i32-inst" (check-inst (div-u-i32-inst) #"\x6E"))
-      (test-case #"rem-s-i32-inst" (check-inst (rem-s-i32-inst) #"\x6F"))
-      (test-case #"rem-u-i32-inst" (check-inst (rem-u-i32-inst) #"\x70"))
-      (test-case #"and-i32-inst" (check-inst (and-i32-inst) #"\x71"))
-      (test-case #"or-i32-inst" (check-inst (or-i32-inst) #"\x72"))
-      (test-case #"xor-i32-inst" (check-inst (xor-i32-inst) #"\x73"))
-      (test-case #"shl-i32-inst" (check-inst (shl-i32-inst) #"\x74"))
-      (test-case #"shr-s-i32-inst" (check-inst (shr-s-i32-inst) #"\x75"))
-      (test-case #"shr-u-i32-inst" (check-inst (shr-u-i32-inst) #"\x76"))
-      ;; i64 arithmetic & bitwise
-      (test-case #"add-i64-inst" (check-inst (add-i64-inst) #"\x7C"))
-      (test-case #"sub-i64-inst" (check-inst (sub-i64-inst) #"\x7D"))
-      (test-case #"mul-i64-inst" (check-inst (mul-i64-inst) #"\x7E"))
-      (test-case #"div-s-i64-inst" (check-inst (div-s-i64-inst) #"\x7F"))
-      (test-case #"div-u-i64-inst" (check-inst (div-u-i64-inst) #"\x80"))
-      (test-case #"rem-s-i64-inst" (check-inst (rem-s-i64-inst) #"\x81"))
-      (test-case #"rem-u-i64-inst" (check-inst (rem-u-i64-inst) #"\x82"))
-      (test-case #"and-i64-inst" (check-inst (and-i64-inst) #"\x83"))
-      (test-case #"or-i64-inst" (check-inst (or-i64-inst) #"\x84"))
-      (test-case #"xor-i64-inst" (check-inst (xor-i64-inst) #"\x85"))
-      (test-case #"shl-i64-inst" (check-inst (shl-i64-inst) #"\x86"))
-      (test-case #"shr-s-i64-inst" (check-inst (shr-s-i64-inst) #"\x87"))
-      (test-case #"shr-u-i64-inst" (check-inst (shr-u-i64-inst) #"\x88"))
-      ;; conversions
-      (test-case #"wrap-i64-i32-inst" (check-inst (wrap-i64-i32-inst) #"\xA7"))
-      (test-case #"extend-i32-s-i64-inst" (check-inst (extend-i32-s-i64-inst) #"\xAC"))
-      (test-case #"extend-i32-u-i64-inst" (check-inst (extend-i32-u-i64-inst) #"\xAD"))
-      ;; memory ops
-      (test-case #"load-i32-inst" (check-inst (load-i32-inst 2 16) #"\x28\x02\x10"))
-      (test-case #"load-i64-inst" (check-inst (load-i64-inst 3 128) #"\x29\x03\x80\x01"))
-      (test-case #"load8-u-i32-inst" (check-inst (load8-u-i32-inst 0 0) #"\x2D\x00\x00"))
-      (test-case #"load8-s-i64-inst" (check-inst (load8-s-i64-inst 0 1) #"\x30\x00\x01"))
-      (test-case #"load8-u-i64-inst" (check-inst (load8-u-i64-inst 0 2) #"\x31\x00\x02"))
-      (test-case #"load32-s-i64-inst" (check-inst (load32-s-i64-inst 2 4) #"\x34\x02\x04"))
-      (test-case #"load32-u-i64-inst" (check-inst (load32-u-i64-inst 2 8) #"\x35\x02\x08"))
-      (test-case #"store-i32-inst" (check-inst (store-i32-inst 2 0) #"\x36\x02\x00"))
-      (test-case #"store-i64-inst" (check-inst (store-i64-inst 3 8) #"\x37\x03\x08"))
-      (test-case #"store8-i32-inst" (check-inst (store8-i32-inst 0 3) #"\x3A\x00\x03"))
-      (test-case #"store8-i64-inst" (check-inst (store8-i64-inst 0 4) #"\x3C\x00\x04"))
-      (test-case #"store32-i64-inst" (check-inst (store32-i64-inst 2 12) #"\x3E\x02\x0C"))
-      (test-case #"memory-size-inst" (check-inst (memory-size-inst) #"\x3F\x00"))
-      (test-case #"memory-grow-inst" (check-inst (memory-grow-inst) #"\x40\x00"))
-      ;; locals & globals
-      (test-case #"local-get-inst" (check-inst (local-get-inst 128) #"\x20\x80\x01"))
-      (test-case #"local-set-inst" (check-inst (local-set-inst 1) #"\x21\x01"))
-      (test-case #"local-tee-inst" (check-inst (local-tee-inst 2) #"\x22\x02"))
-      (test-case #"global-get-inst" (check-inst (global-get-inst 3) #"\x23\x03"))
-      (test-case #"global-set-inst" (check-inst (global-set-inst 4) #"\x24\x04"))
-      ;; control flow
-      (test-case #"unreachable-inst" (check-inst (unreachable-inst) #"\x00"))
-      (test-case #"nop-inst" (check-inst (nop-inst) #"\x01"))
-      (test-case #"block-inst"
-        (check-inst (block-inst (empty-block-type) (varargs list (nop-inst))) #"\x02\x40\x01\x0B"))
-      (test-case #"loop-inst"
-        (check-inst (loop-inst (value-block-type (i32)) (varargs list (const-i32-inst 1))) #"\x03\x7F\x41\x01\x0B"))
-      (test-case #"if-inst no else"
-        (check-inst (if-inst (type-index-block-type 0) (varargs list (nop-inst)) (empty)) #"\x04\x00\x01\x0B"))
-      (test-case #"if-inst with else"
-        (check-inst (if-inst (empty-block-type) (varargs list (nop-inst)) (varargs list (unreachable-inst)))
-                    #"\x04\x40\x01\x05\x00\x0B"))
-      (test-case #"br-inst" (check-inst (br-inst 0) #"\x0C\x00"))
-      (test-case #"br-if-inst" (check-inst (br-if-inst 1) #"\x0D\x01"))
-      (test-case #"br-table-inst"
-        (check-inst (br-table-inst (varargs list (lifted-int 0) (lifted-int 1)) 2) #"\x0E\x02\x00\x01\x02"))
-      (test-case #"return-inst" (check-inst (return-inst) #"\x0F"))
-      (test-case #"call-inst" (check-inst (call-inst 5) #"\x10\x05"))
-      (test-case #"call-indirect-inst" (check-inst (call-indirect-inst 1 0) #"\x11\x01\x00"))
-      (test-case #"return-call-inst" (check-inst (return-call-inst 2) #"\x12\x02"))
-      (test-case #"return-call-indirect-inst" (check-inst (return-call-indirect-inst 3 0) #"\x13\x03\x00"))
-      (test-case #"drop-inst" (check-inst (drop-inst) #"\x1A"))
-      (test-case #"select-inst" (check-inst (select-inst) #"\x1B")))))
+    (append*
+      (varargs list
+        (leb-tests)
+        (section-and-cmp-tests)
+        (arith-tests)
+        (memory-and-control-tests)
+        (fixed-leb-tests)
+        (reloc-tests)))))

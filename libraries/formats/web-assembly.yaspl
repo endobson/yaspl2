@@ -2,6 +2,7 @@
 #:import {
   (bytes)
   (data lifted-primitives)
+  (either)
   (join-list)
   (list)
   (maybe)
@@ -11,7 +12,8 @@
 (export
   (#:types Module Type Import ImportDescription Function Table RefType Limits
            Memory Global GlobalType Export ExportDescription Element Data
-           Instruction ValueType BlockType)
+           Instruction ValueType BlockType
+           WasmRelocType WasmRelocation)
   (#:values module function-type i32 i64 f32 f64 funcref
             empty-block-type value-block-type type-index-block-type
             limits-min limits-min-max funcref-reftype table memory
@@ -23,6 +25,25 @@
             active-element active-data
             no-start
             unsigned-leb128 signed-leb128
+            unsigned-leb128/5 signed-leb128/5 unsigned-leb128/10 signed-leb128/10
+            read-unsigned-leb128 read-signed-leb128
+            bytes/i32-le bytes/i64-le bytes-set!/i64-le
+            value-type=? list-value-type=? type=? global-type=?
+            limits=? import-description=? import=?
+            wasm-relocation wasm-relocation-type wasm-relocation-offset
+            wasm-relocation-index wasm-relocation-addend
+            r-wasm-function-index-leb r-wasm-table-index-sleb r-wasm-table-index-i32
+            r-wasm-memory-addr-leb r-wasm-memory-addr-sleb r-wasm-memory-addr-i32
+            r-wasm-type-index-leb r-wasm-global-index-leb
+            r-wasm-memory-addr-leb64 r-wasm-memory-addr-sleb64 r-wasm-memory-addr-i64
+            r-wasm-table-index-sleb64 r-wasm-table-index-i64
+            wasm-reloc-type->code code->wasm-reloc-type wasm-reloc-has-addend?
+            wasm-reloc-byte-width
+            encode-type-section encode-import-section encode-function-type-indices-section
+            encode-table-section encode-memory-section encode-global-section
+            encode-export-section encode-element-section encode-raw-code-section
+            encode-data-section encode-custom-section encode-vector size-prefixed
+            encode-function-body/relocs
             module->binary-bytes
             const-i32-inst const-i64-inst
             eqz-i32-inst eq-i32-inst ne-i32-inst
@@ -53,7 +74,43 @@
             br-inst br-if-inst br-table-inst
             return-inst call-inst call-indirect-inst
             return-call-inst return-call-indirect-inst
-            drop-inst select-inst))
+            reloc-call-inst reloc-return-call-inst
+            reloc-call-indirect-inst reloc-return-call-indirect-inst
+            reloc-const-i64-memory-addr-inst reloc-const-i64-table-index-inst
+            reloc-global-get-inst reloc-global-set-inst
+            drop-inst select-inst)
+  (#:patterns function-type i32 i64 f32 f64 funcref
+              funcref-reftype limits-min limits-min-max
+              import function-import table-import memory-import global-import
+              global global-type
+              export function-export table-export memory-export global-export
+              active-element active-data
+              const-i32-inst const-i64-inst global-get-inst
+              wasm-relocation
+              r-wasm-function-index-leb r-wasm-table-index-sleb r-wasm-table-index-i32
+              r-wasm-memory-addr-leb r-wasm-memory-addr-sleb r-wasm-memory-addr-i32
+              r-wasm-type-index-leb r-wasm-global-index-leb
+              r-wasm-memory-addr-leb64 r-wasm-memory-addr-sleb64 r-wasm-memory-addr-i64
+              r-wasm-table-index-sleb64 r-wasm-table-index-i64))
+
+;; WebAssembly binary format AST, section/module encoders, and LEB128/relocation
+;; utilities.
+;;
+;; Provides:
+;;   - Standard Wasm module construction and serialization (`module->binary-bytes`)
+;;     plus individual section encoders (`encode-*-section`, `encode-custom-section`)
+;;     reused by relocatable object emitters and static linkers.
+;;   - Variable-length and fixed-width padded LEB128 encoders (`unsigned-leb128`,
+;;     `signed-leb128`, `unsigned-leb128/5`, `signed-leb128/5`,
+;;     `unsigned-leb128/10`, `signed-leb128/10`) and bounded LEB128 decoders
+;;     (`read-unsigned-leb128`, `read-signed-leb128`).
+;;   - Relocatable instruction emission (`encode-function-body/relocs`), which
+;;     records `WasmRelocation` entries with offsets relative to the start of the
+;;     encoded function body (including the leading locals vector).
+;;
+;; Note: `reloc-*` `Instruction` variants emit fixed 5-byte or 10-byte padded
+;; immediates and are valid only inside `encode-function-body/relocs`, not
+;; `module->binary-bytes`.
 (types
   (define-type Module
     (module
@@ -187,6 +244,14 @@
     (call-indirect-inst [type-idx : Int] [table-idx : Int])
     (return-call-inst [idx : Int])
     (return-call-indirect-inst [type-idx : Int] [table-idx : Int])
+    (reloc-call-inst [sym-idx : Int] [func-idx : Int])
+    (reloc-return-call-inst [sym-idx : Int] [func-idx : Int])
+    (reloc-call-indirect-inst [type-idx : Int] [table-idx : Int])
+    (reloc-return-call-indirect-inst [type-idx : Int] [table-idx : Int])
+    (reloc-const-i64-memory-addr-inst [sym-idx : Int] [addend : Int])
+    (reloc-const-i64-table-index-inst [sym-idx : Int])
+    (reloc-global-get-inst [sym-idx : Int] [global-idx : Int])
+    (reloc-global-set-inst [sym-idx : Int] [global-idx : Int])
     (drop-inst)
     (select-inst))
 
@@ -206,41 +271,87 @@
   (define-type Element
     (active-element [table-index : Int] [offset : (List Instruction)] [func-indices : (List LiftedInt)]))
   (define-type Data
-    (active-data [mem-index : Int] [offset : (List Instruction)] [bytes : Bytes])))
+    (active-data [mem-index : Int] [offset : (List Instruction)] [bytes : Bytes]))
 
+  ;; Relocation kinds per WebAssembly tool-conventions Linking.md.
+  (define-type WasmRelocType
+    (r-wasm-function-index-leb)
+    (r-wasm-table-index-sleb)
+    (r-wasm-table-index-i32)
+    (r-wasm-memory-addr-leb)
+    (r-wasm-memory-addr-sleb)
+    (r-wasm-memory-addr-i32)
+    (r-wasm-type-index-leb)
+    (r-wasm-global-index-leb)
+    (r-wasm-memory-addr-leb64)
+    (r-wasm-memory-addr-sleb64)
+    (r-wasm-memory-addr-i64)
+    (r-wasm-table-index-sleb64)
+    (r-wasm-table-index-i64))
 
+  ;; Relocation entry targeting a 4/5/8/10-byte immediate at byte `offset` within
+  ;; a function body, data segment payload, or section payload.
+  ;; `index` refers to a symbol table index (or type index for `r-wasm-type-index-leb`).
+  ;; `addend` is nonzero/encoded only when `(wasm-reloc-has-addend? type)` is #t.
+  (define-type WasmRelocation
+    (wasm-relocation
+      [type : WasmRelocType]
+      [offset : Int]
+      [index : Int]
+      [addend : Int]))
+
+  (define-type EncodeState
+    (encode-state
+      [pos : Int]
+      [bytes : (JoinList Bytes)]
+      [rev-relocs : (List WasmRelocation)])))
+
+;; Encode a complete WebAssembly module into binary wire bytes.
 (define (module->binary-bytes [mod : Module]) : Bytes
   (match-define (module types imports funcs tables mems globals exports start elems datas) mod)
   (bytes-append
     (jl->list
       (varargs append-jl*
         (single-jl #"\x00asm\x01\x00\x00\x00")
-        (types->binary-bytes types)
-        (imports->binary-bytes imports)
+        (encode-type-section types)
+        (encode-import-section imports)
         (functions->binary-bytes/types funcs)
-        (tables->binary-bytes tables)
-        (memories->binary-bytes mems)
-        (globals->binary-bytes globals)
-        (exports->binary-bytes exports)
+        (encode-table-section tables)
+        (encode-memory-section mems)
+        (encode-global-section globals)
+        (encode-export-section exports)
         (start->binary-bytes start)
-        (elements->binary-bytes elems)
+        (encode-element-section elems)
         (functions->binary-bytes/code funcs)
-        (datas->binary-bytes datas)))))
+        (encode-data-section datas)))))
 
-(define (types->binary-bytes [types : (List Type)]) : (JoinList Bytes)
+(define (encode-type-section [types : (List Type)]) : (JoinList Bytes)
   (encode-section 1 types type->binary-bytes))
-(define (imports->binary-bytes [imports : (List Import)]) : (JoinList Bytes)
+(define (encode-import-section [imports : (List Import)]) : (JoinList Bytes)
   (encode-section 2 imports import->binary-bytes))
+(define (encode-function-type-indices-section [indices : (List LiftedInt)]) : (JoinList Bytes)
+  (encode-section 3 indices (lambda ([v : LiftedInt]) (case v [(lifted-int idx) (unsigned-leb128 idx)]))))
+(define (encode-table-section [tables : (List Table)]) : (JoinList Bytes)
+  (encode-section 4 tables table->binary-bytes))
+(define (encode-memory-section [mems : (List Memory)]) : (JoinList Bytes)
+  (encode-section 5 mems memory->binary-bytes))
+(define (encode-global-section [globals : (List Global)]) : (JoinList Bytes)
+  (encode-section 6 globals global->binary-bytes))
+(define (encode-export-section [exports : (List Export)]) : (JoinList Bytes)
+  (encode-section 7 exports export->binary-bytes))
+(define (encode-element-section [elems : (List Element)]) : (JoinList Bytes)
+  (encode-section 9 elems element->binary-bytes))
+(define (encode-raw-code-section [bodies : (List Bytes)]) : (JoinList Bytes)
+  (encode-section 10 bodies (lambda ([b : Bytes]) (size-prefixed (single-jl b)))))
+(define (encode-data-section [datas : (List Data)]) : (JoinList Bytes)
+  (encode-section 11 datas data->binary-bytes))
+(define (encode-custom-section [name : Bytes] [payload : (JoinList Bytes)]) : (JoinList Bytes)
+  (cons-jl #"\x00"
+    (size-prefixed
+      (append-jl (unsigned-leb128 (bytes-length name)) (cons-jl name payload)))))
+
 (define (functions->binary-bytes/types [functions : (List Function)]) : (JoinList Bytes)
   (encode-section 3 functions function->binary-bytes/type))
-(define (tables->binary-bytes [tables : (List Table)]) : (JoinList Bytes)
-  (encode-section 4 tables table->binary-bytes))
-(define (memories->binary-bytes [mems : (List Memory)]) : (JoinList Bytes)
-  (encode-section 5 mems memory->binary-bytes))
-(define (globals->binary-bytes [globals : (List Global)]) : (JoinList Bytes)
-  (encode-section 6 globals global->binary-bytes))
-(define (exports->binary-bytes [exports : (List Export)]) : (JoinList Bytes)
-  (encode-section 7 exports export->binary-bytes))
 (define (no-start) : (Maybe LiftedInt)
   (nothing))
 
@@ -249,12 +360,8 @@
     [(nothing) (empty-jl)]
     [(just (lifted-int idx))
      (cons-jl #"\x08" (size-prefixed (unsigned-leb128 idx)))]))
-(define (elements->binary-bytes [elems : (List Element)]) : (JoinList Bytes)
-  (encode-section 9 elems element->binary-bytes))
 (define (functions->binary-bytes/code [functions : (List Function)]) : (JoinList Bytes)
   (encode-section 10 functions function->binary-bytes/code))
-(define (datas->binary-bytes [datas : (List Data)]) : (JoinList Bytes)
-  (encode-section 11 datas data->binary-bytes))
 
 (define (type->binary-bytes [type : Type]) : (JoinList Bytes)
   (case type
@@ -469,7 +576,7 @@
     [(br-table-inst labels default)
      (cons-jl #"\x0E"
        (append-jl
-         (encode-vector labels (lambda ([(lifted-int idx) : LiftedInt]) (unsigned-leb128 idx)))
+         (encode-vector labels (lambda ([v : LiftedInt]) (case v [(lifted-int idx) (unsigned-leb128 idx)])))
          (unsigned-leb128 default)))]
     [(return-inst) (single-jl #"\x0F")]
     [(call-inst idx)
@@ -486,6 +593,22 @@
        (append-jl
          (unsigned-leb128 type-idx)
          (unsigned-leb128 table-idx)))]
+    [(reloc-call-inst _ _)
+     (panic #"reloc-call-inst requires encode-function-body/relocs")]
+    [(reloc-return-call-inst _ _)
+     (panic #"reloc-return-call-inst requires encode-function-body/relocs")]
+    [(reloc-call-indirect-inst _ _)
+     (panic #"reloc-call-indirect-inst requires encode-function-body/relocs")]
+    [(reloc-return-call-indirect-inst _ _)
+     (panic #"reloc-return-call-indirect-inst requires encode-function-body/relocs")]
+    [(reloc-const-i64-memory-addr-inst _ _)
+     (panic #"reloc-const-i64-memory-addr-inst requires encode-function-body/relocs")]
+    [(reloc-const-i64-table-index-inst _)
+     (panic #"reloc-const-i64-table-index-inst requires encode-function-body/relocs")]
+    [(reloc-global-get-inst _ _)
+     (panic #"reloc-global-get-inst requires encode-function-body/relocs")]
+    [(reloc-global-set-inst _ _)
+     (panic #"reloc-global-set-inst requires encode-function-body/relocs")]
     [(drop-inst) (single-jl #"\x1A")]
     [(select-inst) (single-jl #"\x1B")]))
 
@@ -546,13 +669,13 @@
          (varargs append-jl*
            (single-jl #"\x00")
            (instructions->binary-bytes offset)
-           (encode-vector func-indices (lambda ([(lifted-int idx) : LiftedInt]) (unsigned-leb128 idx))))
+           (encode-vector func-indices (lambda ([v : LiftedInt]) (case v [(lifted-int idx) (unsigned-leb128 idx)]))))
          (varargs append-jl*
            (single-jl #"\x02")
            (unsigned-leb128 table-idx)
            (instructions->binary-bytes offset)
            (single-jl #"\x00")
-           (encode-vector func-indices (lambda ([(lifted-int idx) : LiftedInt]) (unsigned-leb128 idx)))))]))
+           (encode-vector func-indices (lambda ([v : LiftedInt]) (case v [(lifted-int idx) (unsigned-leb128 idx)])))))]))
 
 (define (data->binary-bytes [d : Data]) : (JoinList Bytes)
   (case d
@@ -607,3 +730,423 @@
       (cons-jl
         (bytes/1 (u8 (+ 128 (remainder v 128))))
         (unsigned-leb128 (quotient v 128)))))
+
+;; Encode a u32 in `[0, 4294967295]` as a padded 5-byte unsigned LEB128.
+(define (unsigned-leb128/5 [v : Int]) : (Maybe Bytes)
+  (if (or (< v 0) (> v 4294967295))
+      (nothing)
+      (just
+        (bytes/5
+          (u8 (bitwise-ior #x80 (bitwise-and v #x7F)))
+          (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 7) #x7F)))
+          (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 14) #x7F)))
+          (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 21) #x7F)))
+          (u8 (bitwise-and (logical-shift-right v 28) #x0F))))))
+
+;; Encode an s32 in `[-2147483648, 2147483647]` as a padded 5-byte signed LEB128.
+(define (signed-leb128/5 [v : Int]) : (Maybe Bytes)
+  (if (or (< v (- 0 2147483648)) (> v 2147483647))
+      (nothing)
+      (let ([b4-raw (bitwise-and (logical-shift-right v 28) #x0F)])
+        (let ([b4 (if (< v 0) (bitwise-ior #x70 b4-raw) b4-raw)])
+          (just
+            (bytes/5
+              (u8 (bitwise-ior #x80 (bitwise-and v #x7F)))
+              (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 7) #x7F)))
+              (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 14) #x7F)))
+              (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 21) #x7F)))
+              (u8 b4)))))))
+
+;; Encode a non-negative Int in `[0, 9223372036854775807]` (INT64_MAX) as a padded 10-byte
+;; unsigned LEB128.
+(define (unsigned-leb128/10 [v : Int]) : (Maybe Bytes)
+  (if (or (< v 0) (> v 9223372036854775807))
+      (nothing)
+      (just
+        (bytes/10
+          (u8 (bitwise-ior #x80 (bitwise-and v #x7F)))
+          (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 7) #x7F)))
+          (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 14) #x7F)))
+          (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 21) #x7F)))
+          (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 28) #x7F)))
+          (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 35) #x7F)))
+          (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 42) #x7F)))
+          (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 49) #x7F)))
+          (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 56) #x7F)))
+          (u8 0)))))
+
+;; Encode any 64-bit signed Int as a padded 10-byte signed LEB128.
+(define (signed-leb128/10 [v : Int]) : Bytes
+  (bytes/10
+    (u8 (bitwise-ior #x80 (bitwise-and v #x7F)))
+    (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 7) #x7F)))
+    (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 14) #x7F)))
+    (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 21) #x7F)))
+    (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 28) #x7F)))
+    (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 35) #x7F)))
+    (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 42) #x7F)))
+    (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 49) #x7F)))
+    (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 56) #x7F)))
+    (u8 (if (< v 0) #x7F #x00))))
+
+;; Encode an Int in `[-2147483648, 4294967295]` as 4 little-endian bytes.
+(define (bytes/i32-le [v : Int]) : (Maybe Bytes)
+  (if (or (< v (- 0 2147483648)) (> v 4294967295))
+      (nothing)
+      (just
+        (bytes/4
+          (u8 (bitwise-and v #xFF))
+          (u8 (bitwise-and (logical-shift-right v 8) #xFF))
+          (u8 (bitwise-and (logical-shift-right v 16) #xFF))
+          (u8 (bitwise-and (logical-shift-right v 24) #xFF))))))
+
+;; Write the low 64 bits of `v` in little-endian order into `buf` at `offset`.
+(define (bytes-set!/i64-le [buf : Bytes] [offset : Int] [v : Int]) : Void
+  (begin
+    (bytes-set! buf offset       (u8 (bitwise-and v #xFF)))
+    (bytes-set! buf (+ offset 1) (u8 (bitwise-and (logical-shift-right v 8) #xFF)))
+    (bytes-set! buf (+ offset 2) (u8 (bitwise-and (logical-shift-right v 16) #xFF)))
+    (bytes-set! buf (+ offset 3) (u8 (bitwise-and (logical-shift-right v 24) #xFF)))
+    (bytes-set! buf (+ offset 4) (u8 (bitwise-and (logical-shift-right v 32) #xFF)))
+    (bytes-set! buf (+ offset 5) (u8 (bitwise-and (logical-shift-right v 40) #xFF)))
+    (bytes-set! buf (+ offset 6) (u8 (bitwise-and (logical-shift-right v 48) #xFF)))
+    (bytes-set! buf (+ offset 7) (u8 (bitwise-and (logical-shift-right v 56) #xFF)))))
+
+;; Encode a 64-bit signed Int as 8 little-endian bytes.
+(define (bytes/i64-le [v : Int]) : Bytes
+  (bytes/8
+    (u8 (bitwise-and v #xFF))
+    (u8 (bitwise-and (logical-shift-right v 8) #xFF))
+    (u8 (bitwise-and (logical-shift-right v 16) #xFF))
+    (u8 (bitwise-and (logical-shift-right v 24) #xFF))
+    (u8 (bitwise-and (logical-shift-right v 32) #xFF))
+    (u8 (bitwise-and (logical-shift-right v 40) #xFF))
+    (u8 (bitwise-and (logical-shift-right v 48) #xFF))
+    (u8 (bitwise-and (logical-shift-right v 56) #xFF))))
+
+(define (clamp-limit [buf : Bytes] [limit : Int]) : Int
+  (let ([blen (bytes-length buf)])
+    (if (< limit blen) limit blen)))
+
+;; Decode an unsigned LEB128 integer in `[0, 9223372036854775807]` starting at
+;; `pos`, without reading at or past `(min limit (bytes-length buf))`.
+;; Returns `(tuple2 value next-pos)`.
+(define (read-unsigned-leb128 [buf : Bytes] [pos : Int] [limit : Int])
+  : (Either Bytes (Tuple2 LiftedInt LiftedInt))
+  (read-unsigned-leb128* buf pos (clamp-limit buf limit) 0 0 0))
+
+(define (read-unsigned-leb128*
+          [buf : Bytes]
+          [pos : Int]
+          [limit : Int]
+          [shift : Int]
+          [count : Int]
+          [acc : Int])
+  : (Either Bytes (Tuple2 LiftedInt LiftedInt))
+  (if (or (< pos 0) (>= pos limit))
+      (left #"Unexpected EOF reading unsigned LEB128")
+      (let ([b (u8->s64 (bytes-ref buf pos))])
+        (cond
+          [(>= count 10)
+           (left #"Unsigned LEB128 overflow")]
+          [(and (= count 9) (not (= b 0)))
+           (left #"Unsigned LEB128 overflow")]
+          [(< b 128)
+           (right
+             (tuple2
+               (lifted-int (bitwise-ior acc (logical-shift-left b shift)))
+               (lifted-int (+ pos 1))))]
+          [else
+           (let ([low7 (bitwise-and b #x7F)])
+             (read-unsigned-leb128*
+               buf
+               (+ pos 1)
+               limit
+               (+ shift 7)
+               (+ count 1)
+               (bitwise-ior acc (logical-shift-left low7 shift))))]))))
+
+;; Decode a 64-bit signed LEB128 integer starting at `pos`, without reading at
+;; or past `(min limit (bytes-length buf))`.
+;; Returns `(tuple2 value next-pos)`.
+(define (read-signed-leb128 [buf : Bytes] [pos : Int] [limit : Int])
+  : (Either Bytes (Tuple2 LiftedInt LiftedInt))
+  (read-signed-leb128* buf pos (clamp-limit buf limit) 0 0 0))
+
+(define (read-signed-leb128*
+          [buf : Bytes]
+          [pos : Int]
+          [limit : Int]
+          [shift : Int]
+          [count : Int]
+          [acc : Int])
+  : (Either Bytes (Tuple2 LiftedInt LiftedInt))
+  (if (or (< pos 0) (>= pos limit))
+      (left #"Unexpected EOF reading signed LEB128")
+      (let ([b (u8->s64 (bytes-ref buf pos))])
+        (let ([low7 (bitwise-and b #x7F)])
+          (if (= count 9)
+              (cond
+                [(>= b 128)
+                 (left #"Signed LEB128 overflow")]
+                [(= b 0)
+                 (right (tuple2 (lifted-int acc) (lifted-int (+ pos 1))))]
+                [(= b 127)
+                 (right
+                   (tuple2
+                     (lifted-int (bitwise-ior acc (logical-shift-left (- 0 1) 63)))
+                     (lifted-int (+ pos 1))))]
+                [else
+                 (left #"Signed LEB128 overflow")])
+              (let ([next-acc (bitwise-ior acc (logical-shift-left low7 shift))])
+                (if (< b 128)
+                    (let ([next-shift (+ shift 7)])
+                      (let ([final-val
+                              (if (not (= (bitwise-and b #x40) 0))
+                                  (bitwise-ior next-acc (logical-shift-left (- 0 1) next-shift))
+                                  next-acc)])
+                        (right (tuple2 (lifted-int final-val) (lifted-int (+ pos 1))))))
+                    (read-signed-leb128*
+                      buf (+ pos 1) limit (+ shift 7) (+ count 1) next-acc))))))))
+
+(define (list-value-type=? [a : (List ValueType)] [b : (List ValueType)]) : Boolean
+  ((list=? value-type=?) a b))
+
+(define (type=? [a : Type] [b : Type]) : Boolean
+  (case (tuple2 a b)
+    [(tuple2 (function-type i1 o1) (function-type i2 o2))
+     (and (list-value-type=? i1 i2) (list-value-type=? o1 o2))]))
+
+(define (boolean=? [a : Boolean] [b : Boolean]) : Boolean
+  (if a b (not b)))
+
+(define (global-type=? [a : GlobalType] [b : GlobalType]) : Boolean
+  (case (tuple2 a b)
+    [(tuple2 (global-type m1 t1) (global-type m2 t2))
+     (and (boolean=? m1 m2) (value-type=? t1 t2))]))
+
+(define (limits=? [a : Limits] [b : Limits]) : Boolean
+  (case (tuple2 a b)
+    [(tuple2 (limits-min min1) (limits-min min2))
+     (= min1 min2)]
+    [(tuple2 (limits-min-max min1 max1) (limits-min-max min2 max2))
+     (and (= min1 min2) (= max1 max2))]
+    [_ #f]))
+
+(define (reftype=? [a : RefType] [b : RefType]) : Boolean
+  (case (tuple2 a b)
+    [(tuple2 (funcref-reftype) (funcref-reftype)) #t]))
+
+(define (import-description=? [a : ImportDescription] [b : ImportDescription]) : Boolean
+  (case (tuple2 a b)
+    [(tuple2 (function-import i1) (function-import i2))
+     (= i1 i2)]
+    [(tuple2 (table-import r1 l1) (table-import r2 l2))
+     (and (reftype=? r1 r2) (limits=? l1 l2))]
+    [(tuple2 (memory-import l1) (memory-import l2))
+     (limits=? l1 l2)]
+    [(tuple2 (global-import g1) (global-import g2))
+     (global-type=? g1 g2)]
+    [_ #f]))
+
+(define (import=? [a : Import] [b : Import]) : Boolean
+  (case (tuple2 a b)
+    [(tuple2 (import m1 n1 d1) (import m2 n2 d2))
+     (and (bytes=? m1 m2) (and (bytes=? n1 n2) (import-description=? d1 d2)))]))
+
+;; Return the WebAssembly wire code for `t` per Linking.md.
+(define (wasm-reloc-type->code [t : WasmRelocType]) : Int
+  (case t
+    [(r-wasm-function-index-leb) 0]
+    [(r-wasm-table-index-sleb) 1]
+    [(r-wasm-table-index-i32) 2]
+    [(r-wasm-memory-addr-leb) 3]
+    [(r-wasm-memory-addr-sleb) 4]
+    [(r-wasm-memory-addr-i32) 5]
+    [(r-wasm-type-index-leb) 6]
+    [(r-wasm-global-index-leb) 7]
+    [(r-wasm-memory-addr-leb64) 14]
+    [(r-wasm-memory-addr-sleb64) 15]
+    [(r-wasm-memory-addr-i64) 16]
+    [(r-wasm-table-index-sleb64) 18]
+    [(r-wasm-table-index-i64) 19]))
+
+;; Decode a WebAssembly wire relocation type code into `WasmRelocType`.
+(define (code->wasm-reloc-type [code : Int]) : (Maybe WasmRelocType)
+  (case code
+    [0 (just (r-wasm-function-index-leb))]
+    [1 (just (r-wasm-table-index-sleb))]
+    [2 (just (r-wasm-table-index-i32))]
+    [3 (just (r-wasm-memory-addr-leb))]
+    [4 (just (r-wasm-memory-addr-sleb))]
+    [5 (just (r-wasm-memory-addr-i32))]
+    [6 (just (r-wasm-type-index-leb))]
+    [7 (just (r-wasm-global-index-leb))]
+    [14 (just (r-wasm-memory-addr-leb64))]
+    [15 (just (r-wasm-memory-addr-sleb64))]
+    [16 (just (r-wasm-memory-addr-i64))]
+    [18 (just (r-wasm-table-index-sleb64))]
+    [19 (just (r-wasm-table-index-i64))]
+    [_ (nothing)]))
+
+;; Whether wire relocation entries of type `t` carry a trailing signed-LEB128 addend.
+(define (wasm-reloc-has-addend? [t : WasmRelocType]) : Boolean
+  (case t
+    [(r-wasm-memory-addr-leb) #t]
+    [(r-wasm-memory-addr-sleb) #t]
+    [(r-wasm-memory-addr-i32) #t]
+    [(r-wasm-memory-addr-leb64) #t]
+    [(r-wasm-memory-addr-sleb64) #t]
+    [(r-wasm-memory-addr-i64) #t]
+    [_ #f]))
+
+;; Byte width of the relocatable immediate field on disk for `t`.
+(define (wasm-reloc-byte-width [t : WasmRelocType]) : Int
+  (case t
+    [(r-wasm-function-index-leb) 5]
+    [(r-wasm-table-index-sleb) 5]
+    [(r-wasm-table-index-i32) 4]
+    [(r-wasm-memory-addr-leb) 5]
+    [(r-wasm-memory-addr-sleb) 5]
+    [(r-wasm-memory-addr-i32) 4]
+    [(r-wasm-type-index-leb) 5]
+    [(r-wasm-global-index-leb) 5]
+    [(r-wasm-memory-addr-leb64) 10]
+    [(r-wasm-memory-addr-sleb64) 10]
+    [(r-wasm-memory-addr-i64) 8]
+    [(r-wasm-table-index-sleb64) 10]
+    [(r-wasm-table-index-i64) 8]))
+
+;; Encode a function body (locals + instructions + trailing 0x0B) alongside its
+;; `WasmRelocation` entries whose offsets are relative to the start of the returned Bytes.
+(define (encode-function-body/relocs [locals : (List ValueType)] [expr : (List Instruction)])
+  : (Tuple2 Bytes (List WasmRelocation))
+  (match-define locals-bytes
+    (bytes-append (jl->list (encode-vector (group-locals locals) local-run->binary-bytes))))
+  (match-define (encode-state _pos bytes rev-relocs)
+    (emit-insts/relocs
+      expr
+      (encode-state (bytes-length locals-bytes) (single-jl locals-bytes) (empty))))
+  (tuple2
+    (bytes-append (jl->list (snoc-jl bytes #"\x0B")))
+    (reverse rev-relocs)))
+
+(define (must-uleb5 [v : Int]) : Bytes
+  (case (unsigned-leb128/5 v)
+    [(just bs) bs]
+    [(nothing) (panic #"relocatable instruction index out of u32 range")]))
+
+(define (emit-insts/relocs [insts : (List Instruction)] [st : EncodeState]) : EncodeState
+  (case insts
+    [(empty) st]
+    [(cons inst rest)
+     (emit-insts/relocs rest (emit-inst/relocs inst st))]))
+
+(define (emit-plain-inst [inst : Instruction] [st : EncodeState]) : EncodeState
+  (match-define (encode-state pos bytes rev-relocs) st)
+  (match-define encoded (instruction->binary-bytes inst))
+  (match-define len (sum-jl bytes-length encoded))
+  (encode-state (+ pos len) (append-jl bytes encoded) rev-relocs))
+
+(define (emit-reloc-5byte
+          [opcode : Bytes]
+          [imm-bytes : Bytes]
+          [reloc-type : WasmRelocType]
+          [reloc-index : Int]
+          [reloc-addend : Int]
+          [st : EncodeState]) : EncodeState
+  (match-define (encode-state pos bytes rev-relocs) st)
+  (match-define reloc (wasm-relocation reloc-type (+ pos 1) reloc-index reloc-addend))
+  (encode-state
+    (+ pos 6)
+    (append-jl bytes (cons-jl opcode (single-jl imm-bytes)))
+    (cons reloc rev-relocs)))
+
+(define (emit-reloc-10byte
+          [opcode : Bytes]
+          [imm-bytes : Bytes]
+          [reloc-type : WasmRelocType]
+          [reloc-index : Int]
+          [reloc-addend : Int]
+          [st : EncodeState]) : EncodeState
+  (match-define (encode-state pos bytes rev-relocs) st)
+  (match-define reloc (wasm-relocation reloc-type (+ pos 1) reloc-index reloc-addend))
+  (encode-state
+    (+ pos 11)
+    (append-jl bytes (cons-jl opcode (single-jl imm-bytes)))
+    (cons reloc rev-relocs)))
+
+(define (emit-reloc-indirect
+          [opcode : Bytes]
+          [type-idx : Int]
+          [table-idx : Int]
+          [st : EncodeState]) : EncodeState
+  (match-define (encode-state pos bytes rev-relocs) st)
+  (match-define type-bytes (must-uleb5 type-idx))
+  (match-define table-jl (unsigned-leb128 table-idx))
+  (match-define total-len (+ 6 (sum-jl bytes-length table-jl)))
+  (match-define reloc (wasm-relocation (r-wasm-type-index-leb) (+ pos 1) type-idx 0))
+  (encode-state
+    (+ pos total-len)
+    (append-jl bytes (cons-jl opcode (cons-jl type-bytes table-jl)))
+    (cons reloc rev-relocs)))
+
+(define (emit-inst/relocs [inst : Instruction] [st : EncodeState]) : EncodeState
+  (match-define (encode-state pos bytes rev-relocs) st)
+  (case inst
+    [(block-inst bt body)
+     (match-define bt-jl (block-type->binary-bytes bt))
+     (match-define bt-len (+ 1 (sum-jl bytes-length bt-jl)))
+     (match-define (encode-state pos1 bytes1 relocs1)
+       (emit-insts/relocs
+         body
+         (encode-state (+ pos bt-len) (append-jl bytes (cons-jl #"\x02" bt-jl)) rev-relocs)))
+     (encode-state (+ pos1 1) (snoc-jl bytes1 #"\x0B") relocs1)]
+    [(loop-inst bt body)
+     (match-define bt-jl (block-type->binary-bytes bt))
+     (match-define bt-len (+ 1 (sum-jl bytes-length bt-jl)))
+     (match-define (encode-state pos1 bytes1 relocs1)
+       (emit-insts/relocs
+         body
+         (encode-state (+ pos bt-len) (append-jl bytes (cons-jl #"\x03" bt-jl)) rev-relocs)))
+     (encode-state (+ pos1 1) (snoc-jl bytes1 #"\x0B") relocs1)]
+    [(if-inst bt then-body else-body)
+     (match-define bt-jl (block-type->binary-bytes bt))
+     (match-define bt-len (+ 1 (sum-jl bytes-length bt-jl)))
+     (match-define (encode-state pos1 bytes1 relocs1)
+       (emit-insts/relocs
+         then-body
+         (encode-state (+ pos bt-len) (append-jl bytes (cons-jl #"\x04" bt-jl)) rev-relocs)))
+     (case else-body
+       [(empty)
+        (encode-state (+ pos1 1) (snoc-jl bytes1 #"\x0B") relocs1)]
+       [(cons _ _)
+        (match-define (encode-state pos2 bytes2 relocs2)
+          (emit-insts/relocs
+            else-body
+            (encode-state (+ pos1 1) (snoc-jl bytes1 #"\x05") relocs1)))
+        (encode-state (+ pos2 1) (snoc-jl bytes2 #"\x0B") relocs2)])]
+    [(reloc-call-inst sym-idx func-idx)
+     (emit-reloc-5byte
+       #"\x10" (must-uleb5 func-idx) (r-wasm-function-index-leb) sym-idx 0 st)]
+    [(reloc-return-call-inst sym-idx func-idx)
+     (emit-reloc-5byte
+       #"\x12" (must-uleb5 func-idx) (r-wasm-function-index-leb) sym-idx 0 st)]
+    [(reloc-call-indirect-inst type-idx table-idx)
+     (emit-reloc-indirect #"\x11" type-idx table-idx st)]
+    [(reloc-return-call-indirect-inst type-idx table-idx)
+     (emit-reloc-indirect #"\x13" type-idx table-idx st)]
+    [(reloc-const-i64-memory-addr-inst sym-idx addend)
+     (emit-reloc-10byte
+       #"\x42" (signed-leb128/10 addend) (r-wasm-memory-addr-sleb64) sym-idx addend st)]
+    [(reloc-const-i64-table-index-inst sym-idx)
+     (emit-reloc-10byte
+       #"\x42" (signed-leb128/10 0) (r-wasm-table-index-sleb64) sym-idx 0 st)]
+    [(reloc-global-get-inst sym-idx global-idx)
+     (emit-reloc-5byte
+       #"\x23" (must-uleb5 global-idx) (r-wasm-global-index-leb) sym-idx 0 st)]
+    [(reloc-global-set-inst sym-idx global-idx)
+     (emit-reloc-5byte
+       #"\x24" (must-uleb5 global-idx) (r-wasm-global-index-leb) sym-idx 0 st)]
+    [other
+     (emit-plain-inst other st)]))
