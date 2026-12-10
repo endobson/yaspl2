@@ -15,7 +15,7 @@ YASPL2 programs run under three distinct backends:
 | **0-field variants** | Static 8B `trivial-variant-tlo` in `.rodata` | Static 8B linear-memory singleton | Cached module-level `let` vector |
 | **Multi-field variants** | `8 + 8 * N` byte heap object | `8 + 8 * N` byte linear-memory object | Immutable unboxed Racket vector |
 | **Closures** | `16 + 8 * F` bytes; code ptr at `[+8]` | `16 + 8 * F` bytes; `table_idx` at `[+8]` | Native Racket `lambda` |
-| **Heap / GC** | `mmap_anon` bump allocator (`%r15`); no GC | `memory.grow` bump allocator (`global 0`); no GC | Racket CS garbage collector |
+| **Heap / GC** | `mmap_anon` bump allocator (`%r15`); no GC | `memory.grow` bump allocator (`__yaspl_heap_ptr` global); no GC | Racket CS garbage collector |
 | **Tail calls** | Direct `jmp` / `jmp *8(%r11)` | Wasm `return_call` / `return_call_indirect` | Native Racket tail recursion |
 | **`current-system-abi-int`** | `1` (macOS), `2` (Linux) | `3` (Wasm/WASI) | `1` (`'macosx`), `2` (`'unix`) |
 
@@ -156,9 +156,9 @@ Register usage is defined in [`lower-x86-64.yaspl`](../libraries/prim-language/l
 
 ### WebAssembly (`wasm32_wasi`)
 
-- **Calling convention** ([`intermediate-to-wasm.yaspl`](../libraries/yaspl/intermediate-to-wasm.yaspl), [`wasm-runtime.yaspl`](../libraries/yaspl/wasm-runtime.yaspl)): Every YASPL function of source arity `N` has Wasm signature `(param i64 x N, param i64 clos_ptr) -> (result i64)` at type index `5 + N` (following fixed runtime types `0..4`).
+- **Calling convention** ([`intermediate-to-wasm.yaspl`](../libraries/yaspl/intermediate-to-wasm.yaspl), [`wasm-runtime.yaspl`](../libraries/yaspl/wasm-runtime.yaspl), [`wasm-linker.yaspl`](../libraries/yaspl/wasm-linker.yaspl)): Every YASPL function of source arity `N` has Wasm signature `(param i64 x N, param i64 clos_ptr) -> (result i64)` (types are deduplicated and assigned per linked executable by the linker).
   - Direct calls (`call-function-expr`) pass `0` for `clos_ptr` and emit `call` or `return_call`.
-  - Indirect calls (`call-closure-expr`) pass `clos_ptr`, load `table_idx` from `[clos_ptr + 8]`, and emit `call_indirect` or `return_call_indirect`. (Emitted modules require the **WebAssembly Tail Calls** proposal.)
+  - Indirect calls (`call-closure-expr`) pass `clos_ptr`, load `table_idx` from `[clos_ptr + 8]`, and emit `call_indirect` or `return_call_indirect`. The indirect function table starts at index `1` so slot `0` remains a null sentinel (`unreachable` / trap on invalid indirect call). (Emitted modules require the **WebAssembly Tail Calls** proposal.)
   - Functions with free variables load `[clos_ptr + 16 + 8*i]` into Wasm locals in their entry sequence.
 
 ---
@@ -198,20 +198,24 @@ Register usage is defined in [`lower-x86-64.yaspl`](../libraries/prim-language/l
    - Walks the OS stack's NUL-terminated `argv` strings twice to pack them into a single NUL-delimited `Bytes` object (`argv[0]\0argv[1]\0...`).
    - Clears `%rbp = 0` (sentry for `fill_stack` in [`fill-stack.core`](../libraries/yaspl/runtime/fill-stack.core)), invokes `main(args, 0, 1, 2)` via its closure (`call *8(%r11)`), and issues an OS `exit` syscall (`0x3c` Linux / `0x2000001` macOS) with `%rax`.
 
-### WebAssembly Runtime ([`wasm-runtime.yaspl`](../libraries/yaspl/wasm-runtime.yaspl))
+### WebAssembly Runtime ([`wasm-runtime.yaspl`](../libraries/yaspl/wasm-runtime.yaspl), [`wasm-linker.yaspl`](../libraries/yaspl/wasm-linker.yaspl))
 
-1. **Linear memory map:**
+1. **Per-object compilation & linking pipeline:**
+   - Each module is compiled by `library-compiler` ([`intermediate-to-wasm.yaspl`](../libraries/yaspl/intermediate-to-wasm.yaspl)) into a standalone relocatable WebAssembly `.o` file using standard `linking` v2 metadata and `reloc.CODE` / `reloc.DATA` sections ([`web-assembly-object.yaspl`](../libraries/formats/web-assembly-object.yaspl)).
+   - `main-stub` emits a relocatable runtime `.o` object containing `_start`, the WASI Preview 1 imports, runtime helpers (`alloc`, `bytes_eq`, `panic`), and the call into `main(args_bytes, 0, 1, 2, main_closure_addr)`.
+   - `linker` ([`wasm-linker.yaspl`](../libraries/yaspl/wasm-linker.yaspl)) performs relocation-driven symbol resolution and unreachable section/function/global/type GC across `.o` files, assigns deduplicated types and indirect call table slots (starting at index `1`, reserving slot `0` as a null sentinel), lays out data segments from offset `1024`, defines `__heap_base`, and emits the final `.wasm` binary.
+2. **Linear memory map:**
    ```text
    [0 .. 19]             : WASI iovec / args_sizes_get / nwritten scratch (5 x 4B i32)
-   [1024 .. heap_start)  : Static constant data (Bytes, 256B-aligned descriptors,
-                           trivial variants, trivial closures)
-   [heap_start ..)       : Monotonic 8-byte-aligned bump-allocated heap
+   [1024 .. __heap_base) : Static constant data (Bytes, 256B-aligned descriptors,
+                           trivial variants, trivial closures), laid out by wasm-linker
+   [__heap_base ..)      : Monotonic 8-byte-aligned bump-allocated heap
    ```
-2. **Allocator (`alloc`, func index `6`):**
-   - Traps with `unreachable` if `size < 0` or `size > 4 GiB`, aligns `size` up to 8 bytes, advances `global 0` (`heap_ptr`), and calls `memory.grow` as needed (trapping on OOM). No GC.
-3. **Startup and WASI imports:**
+3. **Allocator (`alloc`):**
+   - Traps with `unreachable` if `size < 0` or `size > 4 GiB`, aligns `size` up to 8 bytes, advances mutable global `__yaspl_heap_ptr` (initialized in `_start` from `__heap_base`), and calls `memory.grow` as needed (trapping on OOM). No GC.
+4. **Startup and WASI imports:**
    - Imports `fd_write`, `fd_read`, `proc_exit`, `args_sizes_get`, `args_get`, `fd_close` from `wasi_snapshot_preview1`.
-   - `_start` queries `args_sizes_get`/`args_get` to build the NUL-delimited `args` `Bytes`, calls `main(args_bytes, 0, 1, 2, main_closure_addr)`, and passes the returned `i64` exit code to `proc_exit`.
+   - `_start` initializes `__yaspl_heap_ptr = __heap_base`, queries `args_sizes_get`/`args_get` to build the NUL-delimited `args` `Bytes`, calls `main(args_bytes, 0, 1, 2, main_closure_addr)`, and passes the returned `i64` exit code to `proc_exit`.
    - Unsupported host primitives (file open/delete/mkdir, sockets, `ioctl`, `mmap_anon`, `read_memory`, `get_frame_pointer`, Mach IPC) trap with `unreachable`.
 
 ---
@@ -266,6 +270,7 @@ Other C/Racket escapes such as `\0` or `\t` are rejected by the lexer — write 
 | [`libraries/prim-language/color-lowered-register-language.yaspl`](../libraries/prim-language/color-lowered-register-language.yaspl), [`chained-register-language-to-x86-64.yaspl`](../libraries/prim-language/chained-register-language-to-x86-64.yaspl) | Prologue/epilogue, `cmpb` tag checks, `jmp` tail calls |
 | [`libraries/yaspl/top-level-objects-to-x86-64.yaspl`](../libraries/yaspl/top-level-objects-to-x86-64.yaspl) | 256B-aligned descriptors, 8B static singletons, static `Bytes` & closures |
 | [`libraries/yaspl/x86-64-runtime.yaspl`](../libraries/yaspl/x86-64-runtime.yaspl), [`runtime/initialize-heap.core`](../libraries/yaspl/runtime/initialize-heap.core), [`runtime/variant-descriptor.prim`](../libraries/yaspl/runtime/variant-descriptor.prim) | `_start`/`start`, `yprim_heap_allocate`, syscalls, descriptor reflection |
-| [`libraries/yaspl/intermediate-to-wasm.yaspl`](../libraries/yaspl/intermediate-to-wasm.yaspl), [`libraries/yaspl/wasm-runtime.yaspl`](../libraries/yaspl/wasm-runtime.yaspl) | Wasm lowering, linear memory map, bump allocator, WASI Preview 1 runtime |
+| [`libraries/yaspl/intermediate-to-wasm.yaspl`](../libraries/yaspl/intermediate-to-wasm.yaspl), [`libraries/yaspl/wasm-runtime.yaspl`](../libraries/yaspl/wasm-runtime.yaspl) | Per-module relocatable Wasm lowering, linear memory map, bump allocator, WASI Preview 1 runtime |
+| [`libraries/formats/web-assembly-object.yaspl`](../libraries/formats/web-assembly-object.yaspl), [`libraries/yaspl/wasm-linker.yaspl`](../libraries/yaspl/wasm-linker.yaspl) | Relocatable Wasm `.o` serialization (`linking` v2 / `reloc.*`) and static Wasm linker |
 | [`libraries/sexp-lexer.yaspl`](../libraries/sexp-lexer.yaspl), [`libraries/byte-escapes.yaspl`](../libraries/byte-escapes.yaspl) | Byte literal escape syntax and parsing |
 | [`bootstrap/README.md`](../bootstrap/README.md) | Racket bootstrapper architecture, invariants, and subset differences |

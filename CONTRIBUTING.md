@@ -115,7 +115,7 @@ bazel test --keep_going --platforms=//constraints/platforms:wasm32_wasi --define
 bazel build --define yaspl_bootstrap=true //:all_binaries
 ```
 
-(When changing only non-bootstrap Wasm backend files such as `libraries/yaspl/intermediate-to-wasm.yaspl`, `libraries/yaspl/wasm-runtime.yaspl`, or `libraries/wasm-linker-main.yaspl` without touching bootstrap compilers or `libraries/yaspl/intermediate-object-serialization.yaspl`, `bazel test --keep_going --platforms=//constraints/platforms:wasm32_wasi //:all_tests` works incrementally with `prebuilt/saved/`.)
+(Targeted unit tests such as `//libraries/formats:web-assembly-test`, `//libraries/formats:web-assembly-object-test`, `//libraries/yaspl:wasm-linker-test`, and `//libraries/yaspl:intermediate-to-wasm-test` run incrementally with `prebuilt/saved/` while iterating, but `--platforms=//constraints/platforms:wasm32_wasi` builds execute the bootstrapped `library-compiler`, `main-stub`, and `linker` binaries, so run with `--define yaspl_bootstrap=true` or refresh `prebuilt/saved/` after modifying Wasm codegen, runtime, object-format, or linker files.)
 
 See [`docs/execution-model.md`](docs/execution-model.md#cross-backend-semantic-differences) for known Wasm vs. x86-64 semantic differences (bounds checking, narrow integer casts, WASI vs. POSIX errnos, and `panic` behavior).
 

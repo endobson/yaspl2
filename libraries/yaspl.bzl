@@ -18,8 +18,7 @@ def _lib_impl(ctx):
   output_signature = ctx.actions.declare_file("%s.sig" % ctx.attr.name)
   output_module_name = ctx.actions.declare_file("%s.module_name" % ctx.attr.name)
 
-  output_object = ctx.actions.declare_file(
-      "%s.%s" % (ctx.attr.name, "imod" if toolchain.backend == "wasm" else "o"))
+  output_object = ctx.actions.declare_file("%s.o" % ctx.attr.name)
   args = ctx.actions.args()
   args.add(toolchain.platform)
   args.add(output_object)
@@ -92,26 +91,44 @@ def _bin_impl(ctx):
 
   toolchain = ctx.toolchains["//libraries/yaspl:yaspl_toolchain"]
 
-  if toolchain.backend == "wasm":
-    output_wasm = ctx.actions.declare_file("%s.wasm" % ctx.attr.name)
-    input_objects = dep[yaspl_provider].transitive_objects
+  output_main_stub = ctx.actions.declare_file("%s_main.o" % ctx.attr.name)
 
-    args = ctx.actions.args()
-    args.add(output_wasm)
-    args.add(dep[yaspl_provider].signature)
-    args.add_all(input_objects)
+  args = ctx.actions.args()
+  args.add(toolchain.platform)
+  args.add(output_main_stub)
+  args.add(dep[yaspl_provider].signature)
 
-    ctx.actions.run(
-      inputs = depset(
-        direct = [dep[yaspl_provider].signature],
-        transitive = [input_objects],
-      ),
-      outputs = [output_wasm],
-      mnemonic = "YasplLinkWasm",
-      executable = toolchain.wasm_linker,
-      arguments = [args],
-    )
+  ctx.actions.run(
+    inputs = [dep[yaspl_provider].signature],
+    outputs = [output_main_stub],
+    mnemonic = "YasplGenerateMain",
+    executable = toolchain.main_stub,
+    arguments = [args],
+  )
 
+  input_objects = depset(
+    direct = [output_main_stub],
+    transitive = [toolchain.runtime_objects,
+                  dep[yaspl_provider].transitive_objects],
+  )
+
+  is_wasm = toolchain.backend == "wasm"
+  linked_output = ctx.actions.declare_file("%s.wasm" % ctx.attr.name) if is_wasm else ctx.outputs.executable
+
+  args = ctx.actions.args()
+  args.add(toolchain.platform)
+  args.add(linked_output)
+  args.add_all(input_objects)
+
+  ctx.actions.run(
+    inputs = input_objects,
+    outputs = [linked_output],
+    mnemonic = "YasplLink",
+    executable = toolchain.linker,
+    arguments = [args],
+  )
+
+  if is_wasm:
     ctx.actions.write(
       output = ctx.outputs.executable,
       is_executable = True,
@@ -135,7 +152,7 @@ exec "$NODE_BIN" --disable-warning=ExperimentalWarning "$RUNNER" "$WASM_FILE" "$
 """.format(
         node_path = _runfiles_path("${WORKSPACE}", toolchain.node),
         runner_path = _runfiles_path("${WORKSPACE}", toolchain.wasm_runner),
-        wasm_path = _runfiles_path("${WORKSPACE}", output_wasm),
+        wasm_path = _runfiles_path("${WORKSPACE}", linked_output),
       ),
     )
 
@@ -144,48 +161,15 @@ exec "$NODE_BIN" --disable-warning=ExperimentalWarning "$RUNNER" "$WASM_FILE" "$
         executable = ctx.outputs.executable,
         files = depset([ctx.outputs.executable]),
         runfiles = ctx.runfiles(
-          files = [output_wasm, toolchain.wasm_runner] + toolchain.node_files,
+          files = [linked_output, toolchain.wasm_runner] + toolchain.node_files,
           transitive_files = depset(transitive = [d.files for d in ctx.attr.data]),
         ),
       ),
       OutputGroupInfo(
-        wasm = depset([output_wasm]),
+        wasm = depset([linked_output]),
       ),
     ]
 
-  output_main_stub = ctx.actions.declare_file("%s_main.o" % ctx.attr.name)
-
-  args = ctx.actions.args()
-  args.add(toolchain.platform)
-  args.add(output_main_stub)
-  args.add(dep[yaspl_provider].signature)
-
-  ctx.actions.run(
-    inputs = [dep[yaspl_provider].signature],
-    outputs = [output_main_stub],
-    mnemonic = "YasplGenerateMain",
-    executable = toolchain.main_stub,
-    arguments = [args],
-  )
-
-  input_objects = depset(
-    direct = [output_main_stub],
-    transitive = [toolchain.runtime_objects,
-                  dep[yaspl_provider].transitive_objects],
-  )
-
-  args = ctx.actions.args()
-  args.add(toolchain.platform)
-  args.add(ctx.outputs.executable)
-  args.add_all(input_objects)
-
-  ctx.actions.run(
-    inputs = input_objects,
-    outputs = [ctx.outputs.executable],
-    mnemonic = "YasplLink",
-    executable = toolchain.linker,
-    arguments = [args],
-  )
   return [
     DefaultInfo(
       files = depset([ctx.outputs.executable]),
@@ -195,8 +179,6 @@ exec "$NODE_BIN" --disable-warning=ExperimentalWarning "$RUNNER" "$WASM_FILE" "$
 
 def _link_impl(ctx):
   toolchain = ctx.toolchains["//libraries/yaspl:yaspl_toolchain"]
-  if toolchain.backend == "wasm":
-    fail("yaspl_link is only supported for native x86-64 toolchains; use yaspl_binary with --output_groups=wasm for WebAssembly")
 
   input_objects = depset(
     direct = [obj for obj in ctx.files.objects],
@@ -334,7 +316,9 @@ def _yaspl_wasm_toolchain_impl(ctx):
       backend = "wasm",
       platform = "wasm",
       library_compiler = ctx.attr.library_compiler[DefaultInfo].files_to_run,
-      wasm_linker = ctx.attr.wasm_linker[DefaultInfo].files_to_run,
+      main_stub = ctx.attr.main_stub[DefaultInfo].files_to_run,
+      linker = ctx.attr.linker[DefaultInfo].files_to_run,
+      runtime_objects = depset(),
       wasm_runner = ctx.file.wasm_runner,
       node = node_info.node,
       node_files = list(node_info.tool_files),
@@ -346,11 +330,8 @@ yaspl_wasm_toolchain = rule(
   toolchains = ["@rules_nodejs//nodejs:toolchain_type"],
   attrs = {
     "library_compiler": _bootstrap_library_compiler,
-    "wasm_linker": attr.label(
-      default = Label("//libraries:wasm-linker"),
-      executable = True,
-      cfg = "exec",
-    ),
+    "main_stub": _bootstrap_main_stub,
+    "linker": _bootstrap_linker,
     "wasm_runner": attr.label(
       default = Label("//libraries/yaspl:wasi-runner.mjs"),
       allow_single_file = True,
