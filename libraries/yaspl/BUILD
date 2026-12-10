@@ -1,5 +1,6 @@
 load(
     "//libraries:yaspl.bzl",
+    "node_test",
     "yaspl_bootstrap_library",
     "yaspl_library",
     "yaspl_make_variables",
@@ -220,6 +221,31 @@ yaspl_test(
         "//libraries/data:maybe",
         "//libraries/formats:web-assembly",
         "//libraries/formats:web-assembly-object",
+    ],
+)
+
+node_test(
+    name = "wasm-execution-test",
+    size = "small",
+    data = [
+        ":intermediate-to-wasm-test",
+        ":wasi-runner.mjs",
+    ],
+    script = "wasm-execution-test.mjs",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    testonly = 0,
+)
+
+yaspl_test(
+    name = "backend-stress-test",
+    size = "small",
+    srcs = ["backend-stress-test.yaspl"],
+    deps = [
+        "//libraries:yunit",
+        "//libraries/data:either",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
     ],
 )
 

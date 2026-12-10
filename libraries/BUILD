@@ -353,6 +353,25 @@ yaspl_bootstrap_library(
     srcs = ["system-abi.yaspl"],
 )
 
+yaspl_test(
+    name = "system-abi-test",
+    size = "small",
+    srcs = ["system-abi-test.yaspl"],
+    args = select({
+        "@platforms//os:linux": ["linux"],
+        "@platforms//os:osx": ["osx"],
+        "@platforms//os:wasi": ["wasm"],
+        "//conditions:default": [],
+    }),
+    deps = [
+        ":system-abi",
+        ":yunit",
+        "//libraries/data:bytes",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+    ],
+)
+
 yaspl_bootstrap_library(
     name = "machine-code-writer",
     srcs = ["machine-code-writer.yaspl"],
