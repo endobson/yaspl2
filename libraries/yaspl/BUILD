@@ -119,7 +119,7 @@ yaspl_bootstrap_library(
     ],
 )
 
-yaspl_bootstrap_library(
+yaspl_library(
     name = "intermediate-object-serialization",
     srcs = ["intermediate-object-serialization.yaspl"],
     deps = [
@@ -168,7 +168,6 @@ yaspl_bootstrap_library(
     name = "intermediate-to-wasm",
     srcs = ["intermediate-to-wasm.yaspl"],
     deps = [
-        ":intermediate-object-serialization",
         ":mangle-names",
         ":math-operations",
         ":var",
