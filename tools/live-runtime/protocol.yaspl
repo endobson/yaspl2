@@ -1,0 +1,156 @@
+#:module (live-runtime protocol)
+#:import {
+  (bytes)
+  (data lifted-primitives)
+  (either)
+  (list)
+  (prim)
+  (tuples)
+}
+(export
+  (#:types CompileRequest CompileResponse LibSource)
+  (#:values compile-request compile-response lib-source
+            decode-request decode-response decode-u32-be
+            encode-request encode-response encode-u32-be)
+  (#:patterns compile-request compile-response lib-source))
+(types
+  (define-type LibSource
+    (lib-source [path : Bytes] [source : Bytes]))
+  (define-type CompileRequest
+    (compile-request [libs : (List LibSource)] [user-source : Bytes]))
+  (define-type CompileResponse
+    (compile-response
+      [ok : Boolean]
+      [module-name : Bytes]
+      [imports : Bytes]
+      [exports : Bytes]
+      [ir : Bytes]
+      [error : Bytes]
+      [wasm : Bytes])))
+
+(define (encode-u32-be [v : Int]) : Bytes
+  (bytes/4
+    (u8 (bitwise-and (logical-shift-right v 24) #xFF))
+    (u8 (bitwise-and (logical-shift-right v 16) #xFF))
+    (u8 (bitwise-and (logical-shift-right v 8) #xFF))
+    (u8 (bitwise-and v #xFF))))
+
+(define (decode-u32-be [buf : Bytes] [offset : Int]) : (Either Bytes LiftedInt)
+  (if (and (>= offset 0) (>= (- (bytes-length buf) offset) 4))
+      (let ([b0 (u8->s64 (bytes-ref buf offset))])
+        (let ([b1 (u8->s64 (bytes-ref buf (+ offset 1)))])
+          (let ([b2 (u8->s64 (bytes-ref buf (+ offset 2)))])
+            (let ([b3 (u8->s64 (bytes-ref buf (+ offset 3)))])
+              (right
+                (lifted-int
+                  (bitwise-ior
+                    (bitwise-ior (logical-shift-left b0 24) (logical-shift-left b1 16))
+                    (bitwise-ior (logical-shift-left b2 8) b3))))))))
+      (left #"Truncated u32_be")))
+
+(define (encode-len-prefixed [b : Bytes]) : (List Bytes)
+  (varargs list (encode-u32-be (bytes-length b)) b))
+
+(define (decode-len-prefixed [buf : Bytes] [offset : Int])
+  : (Either Bytes (Tuple2 Bytes LiftedInt))
+  (case (decode-u32-be buf offset)
+    [(left err) (left err)]
+    [(right (lifted-int len))
+     (let ([data-start (+ offset 4)])
+       (if (>= (- (bytes-length buf) data-start) len)
+           (right
+             (tuple2
+               (subbytes buf data-start (+ data-start len))
+               (lifted-int (+ data-start len))))
+           (left #"Truncated length-prefixed field")))]))
+
+(define (encode-libs [libs : (List LibSource)]) : (List Bytes)
+  (case libs
+    [(empty) (empty)]
+    [(cons (lib-source path src) rest)
+     (append
+       (encode-len-prefixed path)
+       (append (encode-len-prefixed src) (encode-libs rest)))]))
+
+(define (encode-request [req : CompileRequest]) : Bytes
+  (match-define (compile-request libs user-src) req)
+  (bytes-append
+    (cons (encode-u32-be (length libs))
+          (append (encode-libs libs) (encode-len-prefixed user-src)))))
+
+(define (decode-libs
+          [input : Bytes]
+          [offset : Int]
+          [remaining : Int]
+          [acc : (List LibSource)])
+  : (Either Bytes (Tuple2 (List LibSource) LiftedInt))
+  (if (= remaining 0)
+      (right (tuple2 (reverse acc) (lifted-int offset)))
+      (case (decode-len-prefixed input offset)
+        [(left err) (left err)]
+        [(right (tuple2 path (lifted-int next-offset)))
+         (case (decode-len-prefixed input next-offset)
+           [(left err) (left err)]
+           [(right (tuple2 src (lifted-int after-src)))
+            (decode-libs input after-src (- remaining 1) (cons (lib-source path src) acc))])])))
+
+(define (decode-request [input : Bytes]) : (Either Bytes CompileRequest)
+  (case (decode-u32-be input 0)
+    [(left _) (left #"Truncated request: missing num_libs")]
+    [(right (lifted-int num-libs))
+     (case (decode-libs input 4 num-libs (empty))
+       [(left err) (left err)]
+       [(right (tuple2 libs (lifted-int offset)))
+        (case (decode-len-prefixed input offset)
+          [(left err) (left err)]
+          [(right (tuple2 user-src (lifted-int final-offset)))
+           (if (= final-offset (bytes-length input))
+               (right (compile-request libs user-src))
+               (left #"Malformed request: trailing bytes"))])])]))
+
+(define (encode-response [resp : CompileResponse]) : Bytes
+  (match-define (compile-response ok mod-name imports exports ir error wasm) resp)
+  (bytes-append
+    (cons (bytes/1 (u8 (if ok 1 0)))
+          (append
+            (encode-len-prefixed mod-name)
+            (append
+              (encode-len-prefixed imports)
+              (append
+                (encode-len-prefixed exports)
+                (append
+                  (encode-len-prefixed ir)
+                  (append
+                    (encode-len-prefixed error)
+                    (encode-len-prefixed wasm)))))))))
+
+(define (decode-response [input : Bytes]) : (Either Bytes CompileResponse)
+  (if (< (bytes-length input) 1)
+      (left #"Truncated response: missing ok byte")
+      (let ([ok-byte (u8->s64 (bytes-ref input 0))])
+        (if (and (not (= ok-byte 0)) (not (= ok-byte 1)))
+            (left #"Malformed response: invalid ok byte")
+            (let ([ok (= ok-byte 1)])
+              (case (decode-len-prefixed input 1)
+                [(left err) (left err)]
+                [(right (tuple2 mod-name (lifted-int o1)))
+                 (case (decode-len-prefixed input o1)
+                   [(left err) (left err)]
+                   [(right (tuple2 imports (lifted-int o2)))
+                    (case (decode-len-prefixed input o2)
+                      [(left err) (left err)]
+                      [(right (tuple2 exports (lifted-int o3)))
+                       (case (decode-len-prefixed input o3)
+                         [(left err) (left err)]
+                         [(right (tuple2 ir (lifted-int o4)))
+                          (case (decode-len-prefixed input o4)
+                            [(left err) (left err)]
+                            [(right (tuple2 error (lifted-int o5)))
+                             (case (decode-len-prefixed input o5)
+                               [(left err) (left err)]
+                               [(right (tuple2 wasm (lifted-int o6)))
+                                (if (= o6 (bytes-length input))
+                                    (right
+                                      (compile-response
+                                        ok mod-name imports exports ir error wasm))
+                                    (left #"Malformed response: trailing bytes"))])])])])])]) )))))

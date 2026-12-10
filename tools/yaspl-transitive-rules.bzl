@@ -21,6 +21,8 @@ def transitivify_impl(target, ctx, impl, p):
     return _merge_fields(ctx, ["srcs"], p)
   elif (kind == "binary_test"):
     return _merge_providers([], p)
+  elif (kind == "node_sh_test"):
+    return _merge_providers([], p)
   elif (kind == "racket_test"):
     return _merge_providers([], p)
   elif (kind == "racket_library"):

@@ -445,6 +445,19 @@ yaspl_bootstrap_library(
     ],
 )
 
+exports_files([
+    "bytes.yaspl",
+    "either.yaspl",
+    "join-list.yaspl",
+    "lifted-primitives.yaspl",
+    "list.yaspl",
+    "maybe.yaspl",
+    "numbers.yaspl",
+    "ordering.yaspl",
+    "source-location.yaspl",
+    "tuples.yaspl",
+])
+
 test_suite(
     name = "package_tests",
     testonly = 0,

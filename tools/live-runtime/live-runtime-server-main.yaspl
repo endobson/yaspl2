@@ -1,0 +1,269 @@
+#:module (tools live-runtime live-runtime-server-main)
+#:import {
+  (bytes)
+  (data lifted-primitives)
+  (http-server)
+  (io)
+  (ip)
+  (join-list)
+  (list)
+  (maybe)
+  (numbers)
+  (prim)
+  (protocols http http-response)
+  (protocols http http-responses)
+  (tcp)
+  {(tools live-runtime embed app-js)
+    {#:values [value app-js]}}
+  {(tools live-runtime embed compiler-wasm)
+    {#:values [value embedded-compiler-wasm]}}
+  {(tools live-runtime embed index-html)
+    {#:values [value index-html]}}
+  {(tools live-runtime embed protocol-js)
+    {#:values [value protocol-js]}}
+  {(tools live-runtime embed stdlib-bytes)
+    {#:values [value stdlib-bytes]}}
+  {(tools live-runtime embed stdlib-either)
+    {#:values [value stdlib-either]}}
+  {(tools live-runtime embed stdlib-io)
+    {#:values [value stdlib-io]}}
+  {(tools live-runtime embed stdlib-join-list)
+    {#:values [value stdlib-join-list]}}
+  {(tools live-runtime embed stdlib-lifted-primitives)
+    {#:values [value stdlib-lifted-primitives]}}
+  {(tools live-runtime embed stdlib-list)
+    {#:values [value stdlib-list]}}
+  {(tools live-runtime embed stdlib-maybe)
+    {#:values [value stdlib-maybe]}}
+  {(tools live-runtime embed stdlib-numbers)
+    {#:values [value stdlib-numbers]}}
+  {(tools live-runtime embed stdlib-ordering)
+    {#:values [value stdlib-ordering]}}
+  {(tools live-runtime embed stdlib-panic)
+    {#:values [value stdlib-panic]}}
+  {(tools live-runtime embed stdlib-source-location)
+    {#:values [value stdlib-source-location]}}
+  {(tools live-runtime embed stdlib-tuples)
+    {#:values [value stdlib-tuples]}}
+  {(tools live-runtime embed styles-css)
+    {#:values [value styles-css]}}
+  {(tools live-runtime embed wasi-js)
+    {#:values [value wasi-js]}}
+  (tuples)
+}
+(export
+  (#:values main))
+(types)
+
+(define (hex-nibble [n : Int]) : U8
+  (u8 (if (< n 10) (+ n 48) (+ n 87))))
+
+(define (json-escaped-length [b : Bytes] [i : Int] [len : Int] [acc : Int]) : Int
+  (if (= i len)
+      acc
+      (let ([v (u8->s64 (bytes-ref b i))])
+        (let ([delta
+               (cond
+                 [(= v 34) 2]
+                 [(= v 92) 2]
+                 [(= v 8) 2]
+                 [(= v 12) 2]
+                 [(= v 10) 2]
+                 [(= v 13) 2]
+                 [(= v 9) 2]
+                 [(< v 32) 6]
+                 [else 1])])
+          (json-escaped-length b (+ i 1) len (+ acc delta))))))
+
+(define (json-escape-write! [src : Bytes] [i : Int] [len : Int] [dst : Bytes] [out-i : Int]) : Bytes
+  (if (= i len)
+      dst
+      (let ([raw (bytes-ref src i)])
+        (let ([v (u8->s64 raw)])
+          (cond
+            [(= v 34)
+             (begin
+               (bytes-set! dst out-i (u8 92))
+               (bytes-set! dst (+ out-i 1) (u8 34))
+               (json-escape-write! src (+ i 1) len dst (+ out-i 2)))]
+            [(= v 92)
+             (begin
+               (bytes-set! dst out-i (u8 92))
+               (bytes-set! dst (+ out-i 1) (u8 92))
+               (json-escape-write! src (+ i 1) len dst (+ out-i 2)))]
+            [(= v 8)
+             (begin
+               (bytes-set! dst out-i (u8 92))
+               (bytes-set! dst (+ out-i 1) (u8 98))
+               (json-escape-write! src (+ i 1) len dst (+ out-i 2)))]
+            [(= v 12)
+             (begin
+               (bytes-set! dst out-i (u8 92))
+               (bytes-set! dst (+ out-i 1) (u8 102))
+               (json-escape-write! src (+ i 1) len dst (+ out-i 2)))]
+            [(= v 10)
+             (begin
+               (bytes-set! dst out-i (u8 92))
+               (bytes-set! dst (+ out-i 1) (u8 110))
+               (json-escape-write! src (+ i 1) len dst (+ out-i 2)))]
+            [(= v 13)
+             (begin
+               (bytes-set! dst out-i (u8 92))
+               (bytes-set! dst (+ out-i 1) (u8 114))
+               (json-escape-write! src (+ i 1) len dst (+ out-i 2)))]
+            [(= v 9)
+             (begin
+               (bytes-set! dst out-i (u8 92))
+               (bytes-set! dst (+ out-i 1) (u8 116))
+               (json-escape-write! src (+ i 1) len dst (+ out-i 2)))]
+            [(< v 32)
+             (begin
+               (bytes-set! dst out-i (u8 92))
+               (bytes-set! dst (+ out-i 1) (u8 117))
+               (bytes-set! dst (+ out-i 2) (u8 48))
+               (bytes-set! dst (+ out-i 3) (u8 48))
+               (bytes-set! dst (+ out-i 4) (hex-nibble (quotient v 16)))
+               (bytes-set! dst (+ out-i 5) (hex-nibble (remainder v 16)))
+               (json-escape-write! src (+ i 1) len dst (+ out-i 6)))]
+            [else
+             (begin
+               (bytes-set! dst out-i raw)
+               (json-escape-write! src (+ i 1) len dst (+ out-i 1)))])))))
+
+(define (json-escape-bytes [b : Bytes]) : Bytes
+  (let ([len (bytes-length b)])
+    (let ([out-len (json-escaped-length b 0 len 0)])
+      (json-escape-write! b 0 len (make-bytes out-len) 0))))
+
+(define (stdlib-entry->jl [entry : (Tuple2 Bytes Bytes)]) : (JoinList Bytes)
+  (case entry
+    [(tuple2 name source)
+     (varargs join-list
+       #"{\"name\":\""
+       (json-escape-bytes name)
+       #"\",\"source\":\""
+       (json-escape-bytes source)
+       #"\"}")]))
+
+(define (join-entries-jl [entries : (List (Tuple2 Bytes Bytes))]) : (JoinList Bytes)
+  (case entries
+    [(empty) (empty-jl)]
+    [(cons first (empty)) (stdlib-entry->jl first)]
+    [(cons first rest)
+     (append-jl (stdlib-entry->jl first)
+                (cons-jl #"," (join-entries-jl rest)))]))
+
+(define (build-stdlib-json [entries : (List (Tuple2 Bytes Bytes))]) : Bytes
+  (bytes-append
+    (jl->list
+      (append-jl (single-jl #"[")
+                 (snoc-jl (join-entries-jl entries) #"]")))))
+
+(define (embedded-stdlib-entries) : (List (Tuple2 Bytes Bytes))
+  (varargs list
+    (tuple2 #"libraries/data/maybe.yaspl" (stdlib-maybe))
+    (tuple2 #"libraries/data/ordering.yaspl" (stdlib-ordering))
+    (tuple2 #"libraries/data/tuples.yaspl" (stdlib-tuples))
+    (tuple2 #"libraries/data/either.yaspl" (stdlib-either))
+    (tuple2 #"libraries/data/lifted-primitives.yaspl" (stdlib-lifted-primitives))
+    (tuple2 #"libraries/data/list.yaspl" (stdlib-list))
+    (tuple2 #"libraries/data/numbers.yaspl" (stdlib-numbers))
+    (tuple2 #"libraries/data/bytes.yaspl" (stdlib-bytes))
+    (tuple2 #"libraries/data/source-location.yaspl" (stdlib-source-location))
+    (tuple2 #"libraries/panic.yaspl" (stdlib-panic))
+    (tuple2 #"libraries/io.yaspl" (stdlib-io))
+    (tuple2 #"libraries/data/join-list.yaspl" (stdlib-join-list))))
+
+(define (make-request-handler
+          [compiler-wasm-bytes : Bytes]
+          [stdlib-json-bytes : Bytes]) : (HttpRequest -> HttpResponse)
+  (lambda ([request : HttpRequest])
+    (case request
+      [(http-request path _headers)
+       (cond
+         [(bytes=? path #"/")
+          (http-response 200 #"OK" #"text/html; charset=utf-8" (index-html))]
+         [(bytes=? path #"/styles.css")
+          (http-response 200 #"OK" #"text/css; charset=utf-8" (styles-css))]
+         [(bytes=? path #"/wasi.js")
+          (http-response 200 #"OK" #"application/javascript; charset=utf-8" (wasi-js))]
+         [(bytes=? path #"/protocol.js")
+          (http-response 200 #"OK" #"application/javascript; charset=utf-8" (protocol-js))]
+         [(bytes=? path #"/app.js")
+          (http-response 200 #"OK" #"application/javascript; charset=utf-8" (app-js))]
+         [(bytes=? path #"/compiler.wasm")
+          (http-response 200 #"OK" #"application/wasm" compiler-wasm-bytes)]
+         [(bytes=? path #"/stdlib.json")
+          (http-response 200 #"OK" #"application/json; charset=utf-8" stdlib-json-bytes)]
+         [else
+          (not-found)])])))
+
+(define (valid-ipv4-octet? [b : Bytes]) : Boolean
+  (let ([len (bytes-length b)])
+    (and (> len 0)
+         (and (<= len 3)
+              (case (decimal-bytes->integer b)
+                [(nothing) #f]
+                [(just (lifted-int v))
+                 (and (<= 0 v) (<= v 255))])))))
+
+(define (valid-ipv4-bytes? [ip-addr-bytes : Bytes]) : Boolean
+  (case (bytes-split ip-addr-bytes #".")
+    [(cons o1 (cons o2 (cons o3 (cons o4 (empty)))))
+     (and (valid-ipv4-octet? o1)
+          (and (valid-ipv4-octet? o2)
+               (and (valid-ipv4-octet? o3)
+                    (valid-ipv4-octet? o4))))]
+    [_ #f]))
+
+(define (parse-port [port-bytes : Bytes]) : (Maybe LiftedInt)
+  (let ([len (bytes-length port-bytes)])
+    (if (and (> len 0) (<= len 10))
+        (case (decimal-bytes->integer port-bytes)
+          [(nothing) (nothing)]
+          [(just (lifted-int port))
+           (if (and (<= 0 port) (<= port 65535))
+               (just (lifted-int port))
+               (nothing))])
+        (nothing))))
+
+(define (parse-ipv4-address [ip-addr-bytes : Bytes]) : (Maybe Ipv4Address)
+  (if (valid-ipv4-bytes? ip-addr-bytes)
+      (bytes->ipv4-address ip-addr-bytes)
+      (nothing)))
+
+(define (start-server
+          [ip-addr-bytes : Bytes]
+          [port-bytes : Bytes]
+          [compiler-wasm-bytes : Bytes]
+          [stdlib-json-bytes : Bytes]
+          [stderr : OutputPort]) : Int
+  (case (parse-ipv4-address ip-addr-bytes)
+    [(nothing)
+     (begin
+       (write-line #"Unparsable ip address" stderr)
+       1)]
+    [(just ip-addr)
+     (case (parse-port port-bytes)
+       [(nothing)
+        (begin
+          (write-line #"Unparsable port number" stderr)
+          1)]
+       [(just (lifted-int port))
+        (begin
+          (run-http-server (tcp-address ip-addr port)
+                           (make-request-handler compiler-wasm-bytes stdlib-json-bytes))
+          (write-line #"Http server stopped running." stderr)
+          1)])]))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (case (args->list args)
+    [(cons _ (cons ip-addr (cons port (empty))))
+     (start-server ip-addr port
+                   (embedded-compiler-wasm)
+                   (build-stdlib-json (embedded-stdlib-entries))
+                   stderr)]
+    [_
+     (begin
+       (write-line #"Usage: live-runtime-server <ip-addr> <port>" stderr)
+       1)]))
