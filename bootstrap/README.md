@@ -168,6 +168,7 @@ If non-empty, keep the file compatible with these `bootstrap/` restrictions and 
 - **Unsupported syntax/features in `bootstrap/`:**
   - Type classes (`define-type-class`, `define-type-class-instance`, `#:constraints` clauses).
   - Export renaming in `(export ...)` (`parser.rkt` only accepts plain symbols).
+  - Pattern destructuring in `define` or `lambda` parameter lists (`parser.rkt` only accepts plain symbols; use `case` or `match-define` inside the body instead, as pattern parameters in `lambda` fall through to application parsing and fail with unbound `lambda` / `:`).
   - Primitives outside [`primitives.rkt`](primitives.rkt) (no networking, `try-read-bytes`, threading, WASI primitives, etc.).
 - **Semantic differences vs. native x86-64 YASPL:**
   - **Integer arithmetic:** `+`, `-`, `*`, `quotient`, `remainder`, `bitwise-and`, `bitwise-ior`, `logical-shift-left`, `logical-shift-right` run on Racket arbitrary-precision exact integers rather than wrapping 64-bit two's-complement machine words (`logical-shift-right` also uses arithmetic right shift).
