@@ -396,7 +396,9 @@
       (varargs list args-v in-v out-v err-v)
       (empty)
       (var-number 4)
-      (int-literal 0)))
+      (if-expr (boolean-literal #f)
+        (call-function-expr #f helper-fn (varargs list (local-var-expr args-v)))
+        (int-literal 0))))
   (make-test-module (varargs list helper-def main-def) (empty)))
 
 ;; 9. call-closure-expr with 6 arguments when no FunctionDefinition has >= 6 params
@@ -488,7 +490,138 @@
         body))
     (varargs list (bytes-constant c-abc #"abc"))))
 
-;; 13. Reachability-based DCE prunes unreachable functions and constants
+;; 13. current_system_abi_int returns 3 (wasm-abi)
+(define (abi-test-module) : Module
+  (match-define args-v (v #"args" 0))
+  (match-define in-v (v #"in" 1))
+  (match-define out-v (v #"out" 2))
+  (match-define err-v (v #"err" 3))
+  (match-define body
+    (call-function-expr #f (prim-name #"current_system_abi_int") (empty)))
+  (make-test-module
+    (varargs list
+      (function-definition
+        (tname #"main")
+        (void-type)
+        (varargs list args-v in-v out-v err-v)
+        (empty)
+        (var-number 4)
+        body))
+    (empty)))
+
+;; 14. try_read_bytes returns negative errno on bad fd and 0 on EOF
+(define (try-read-err-test-module) : Module
+  (match-define args-v (v #"args" 0))
+  (match-define in-v (v #"in" 1))
+  (match-define out-v (v #"out" 2))
+  (match-define err-v (v #"err" 3))
+  (match-define buf-v (v #"buf" 4))
+  (match-define r1-v (v #"r1" 5))
+  (match-define r2-v (v #"r2" 6))
+  (match-define body
+    (let-expr buf-v
+      (call-function-expr #f (prim-name #"make_bytes") (varargs list (int-literal 8)))
+      (let-expr r1-v
+        (call-function-expr #f (prim-name #"try_read_bytes")
+          (varargs list (local-var-expr buf-v) (int-literal 99) (int-literal 0) (int-literal 8)))
+        (let-expr r2-v
+          (call-function-expr #f (prim-name #"try_read_bytes")
+            (varargs list (local-var-expr buf-v) (local-var-expr in-v) (int-literal 0) (int-literal 8)))
+          (if-expr
+            (prim-logical-bin-op (and-op)
+              (prim-comparison-bin-op (less-than-op) (local-var-expr r1-v) (int-literal 0))
+              (prim-comparison-bin-op (equal-op) (local-var-expr r2-v) (int-literal 0)))
+            (int-literal 0)
+            (int-literal 1))))))
+  (make-test-module
+    (varargs list
+      (function-definition
+        (tname #"main")
+        (void-type)
+        (varargs list args-v in-v out-v err-v)
+        (empty)
+        (var-number 7)
+        body))
+    (empty)))
+
+;; 15. WASI CLI I/O: stdin slice, stdout slice, stderr, NUL-terminated args, exit code 255
+(define (cli-io-test-module) : Module
+  (match-define args-v (v #"args" 0))
+  (match-define in-v (v #"in" 1))
+  (match-define out-v (v #"out" 2))
+  (match-define err-v (v #"err" 3))
+  (match-define buf-v (v #"buf" 4))
+  (match-define nread-v (v #"nread" 5))
+  (match-define err-msg (tname #"err_msg"))
+  (match-define expected-args (tname #"expected_args"))
+  (match-define body
+    (let-expr buf-v
+      (call-function-expr #f (prim-name #"make_bytes") (varargs list (int-literal 10)))
+      (begin-expr
+        (varargs list
+          (bytes-set!-expr (local-var-expr buf-v) (int-literal 0) (int-literal 90))
+          (bytes-set!-expr (local-var-expr buf-v) (int-literal 1) (int-literal 90))
+          (bytes-set!-expr (local-var-expr buf-v) (int-literal 7) (int-literal 90))
+          (bytes-set!-expr (local-var-expr buf-v) (int-literal 8) (int-literal 90))
+          (bytes-set!-expr (local-var-expr buf-v) (int-literal 9) (int-literal 90)))
+        (let-expr nread-v
+          (call-function-expr #f (prim-name #"read_bytes")
+            (varargs list (local-var-expr buf-v) (local-var-expr in-v) (int-literal 2) (int-literal 7)))
+          (begin-expr
+            (varargs list
+              (call-function-expr #f (prim-name #"write_bytes")
+                (varargs list
+                  (local-var-expr buf-v)
+                  (local-var-expr out-v)
+                  (int-literal 2)
+                  (prim-numeric-bin-op (add-op) (int-literal 2) (local-var-expr nread-v))))
+              (call-function-expr #f (prim-name #"write_bytes")
+                (varargs list
+                  (global-var-expr err-msg)
+                  (local-var-expr err-v)
+                  (int-literal 0)
+                  (bytes-length-expr (global-var-expr err-msg)))))
+            (if-expr
+              (prim-comparison-bin-op (equal-op) (local-var-expr nread-v) (int-literal 5))
+              (if-expr
+                (prim-logical-bin-op (and-op)
+                  (prim-comparison-bin-op (equal-op)
+                    (bytes-ref-expr (local-var-expr buf-v) (int-literal 0))
+                    (int-literal 90))
+                  (prim-logical-bin-op (and-op)
+                    (prim-comparison-bin-op (equal-op)
+                      (bytes-ref-expr (local-var-expr buf-v) (int-literal 1))
+                      (int-literal 90))
+                    (prim-logical-bin-op (and-op)
+                      (prim-comparison-bin-op (equal-op)
+                        (bytes-ref-expr (local-var-expr buf-v) (int-literal 7))
+                        (int-literal 90))
+                      (prim-logical-bin-op (and-op)
+                        (prim-comparison-bin-op (equal-op)
+                          (bytes-ref-expr (local-var-expr buf-v) (int-literal 8))
+                          (int-literal 90))
+                        (prim-comparison-bin-op (equal-op)
+                          (bytes-ref-expr (local-var-expr buf-v) (int-literal 9))
+                          (int-literal 90))))))
+                (bytes-case-expr (local-var-expr args-v)
+                  (bytes-case-clause expected-args (int-literal 255))
+                  (default-case-clause (int-literal 3)))
+                (int-literal 2))
+              (int-literal 1)))))))
+  (make-test-module
+    (varargs list
+      (function-definition
+        (tname #"main")
+        (void-type)
+        (varargs list args-v in-v out-v err-v)
+        (empty)
+        (var-number 6)
+        body))
+    (varargs list
+      (bytes-constant err-msg #"err-line\n")
+      (bytes-constant expected-args #"cli_io.wasm\x00a b\x00quote\"'\x00"))))
+
+;; 16. Reachability-based DCE prunes unreachable functions and constants
 (define (dce-test-module) : Module
   (match-define args-v (v #"args" 0))
   (match-define in-v (v #"in" 1))
@@ -934,6 +1067,14 @@
      (just (compile-intermediate-modules->wasm-bytes (varargs list (trap-oob-bytes-ref-test-module)) (test-mod) #"main"))]
     [(bytes=? name #"multi_module")
      (just (compile-multi-module-wasm-bytes))]
+    [(bytes=? name #"abi")
+     (just (compile-intermediate-modules->wasm-bytes (varargs list (abi-test-module)) (test-mod) #"main"))]
+    [(bytes=? name #"try_read_err")
+     (just (compile-intermediate-modules->wasm-bytes (varargs list (try-read-err-test-module)) (test-mod) #"main"))]
+    [(bytes=? name #"cli_io")
+     (just (compile-intermediate-modules->wasm-bytes (varargs list (cli-io-test-module)) (test-mod) #"main"))]
+    [(bytes=? name #"dce")
+     (just (compile-intermediate-modules->wasm-bytes (varargs list (dce-test-module)) (test-mod) #"main"))]
     [else (nothing)]))
 
 (define (check-wasm-header [name : Bytes]) : (-> (Maybe FailedAssertion))
@@ -972,6 +1113,9 @@
          (test-case #"compile trap_neg_make_bytes" (check-wasm-header #"trap_neg_make_bytes"))
          (test-case #"compile trap_oob_write_bytes" (check-wasm-header #"trap_oob_write_bytes"))
          (test-case #"compile trap_oob_bytes_ref" (check-wasm-header #"trap_oob_bytes_ref"))
+         (test-case #"compile abi" (check-wasm-header #"abi"))
+         (test-case #"compile try_read_err" (check-wasm-header #"try_read_err"))
+         (test-case #"compile cli_io" (check-wasm-header #"cli_io"))
          (test-case #"compile multi_module closure main stub" (check-wasm-header #"multi_module"))
          (test-case #"dce prunes unreachable code and data" check-dce)
          (test-case #"multi_mod_a object roundtrip and symbols" check-multi-mod-a-object)

@@ -7,6 +7,40 @@ def _runfiles_path(workspace, f):
     return f.short_path[3:]
   return "{}/{}".format(workspace, f.short_path)
 
+def _write_node_launcher(ctx, node_file, script_file, extra_runfile_args=[]):
+  extra_args = "".join([
+    ' "${{RUNFILES}}/{}"'.format(_runfiles_path("${WORKSPACE}", f))
+    for f in extra_runfile_args
+  ])
+  ctx.actions.write(
+    output = ctx.outputs.executable,
+    is_executable = True,
+    content = """#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "${{RUNFILES_DIR:-}}" ]]; then
+  RUNFILES="${{RUNFILES_DIR}}"
+elif [[ -n "${{TEST_SRCDIR:-}}" ]]; then
+  RUNFILES="${{TEST_SRCDIR}}"
+elif [[ -d "$0.runfiles" ]]; then
+  RUNFILES="$0.runfiles"
+else
+  echo "Unable to locate runfiles directory" >&2
+  exit 1
+fi
+WORKSPACE="${{TEST_WORKSPACE:-_main}}"
+export RUNFILES_DIR="${{RUNFILES}}"
+export TEST_SRCDIR="${{RUNFILES}}"
+export TEST_WORKSPACE="${{WORKSPACE}}"
+NODE_BIN="${{RUNFILES}}/{node_path}"
+SCRIPT="${{RUNFILES}}/{script_path}"
+exec "$NODE_BIN" --disable-warning=ExperimentalWarning "$SCRIPT"{extra_args} "$@"
+""".format(
+      node_path = _runfiles_path("${WORKSPACE}", node_file),
+      script_path = _runfiles_path("${WORKSPACE}", script_file),
+      extra_args = extra_args,
+    ),
+  )
+
 def _lib_impl(ctx):
   if (len(ctx.files.srcs) != 1):
     fail("Only one source is supported", "srcs")
@@ -129,32 +163,7 @@ def _bin_impl(ctx):
   )
 
   if is_wasm:
-    ctx.actions.write(
-      output = ctx.outputs.executable,
-      is_executable = True,
-      content = """#!/usr/bin/env bash
-set -euo pipefail
-if [[ -n "${{RUNFILES_DIR:-}}" ]]; then
-  RUNFILES="${{RUNFILES_DIR}}"
-elif [[ -n "${{TEST_SRCDIR:-}}" ]]; then
-  RUNFILES="${{TEST_SRCDIR}}"
-elif [[ -d "$0.runfiles" ]]; then
-  RUNFILES="$0.runfiles"
-else
-  echo "Unable to locate runfiles directory" >&2
-  exit 1
-fi
-WORKSPACE="${{TEST_WORKSPACE:-_main}}"
-NODE_BIN="${{RUNFILES}}/{node_path}"
-RUNNER="${{RUNFILES}}/{runner_path}"
-WASM_FILE="${{RUNFILES}}/{wasm_path}"
-exec "$NODE_BIN" --disable-warning=ExperimentalWarning "$RUNNER" "$WASM_FILE" "$@"
-""".format(
-        node_path = _runfiles_path("${WORKSPACE}", toolchain.node),
-        runner_path = _runfiles_path("${WORKSPACE}", toolchain.wasm_runner),
-        wasm_path = _runfiles_path("${WORKSPACE}", linked_output),
-      ),
-    )
+    _write_node_launcher(ctx, toolchain.node, toolchain.wasm_runner, [linked_output])
 
     return [
       DefaultInfo(
@@ -353,7 +362,7 @@ yaspl_make_variables = rule(
   toolchains = ["//libraries/yaspl:yaspl_toolchain"],
 )
 
-def yaspl_test(name, srcs=[], deps=[], size="medium", tags=[], data=[], target_compatible_with=[]):
+def yaspl_test(name, srcs=[], deps=[], size="medium", tags=[], data=[], args=[], target_compatible_with=[]):
   yaspl_library(
     # TODO make this testonly once aspects work better
     name = name + "_lib",
@@ -369,6 +378,7 @@ def yaspl_test(name, srcs=[], deps=[], size="medium", tags=[], data=[], target_c
     # TODO make this testonly once aspects work better
     testonly = 0,
     data = data,
+    args = args,
     tags = tags,
     target_compatible_with = target_compatible_with,
   )
@@ -387,6 +397,35 @@ def yaspl_binary(name, srcs=[], deps=[], target_compatible_with=[]):
     deps = [name + "_mainlib"],
     target_compatible_with = target_compatible_with,
   )
+
+def _node_test_impl(ctx):
+  node_info = ctx.toolchains["@rules_nodejs//nodejs:toolchain_type"].nodeinfo
+  _write_node_launcher(ctx, node_info.node, ctx.file.script)
+
+  runfiles = ctx.runfiles(
+    files = [ctx.file.script] + list(node_info.tool_files),
+    transitive_files = depset(transitive = [d.files for d in ctx.attr.data]),
+  )
+  for d in ctx.attr.data:
+    runfiles = runfiles.merge(d[DefaultInfo].default_runfiles)
+
+  return [DefaultInfo(executable = ctx.outputs.executable, runfiles = runfiles)]
+
+node_test = rule(
+  implementation = _node_test_impl,
+  executable = True,
+  test = True,
+  toolchains = ["@rules_nodejs//nodejs:toolchain_type"],
+  attrs = {
+    "script": attr.label(
+      allow_single_file = [".js", ".mjs"],
+      mandatory = True,
+    ),
+    "data": attr.label_list(
+      allow_files = True,
+    ),
+  },
+)
 
 def _relative_label(label_string, suffix):
   if label_string.startswith("//"):
