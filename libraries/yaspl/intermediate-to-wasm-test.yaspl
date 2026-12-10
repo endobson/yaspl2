@@ -10,6 +10,7 @@
     {#:values
       find-wasm-section
       function-type
+      i32
       i64
       parse-wasm-sections
       type=?
@@ -831,6 +832,88 @@
             [(just _) (just (failure (bytes-append (varargs list #"Unexpected def on undef sym: " target))))])])]
       [(just _) (just (failure (bytes-append (varargs list #"Expected data symbol: " target))))])))
 
+(define (non-fs-test-module) : Module
+  (match-define args-v (v #"args" 0))
+  (match-define in-v (v #"in" 1))
+  (match-define out-v (v #"out" 2))
+  (match-define err-v (v #"err" 3))
+  (make-test-module
+    (varargs list
+      (function-definition
+        (tname #"main")
+        (void-type)
+        (varargs list args-v in-v out-v err-v)
+        (empty)
+        (var-number 4)
+        (int-literal 0)))
+    (empty)))
+
+(define (fs-open-test-module) : Module
+  (match-define args-v (v #"args" 0))
+  (match-define in-v (v #"in" 1))
+  (match-define out-v (v #"out" 2))
+  (match-define err-v (v #"err" 3))
+  (match-define c-path (tname #"path"))
+  (make-test-module
+    (varargs list
+      (function-definition
+        (tname #"main")
+        (void-type)
+        (varargs list args-v in-v out-v err-v)
+        (empty)
+        (var-number 4)
+        (begin-expr
+          (varargs list
+            (call-function-expr #f (prim-name #"open_input_file")
+              (varargs list (global-var-expr c-path))))
+          (int-literal 0))))
+    (varargs list (bytes-constant c-path #"input.txt"))))
+
+(define (check-non-fs-strips-fs-imports) : (Maybe FailedAssertion)
+  (match-define bs
+    (compile-intermediate-modules->wasm-bytes
+      (varargs list (non-fs-test-module)) (test-mod) #"main"))
+  (case (parse-wasm-sections bs)
+    [(left err) (just (failure err))]
+    [(right secs)
+     (case (find-wasm-section secs 2)
+       [(nothing) (just (failure #"Missing import section in non-FS Wasm binary"))]
+       [(just imp-payload)
+        (case (find-wasm-section secs 6)
+          [(nothing) (just (failure #"Missing global section in non-FS Wasm binary"))]
+          [(just global-payload)
+           ((and-check
+              (varargs list
+                (lambda () (expect-equal/boolean (bytes-contains? imp-payload #"fd_prestat_get") #f))
+                (lambda () (expect-equal/boolean (bytes-contains? imp-payload #"fd_prestat_dir_name") #f))
+                (lambda () (expect-equal/boolean (bytes-contains? imp-payload #"path_open") #f))
+                (lambda () (expect-equal/boolean (bytes-contains? imp-payload #"path_unlink_file") #f))
+                (lambda () (expect-equal/boolean (bytes-contains? imp-payload #"path_create_directory") #f))
+                (lambda () (expect-equal/boolean (bytes-contains? imp-payload #"proc_exit") #t))
+                (lambda () (expect-equal/int (u8->s64 (bytes-ref global-payload 0)) 1)))))])])]))
+
+(define (check-fs-open-retains-only-needed-imports) : (Maybe FailedAssertion)
+  (match-define bs
+    (compile-intermediate-modules->wasm-bytes
+      (varargs list (fs-open-test-module)) (test-mod) #"main"))
+  (case (parse-wasm-sections bs)
+    [(left err) (just (failure err))]
+    [(right secs)
+     (case (find-wasm-section secs 2)
+       [(nothing) (just (failure #"Missing import section in FS Wasm binary"))]
+       [(just imp-payload)
+        (case (find-wasm-section secs 6)
+          [(nothing) (just (failure #"Missing global section in FS Wasm binary"))]
+          [(just global-payload)
+           ((and-check
+              (varargs list
+                (lambda () (expect-equal/boolean (bytes-contains? imp-payload #"fd_prestat_get") #t))
+                (lambda () (expect-equal/boolean (bytes-contains? imp-payload #"fd_prestat_dir_name") #t))
+                (lambda () (expect-equal/boolean (bytes-contains? imp-payload #"path_open") #t))
+                (lambda () (expect-equal/boolean (bytes-contains? imp-payload #"path_unlink_file") #f))
+                (lambda () (expect-equal/boolean (bytes-contains? imp-payload #"path_create_directory") #f))
+                (lambda () (expect-equal/int (u8->s64 (bytes-ref global-payload 0)) 3)))))])])]))
+
 (define (check-dce) : (Maybe FailedAssertion)
   (match-define bs
     (compile-intermediate-modules->wasm-bytes (varargs list (dce-test-module)) (test-mod) #"main"))
@@ -907,14 +990,21 @@
      (match-define syms (wasm-object-symbols obj))
      ((and-check
         (varargs list
-          (lambda () (expect-equal/int (length globs) 1))
+          (lambda () (expect-equal/int (length globs) 3))
           (lambda ()
             (case globs
-              [(cons (global (global-type mutable vt) _) (empty))
-               (case (expect-equal/boolean mutable #t)
-                 [(just err) (just err)]
-                 [(nothing) (expect-equal/boolean (value-type=? vt (i64)) #t)])]
-              [_ (just (failure #"Expected single global in main-stub"))]))
+              [(cons (global (global-type mut0 vt0) _)
+                 (cons (global (global-type mut1 vt1) _)
+                   (cons (global (global-type mut2 vt2) _) (empty))))
+               ((and-check
+                  (varargs list
+                    (lambda () (expect-equal/boolean mut0 #t))
+                    (lambda () (expect-equal/boolean (value-type=? vt0 (i64)) #t))
+                    (lambda () (expect-equal/boolean mut1 #t))
+                    (lambda () (expect-equal/boolean (value-type=? vt1 (i32)) #t))
+                    (lambda () (expect-equal/boolean mut2 #t))
+                    (lambda () (expect-equal/boolean (value-type=? vt2 (i32)) #t)))))]
+              [_ (just (failure #"Expected three globals in main-stub"))]))
           (lambda ()
             (case (find-symbol syms #"_start")
               [(just (wasm-func-symbol flags _ _))
@@ -926,11 +1016,23 @@
               [_ (just (failure #"Missing _start function symbol"))]))
           (expect-defined-func-sym syms #"__yaspl_alloc")
           (expect-defined-func-sym syms #"__yaspl_bytes_eq")
+          (expect-defined-func-sym syms #"__yaspl_cstr_len")
+          (expect-defined-func-sym syms #"__yaspl_init_preopens")
           (lambda ()
             (case (find-symbol syms #"__yaspl_heap_ptr")
               [(just (wasm-global-symbol flags _ _))
                (expect-equal/boolean (wasm-sym-undefined? flags) #f)]
               [_ (just (failure #"Missing __yaspl_heap_ptr global symbol"))]))
+          (lambda ()
+            (case (find-symbol syms #"__yaspl_cwd_preopen_fd")
+              [(just (wasm-global-symbol flags _ _))
+               (expect-equal/boolean (wasm-sym-undefined? flags) #f)]
+              [_ (just (failure #"Missing __yaspl_cwd_preopen_fd global symbol"))]))
+          (lambda ()
+            (case (find-symbol syms #"__yaspl_root_preopen_fd")
+              [(just (wasm-global-symbol flags _ _))
+               (expect-equal/boolean (wasm-sym-undefined? flags) #f)]
+              [_ (just (failure #"Missing __yaspl_root_preopen_fd global symbol"))]))
           (expect-undef-data-sym syms #"__heap_base")
           (expect-undef-data-sym syms #"ymod_U_b_main_U_closure"))))]))
 
@@ -1124,4 +1226,6 @@
          (test-case #"multi_module direct func stub linking" check-multi-module-direct-func-link)
          (test-case #"empty module object roundtrip and linking" check-empty-module-object-and-link)
          (test-case #"bytes_case imports __yaspl_bytes_eq without alloc" check-bytes-case-imports-bytes-eq)
-         (test-case #"linked multi_module contains expected sections" check-multi-module-sections)))]))
+         (test-case #"linked multi_module contains expected sections" check-multi-module-sections)
+         (test-case #"non-FS binary strips filesystem WASI imports and preopen globals" check-non-fs-strips-fs-imports)
+         (test-case #"FS open_input_file retains only needed WASI imports" check-fs-open-retains-only-needed-imports)))]))
