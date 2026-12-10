@@ -1,0 +1,77 @@
+#:module (io-filesystem-test-driver)
+#:import {
+  (bytes)
+  (io)
+  (list)
+  (maybe)
+  (prim)
+  (yunit)
+}
+(export
+  (#:values main))
+(types)
+
+(define (test-read-fixture) : (Maybe FailedAssertion)
+  (let ([contents
+          (call-with-input-file
+            #"libraries/test-data/buffered-port-test/two-lines"
+            read-all-bytes)])
+    (expect-equal/bytes contents #"abc\r\ndef\r\n")))
+
+(define (roundtrip-file [path : Bytes] [expected : Bytes]) : (Maybe FailedAssertion)
+  (begin
+    (call-with-output-file/void path
+      (lambda ([out : OutputPort]) : Void
+        (write-all-bytes expected out)))
+    (let ([actual (call-with-input-file path read-all-bytes)])
+      (begin
+        (delete-file path)
+        (expect-equal/bytes actual expected)))))
+
+(define (test-roundtrip-and-mkdir [base-dir : (Maybe Bytes)]) : (Maybe FailedAssertion)
+  (let ([prefix
+          (case base-dir
+            [(nothing) #""]
+            [(just d) (bytes-append (varargs list d #"/"))])])
+    (let ([file-path (bytes-append (varargs list prefix #"roundtrip.tmp"))])
+      (case (roundtrip-file file-path #"hello-fs\n")
+        [(just err) (just err)]
+        [(nothing)
+         (let ([sub-dir (bytes-append (varargs list prefix #"sub"))])
+           (begin
+             (make-directory sub-dir)
+             (roundtrip-file
+               (bytes-append (varargs list sub-dir #"/data.txt"))
+               #"nested-fs\n")))]))))
+
+(define (run-unit-case [stderr : OutputPort] [name : Bytes] [f : (-> (Maybe FailedAssertion))])
+  : Int
+  (yunit/main stderr (varargs list (test-case name f))))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (case (args->list args)
+    [(cons _ (cons #"read-fixture" (empty)))
+     (run-unit-case stderr #"read relative fixture" test-read-fixture)]
+    [(cons _ (cons #"abs-roundtrip" (cons dir (empty))))
+     (run-unit-case stderr #"absolute roundtrip and mkdir"
+       (lambda () (test-roundtrip-and-mkdir (just dir))))]
+    [(cons _ (cons #"rel-roundtrip" (empty)))
+     (run-unit-case stderr #"relative roundtrip and mkdir"
+       (lambda () (test-roundtrip-and-mkdir (nothing))))]
+    [(cons _ (cons #"open-path" (cons path (empty))))
+     (if (= (bytes-length (call-with-input-file path read-all-bytes)) 0)
+         0
+         0)]
+    [(cons _ (cons #"create-excl-twice" (cons path (empty))))
+     (begin
+       (call-with-output-file/void path
+         (lambda ([out : OutputPort]) : Void
+           (write-all-bytes #"first\n" out)))
+       (call-with-output-file/void path
+         (lambda ([out : OutputPort]) : Void
+           (write-all-bytes #"second\n" out)))
+       0)]
+    [_
+     (begin
+       (write-all-bytes #"Usage: io-filesystem-test-driver <cmd> [arg]\n" stderr)
+       1)]))

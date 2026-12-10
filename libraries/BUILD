@@ -139,8 +139,6 @@ yaspl_test(
     data = [
         ":buffered-port-test-data",
     ],
-    # Requires open-input-file (not yet implemented in WASI runtime).
-    target_compatible_with = ["@platforms//cpu:x86_64"],
     deps = [
         ":buffered-port",
         ":io",
@@ -148,6 +146,29 @@ yaspl_test(
         "//libraries/data:bytes",
         "//libraries/data:list",
         "//libraries/data:maybe",
+    ],
+)
+
+yaspl_binary(
+    name = "io-filesystem-test-driver",
+    srcs = ["io-filesystem-test-driver.yaspl"],
+    deps = [
+        ":io",
+        ":yunit",
+        "//libraries/data:bytes",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+    ],
+)
+
+sh_test(
+    name = "io-filesystem-test",
+    size = "small",
+    testonly = 0,
+    srcs = ["io-filesystem-test.sh"],
+    data = [
+        ":io-filesystem-test-driver",
+        "test-data/buffered-port-test/two-lines",
     ],
 )
 
@@ -1199,6 +1220,7 @@ filegroup(
     name = "package_binaries",
     srcs = [
         ":compiler",
+        ":io-filesystem-test-driver",
         ":library-compiler",
         ":linker",
         ":main-stub",

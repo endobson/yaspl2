@@ -156,7 +156,7 @@ Register usage is defined in [`lower-x86-64.yaspl`](../libraries/prim-language/l
 
 ### WebAssembly (`wasm32_wasi`)
 
-- **Calling convention** ([`intermediate-to-wasm.yaspl`](../libraries/yaspl/intermediate-to-wasm.yaspl), [`wasm-runtime.yaspl`](../libraries/yaspl/wasm-runtime.yaspl), [`wasm-linker.yaspl`](../libraries/yaspl/wasm-linker.yaspl)): Every YASPL function of source arity `N` has Wasm signature `(param i64 x N, param i64 clos_ptr) -> (result i64)` (at object-local type index `5 + N` following fixed runtime types `0..4`, before linker type deduplication and assignment per linked executable).
+- **Calling convention** ([`intermediate-to-wasm.yaspl`](../libraries/yaspl/intermediate-to-wasm.yaspl), [`wasm-runtime.yaspl`](../libraries/yaspl/wasm-runtime.yaspl), [`wasm-linker.yaspl`](../libraries/yaspl/wasm-linker.yaspl)): Every YASPL function of source arity `N` has Wasm signature `(param i64 x N, param i64 clos_ptr) -> (result i64)` (at object-local type index `7 + N` following fixed runtime types `0..6`, before linker type deduplication and assignment per linked executable).
   - Direct calls (`call-function-expr`) pass `0` for `clos_ptr` and emit `call` or `return_call`.
   - Indirect calls (`call-closure-expr`) pass `clos_ptr`, load `table_idx` from `[clos_ptr + 8]`, and emit `call_indirect` or `return_call_indirect`. The indirect function table starts at index `1` so slot `0` remains a null sentinel (`unreachable` / trap on invalid indirect call). (Emitted modules require the **WebAssembly Tail Calls** proposal.)
   - Functions with free variables load `[clos_ptr + 16 + 8*i]` into Wasm locals in their entry sequence.
@@ -202,11 +202,12 @@ Register usage is defined in [`lower-x86-64.yaspl`](../libraries/prim-language/l
 
 1. **Per-object compilation & linking pipeline:**
    - Each module is compiled by `library-compiler` ([`intermediate-to-wasm.yaspl`](../libraries/yaspl/intermediate-to-wasm.yaspl)) into a standalone relocatable WebAssembly `.o` file using standard `linking` v2 metadata and `reloc.CODE` / `reloc.DATA` sections ([`web-assembly-object.yaspl`](../libraries/formats/web-assembly-object.yaspl)).
-   - `main-stub` emits a relocatable runtime `.o` object containing `_start`, the WASI Preview 1 imports, runtime helpers (`alloc`, `bytes_eq`, `panic`), and the call into `main(args_bytes, 0, 1, 2, main_closure_addr)`.
-   - `linker` ([`wasm-linker.yaspl`](../libraries/yaspl/wasm-linker.yaspl)) performs relocation-driven symbol resolution and unreachable section/function/global/type GC across `.o` files, assigns deduplicated types and indirect call table slots (starting at index `1`, reserving slot `0` as a null sentinel), lays out data segments from offset `1024`, defines `__heap_base`, and emits the final `.wasm` binary.
+   - `main-stub` emits a relocatable runtime `.o` object containing `_start`, the WASI Preview 1 imports, runtime helpers (`alloc`, `bytes_eq`, `cstr_len`, `init_preopens`, `panic`), mutable preopen globals (`__yaspl_cwd_preopen_fd`, `__yaspl_root_preopen_fd`, initialized to `-2`), and the call into `main(args_bytes, 0, 1, 2, main_closure_addr)`.
+   - `linker` ([`wasm-linker.yaspl`](../libraries/yaspl/wasm-linker.yaspl)) performs relocation-driven symbol resolution and unreachable section/function/global/type GC across `.o` files (stripping unused filesystem WASI imports and preopen globals from non-filesystem binaries), assigns deduplicated types and indirect call table slots (starting at index `1`, reserving slot `0` as a null sentinel), lays out data segments from offset `1024`, defines `__heap_base`, and emits the final `.wasm` binary.
 2. **Linear memory map:**
    ```text
    [0 .. 19]             : WASI iovec / args_sizes_get / nwritten scratch (5 x 4B i32)
+   [20 .. 31]            : WASI prestat struct and dir-name scratch (12 bytes)
    [1024 .. __heap_base) : Static constant data (Bytes, 256B-aligned descriptors,
                            trivial variants, trivial closures), laid out by wasm-linker
    [__heap_base ..)      : Monotonic 8-byte-aligned bump-allocated heap
@@ -214,9 +215,10 @@ Register usage is defined in [`lower-x86-64.yaspl`](../libraries/prim-language/l
 3. **Allocator (`alloc`):**
    - Traps with `unreachable` if `size < 0` or `size > 4 GiB`, aligns `size` up to 8 bytes, advances mutable global `__yaspl_heap_ptr` (initialized in `_start` from `__heap_base`), and calls `memory.grow` as needed (trapping on OOM). No GC.
 4. **Startup and WASI imports:**
-   - Imports `fd_write`, `fd_read`, `proc_exit`, `args_sizes_get`, `args_get`, `fd_close` from `wasi_snapshot_preview1`.
+   - Imports `fd_write`, `fd_read`, `proc_exit`, `args_sizes_get`, `args_get`, `fd_close`, `fd_prestat_get`, `fd_prestat_dir_name`, `path_open`, `path_unlink_file`, and `path_create_directory` from `wasi_snapshot_preview1`; `fd_prestat_get`, `fd_prestat_dir_name`, and the `path_*` imports are only retained in the linked binary when filesystem path primitives (and thus `__yaspl_init_preopens`) are reachable.
    - `_start` initializes `__yaspl_heap_ptr = __heap_base`, queries `args_sizes_get`/`args_get` to build the NUL-delimited `args` `Bytes`, calls `main(args_bytes, 0, 1, 2, main_closure_addr)`, and passes the returned `i64` exit code to `proc_exit`.
-   - Unsupported host primitives (file open/delete/mkdir, sockets, `ioctl`, `mmap_anon`, `read_memory`, `get_frame_pointer`, Mach IPC) trap with `unreachable`.
+   - On first filesystem path resolution, `__yaspl_init_preopens` checks whether `__yaspl_cwd_preopen_fd` / `__yaspl_root_preopen_fd` still hold `-2` and discovers `"."` and `"/"` preopen fds (setting `-1` when no matching preopen is provided).
+   - Unsupported host primitives (`set_file_or_directory_permissions`, sockets, `ioctl`, `mmap_anon`, `read_memory`, `get_frame_pointer`, Mach IPC) trap with `unreachable`.
 
 ---
 
@@ -239,7 +241,7 @@ Register usage is defined in [`lower-x86-64.yaspl`](../libraries/prim-language/l
 | **Narrow integer casts** | `u8`/`s8`/`u16`/`s16`/`s32`/`*->s64` are identity `mov`s; `u32`/`u64`/`u64->s64` panic on `< 0` | Masks/sign-extends `u8`/`s8`/`u16`/`s16`/`s32`; `u32`/`u64`/`u64->s64` trap on `< 0` | Handled by Racket primitives (`bitwise-and`, range checks) |
 | **`panic`** | Sets `%rbp`, points `%rdi` at byte payload (`+16`), executes `ud2` (no stderr output) | Writes message to fd `2` (`stderr`) via `fd_write`, then traps (`unreachable`) | Raises `error-sentinal` caught by `exit-parameter` (exit code `255`) |
 | **`try-read-bytes`** | Returns negated Linux/macOS POSIX errno | Returns negated WASI Preview 1 errno | Unsupported in bootstrap subset |
-| **Filesystem paths** | Expects NUL-terminated `Bytes` passed directly to syscalls | Unsupported (traps `unreachable`) | Strips trailing NUL byte before passing to Racket path I/O |
+| **Filesystem paths** | Expects NUL-terminated `Bytes` passed directly to syscalls | Computes length up to NUL via `__yaspl_cstr_len` (traps if empty); lazily initializes `"."` and `"/"` WASI preopens via `__yaspl_init_preopens` (traps if missing) and passes `O_CREAT | O_EXCL` for output files | Strips trailing NUL byte before passing to Racket path I/O |
 
 ### Byte Literal Escapes (`.yaspl` Syntax)
 
