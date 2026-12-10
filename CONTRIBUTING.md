@@ -115,7 +115,7 @@ bazel test --keep_going --platforms=//constraints/platforms:wasm32_wasi --define
 bazel build --define yaspl_bootstrap=true //:all_binaries
 ```
 
-(When changing only non-bootstrap Wasm backend files such as `libraries/yaspl/intermediate-to-wasm.yaspl`, `libraries/yaspl/wasm-runtime.yaspl`, or `libraries/wasm-linker-main.yaspl` without touching bootstrap compilers or `libraries/yaspl/intermediate-object-serialization.yaspl`, `bazel test --keep_going --platforms=//constraints/platforms:wasm32_wasi //:all_tests` works incrementally with `prebuilt/saved/`.)
+(Note that `libraries/yaspl/intermediate-to-wasm.yaspl`, `libraries/yaspl/wasm-runtime.yaspl`, `libraries/yaspl/wasm-linker.yaspl`, and `libraries/formats/web-assembly-object.yaspl` are compiled into the bootstrap `library-compiler`, `main-stub`, and `linker` binaries, so changes to them require `--define yaspl_bootstrap=true`—or refreshing `prebuilt/saved/` via `./scripts/prebuild-binaries.sh`—to take effect on `wasm32_wasi` builds.)
 
 See [`docs/execution-model.md`](docs/execution-model.md#cross-backend-semantic-differences) for known Wasm vs. x86-64 semantic differences (bounds checking, narrow integer casts, WASI vs. POSIX errnos, and `panic` behavior).
 

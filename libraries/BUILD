@@ -51,7 +51,8 @@ yaspl_bootstrap_binary(
         "//libraries/data:either",
         "//libraries/data:list",
         "//libraries/data:maybe",
-        "//libraries/yaspl:intermediate-object-serialization",
+        "//libraries/formats:web-assembly-object",
+        "//libraries/yaspl:intermediate-to-wasm",
         "//libraries/yaspl:parser",
         "//libraries/yaspl/frontend:errors",
     ],
@@ -87,6 +88,8 @@ yaspl_bootstrap_binary(
         "//libraries/data:either",
         "//libraries/data:list",
         "//libraries/data:maybe",
+        "//libraries/formats:web-assembly-object",
+        "//libraries/yaspl:intermediate-to-wasm",
         "//libraries/yaspl:top-level-object-optimizer",
         "//libraries/yaspl:top-level-objects-to-x86-64",
         "//libraries/yaspl:x86-64-assembly",
@@ -416,6 +419,7 @@ yaspl_bootstrap_library(
         "//libraries/formats:mach-o-writer",
         "//libraries/formats:pe",
         "//libraries/formats:pe-writer",
+        "//libraries/yaspl:wasm-linker",
     ],
 )
 
@@ -1167,25 +1171,6 @@ yaspl_library(
     ],
 )
 
-yaspl_binary(
-    name = "wasm-linker",
-    srcs = ["wasm-linker-main.yaspl"],
-    deps = [
-        ":io",
-        ":module-signature",
-        ":module-signature-serialization",
-        ":prim-types",
-        ":types",
-        "//libraries/data:bytes",
-        "//libraries/data:dict",
-        "//libraries/data:either",
-        "//libraries/data:list",
-        "//libraries/data:maybe",
-        "//libraries/yaspl:intermediate-object-serialization",
-        "//libraries/yaspl:intermediate-to-wasm",
-    ],
-)
-
 test_suite(
     name = "package_tests",
     testonly = 0,
@@ -1198,6 +1183,5 @@ filegroup(
         ":library-compiler",
         ":linker",
         ":main-stub",
-        ":wasm-linker",
     ],
 )
