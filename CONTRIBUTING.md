@@ -158,6 +158,7 @@ See [`docs/yaspl-style-guide.md`](docs/yaspl-style-guide.md) for YASPL module st
   ./scripts/check-exhaustive-tests-and-binaries.sh
   ```
   On a clean tree, this script should output only `//meta:lint-test` and `//meta:validate-ir-test`.
+- **Non-YASPL test rules in `ALL_PACKAGES`:** Any non-YASPL test target inside a package listed in `ALL_PACKAGES` (such as `sh_test`, `node_test`, `racket_test`, or `binary_test`) must set `testonly = 0` so it can be collected by the package's `testonly = 0` `package_tests` `test_suite`, and its rule kind must be handled by `transitivify_impl` in [`tools/yaspl-transitive-rules.bzl`](tools/yaspl-transitive-rules.bzl) so `//meta:*` aspects traversing `//:all_tests` accept it (`sh_test`, `node_test`, `racket_test`, and `binary_test` are already supported).
 - **Host-only `target_compatible_with`:** New x86-64/host-only targets—such as `racket_library`, `racket_binary`, `racket_test`, or `genrule` targets in `bootstrap/` (and subpackages), as well as `core_library`, `prim_library`, or native-only tests—must set `target_compatible_with = ["@platforms//cpu:x86_64"]` so `--platforms=//constraints/platforms:wasm32_wasi //...` skips them cleanly instead of failing toolchain resolution.
 
 ## Helper Scripts (`scripts/`)
