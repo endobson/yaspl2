@@ -1,0 +1,271 @@
+#:module (live-runtime tests protocol-test)
+#:import {
+  (bytes)
+  (data lifted-primitives)
+  (either)
+  (list)
+  (live-runtime protocol)
+  (maybe)
+  (prim)
+  (yunit)
+}
+(export
+  (#:values main))
+(types)
+
+(define (make-all-bytes-00-ff) : Bytes
+  (let ([buf (make-bytes 256)])
+    (begin
+      (fill-00-ff! buf 0)
+      buf)))
+
+(define (fill-00-ff! [buf : Bytes] [i : Int]) : Void
+  (if (= i 256)
+      (void)
+      (begin
+        (bytes-set! buf i (u8 i))
+        (fill-00-ff! buf (+ i 1)))))
+
+(define (check-all [checks : (List (Maybe FailedAssertion))]) : (Maybe FailedAssertion)
+  (case checks
+    [(empty) (nothing)]
+    [(cons (just f) _) (just f)]
+    [(cons (nothing) rest) (check-all rest)]))
+
+(define [a] (expect-left [res : (Either Bytes a)]) : (Maybe FailedAssertion)
+  (case res
+    [(left _) (nothing)]
+    [(right _) (just (failure #"Expected Left, got Right"))]))
+
+(define (check-lib-source [actual : LibSource] [expected : LibSource]) : (Maybe FailedAssertion)
+  (match-define (lib-source p1 s1) actual)
+  (match-define (lib-source p2 s2) expected)
+  (check-all
+    (varargs list
+      (expect-equal/bytes p1 p2)
+      (expect-equal/bytes s1 s2))))
+
+(define (check-lib-list [actual : (List LibSource)] [expected : (List LibSource)]) : (Maybe FailedAssertion)
+  (case actual
+    [(empty)
+     (case expected
+       [(empty) (nothing)]
+       [(cons _ _) (just (failure #"Lib list shorter than expected"))])]
+    [(cons a rest-a)
+     (case expected
+       [(empty) (just (failure #"Lib list longer than expected"))]
+       [(cons e rest-e)
+        (check-all
+          (varargs list
+            (check-lib-source a e)
+            (check-lib-list rest-a rest-e)))])]))
+
+(define (check-int-list [actual : (List LiftedInt)] [expected : (List LiftedInt)])
+  : (Maybe FailedAssertion)
+  (case actual
+    [(empty)
+     (case expected
+       [(empty) (nothing)]
+       [(cons _ _) (just (failure #"Dep index list shorter than expected"))])]
+    [(cons (lifted-int a) rest-a)
+     (case expected
+       [(empty) (just (failure #"Dep index list longer than expected"))]
+       [(cons (lifted-int e) rest-e)
+        (check-all
+          (varargs list
+            (expect-equal/int a e)
+            (check-int-list rest-a rest-e)))])]))
+
+(define (check-stdlib-module [actual : StdlibModule] [expected : StdlibModule])
+  : (Maybe FailedAssertion)
+  (match-define (stdlib-module n1 s1 o1 d1) actual)
+  (match-define (stdlib-module n2 s2 o2 d2) expected)
+  (check-all
+    (varargs list
+      (expect-equal/bytes n1 n2)
+      (expect-equal/bytes s1 s2)
+      (expect-equal/bytes o1 o2)
+      (check-int-list d1 d2))))
+
+(define (check-stdlib-module-list
+          [actual : (List StdlibModule)]
+          [expected : (List StdlibModule)]) : (Maybe FailedAssertion)
+  (case actual
+    [(empty)
+     (case expected
+       [(empty) (nothing)]
+       [(cons _ _) (just (failure #"Stdlib module list shorter than expected"))])]
+    [(cons a rest-a)
+     (case expected
+       [(empty) (just (failure #"Stdlib module list longer than expected"))]
+       [(cons e rest-e)
+        (check-all
+          (varargs list
+            (check-stdlib-module a e)
+            (check-stdlib-module-list rest-a rest-e)))])]))
+
+(define (check-stdlib-bundle [actual : (Either Bytes StdlibBundle)] [expected : StdlibBundle])
+  : (Maybe FailedAssertion)
+  (case actual
+    [(left err) (just (failure err))]
+    [(right (stdlib-bundle m1))
+     (match-define (stdlib-bundle m2) expected)
+     (check-stdlib-module-list m1 m2)]))
+
+(define (check-request [actual : (Either Bytes CompileRequest)] [expected : CompileRequest])
+  : (Maybe FailedAssertion)
+  (case actual
+    [(left err) (just (failure err))]
+    [(right (compile-request b1 l1 u1))
+     (match-define (compile-request b2 l2 u2) expected)
+     (check-all
+       (varargs list
+         (expect-equal/bytes b1 b2)
+         (check-lib-list l1 l2)
+         (expect-equal/bytes u1 u2)))]))
+
+(define (check-response [actual : (Either Bytes CompileResponse)] [expected : CompileResponse])
+  : (Maybe FailedAssertion)
+  (case actual
+    [(left err) (just (failure err))]
+    [(right (compile-response ok1 mn1 im1 ex1 ir1 er1 wa1))
+     (match-define (compile-response ok2 mn2 im2 ex2 ir2 er2 wa2) expected)
+     (check-all
+       (varargs list
+         (expect-equal/boolean ok1 ok2)
+         (expect-equal/bytes mn1 mn2)
+         (expect-equal/bytes im1 im2)
+         (expect-equal/bytes ex1 ex2)
+         (expect-equal/bytes ir1 ir2)
+         (expect-equal/bytes er1 er2)
+         (expect-equal/bytes wa1 wa2)))]))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (yunit/main stderr
+    (varargs list
+      (test-case #"u32_be roundtrip boundaries"
+        (lambda ()
+          (check-all
+            (varargs list
+              (case (decode-u32-be (encode-u32-be 0) 0)
+                [(left err) (just (failure err))]
+                [(right (lifted-int v)) (expect-equal/int v 0)])
+              (case (decode-u32-be (encode-u32-be #x7FFFFFFF) 0)
+                [(left err) (just (failure err))]
+                [(right (lifted-int v)) (expect-equal/int v #x7FFFFFFF)])
+              (case (decode-u32-be (encode-u32-be #x80000001) 0)
+                [(left err) (just (failure err))]
+                [(right (lifted-int v)) (expect-equal/int v #x80000001)])
+              (case (decode-u32-be (encode-u32-be #xFFFFFFFF) 0)
+                [(left err) (just (failure err))]
+                [(right (lifted-int v)) (expect-equal/int v #xFFFFFFFF)])))))
+      (test-case #"u32_be truncated decode"
+        (lambda ()
+          (check-all
+            (varargs list
+              (expect-left (decode-u32-be #"" 0))
+              (expect-left (decode-u32-be #"abc" 0))
+              (expect-left (decode-u32-be #"abcd" 1))
+              (expect-left (decode-u32-be #"abcd" (- 0 1)))))))
+      (test-case #"StdlibBundle empty roundtrip"
+        (lambda ()
+          (let ([bundle (stdlib-bundle (empty))])
+            (check-stdlib-bundle
+              (decode-stdlib-bundle (encode-stdlib-bundle bundle))
+              bundle))))
+      (test-case #"StdlibBundle multi-module with deps and binary payload roundtrip"
+        (lambda ()
+          (let ([bundle
+                  (stdlib-bundle
+                    (varargs list
+                      (stdlib-module #"(ordering)" #"sig0" #"obj0" (empty))
+                      (stdlib-module #"(maybe)" #"sig1" (make-all-bytes-00-ff) (empty))
+                      (stdlib-module
+                        #"(dict)"
+                        #"sig2"
+                        #"obj2"
+                        (varargs list (lifted-int 0) (lifted-int 1)))))])
+            (check-stdlib-bundle
+              (decode-stdlib-bundle (encode-stdlib-bundle bundle))
+              bundle))))
+      (test-case #"StdlibBundle malformed inputs return Left"
+        (lambda ()
+          (let ([valid
+                  (encode-stdlib-bundle
+                    (stdlib-bundle
+                      (varargs list
+                        (stdlib-module #"(prim)" #"s" #"o" (empty)))))])
+            (let ([bad-dep
+                    (encode-stdlib-bundle
+                      (stdlib-bundle
+                        (varargs list
+                          (stdlib-module #"(a)" #"s" #"o" (varargs list (lifted-int 1))))))])
+              (check-all
+                (varargs list
+                  (expect-left (decode-stdlib-bundle #""))
+                  (expect-left (decode-stdlib-bundle #"YSB1"))
+                  (expect-left (decode-stdlib-bundle #"BAD1\x00\x00\x00\x00"))
+                  (expect-left (decode-stdlib-bundle (bytes-append (varargs list valid #"x"))))
+                  (expect-left (decode-stdlib-bundle (subbytes valid 0 (- (bytes-length valid) 1))))
+                  (expect-left (decode-stdlib-bundle bad-dep))))))))
+      (test-case #"CompileRequest roundtrip empty bundle and no libs"
+        (lambda ()
+          (let ([req (compile-request #"" (empty) #"(module m)")])
+            (check-request (decode-request (encode-request req)) req))))
+      (test-case #"CompileRequest roundtrip with bundle and extra libs"
+        (lambda ()
+          (let ([bundle
+                  (encode-stdlib-bundle
+                    (stdlib-bundle
+                      (varargs list (stdlib-module #"(maybe)" #"sig" #"obj" (empty)))))])
+            (let ([req
+                    (compile-request
+                      bundle
+                      (varargs list
+                        (lib-source #"a.yaspl" #"#:module (a)")
+                        (lib-source #"b.yaspl" (make-all-bytes-00-ff)))
+                      #"#:module (main)")])
+              (check-request (decode-request (encode-request req)) req)))))
+      (test-case #"CompileRequest malformed decode errors"
+        (lambda ()
+          (let ([encoded (encode-request (compile-request #"bundle" (empty) #"user"))])
+            (check-all
+              (varargs list
+                (expect-left (decode-request #""))
+                (expect-left (decode-request #"\x00\x00\x00\x04ab"))
+                (expect-left (decode-request (bytes-append (varargs list encoded #"\x00"))))
+                (expect-left (decode-request (subbytes encoded 0 (- (bytes-length encoded) 1))))
+                (expect-left (decode-request #"\x00\x00\x00\x00\x00\x00\x00\x01")))))))
+      (test-case #"CompileResponse roundtrip ok=true with binary wasm"
+        (lambda ()
+          (let ([resp
+                  (compile-response
+                    #t
+                    #"(hello)"
+                    #"(io)\n(prim)"
+                    #"value main : ..."
+                    #"module (hello)"
+                    #""
+                    (make-all-bytes-00-ff))])
+            (check-response (decode-response (encode-response resp)) resp))))
+      (test-case #"CompileResponse roundtrip ok=false"
+        (lambda ()
+          (let ([resp
+                  (compile-response
+                    #f
+                    #"(bad)"
+                    #"(prim)"
+                    #""
+                    #""
+                    #"Typecheck error"
+                    #"")])
+            (check-response (decode-response (encode-response resp)) resp))))
+      (test-case #"CompileResponse malformed decode errors"
+        (lambda ()
+          (let ([valid (encode-response (compile-response #f #"" #"" #"" #"" #"e" #""))])
+            (check-all
+              (varargs list
+                (expect-left (decode-response #""))
+                (expect-left (decode-response #"\x02\x00\x00\x00\x00"))
+                (expect-left (decode-response (bytes-append (varargs list valid #"Z"))))
+                (expect-left (decode-response (subbytes valid 0 (- (bytes-length valid) 2))))))))))))
