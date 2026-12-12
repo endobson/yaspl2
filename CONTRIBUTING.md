@@ -115,7 +115,7 @@ bazel test --keep_going --platforms=//constraints/platforms:wasm32_wasi --define
 bazel build --define yaspl_bootstrap=true //:all_binaries
 ```
 
-(Note that `libraries/yaspl/intermediate-to-wasm.yaspl`, `libraries/yaspl/wasm-runtime.yaspl`, `libraries/yaspl/wasm-linker.yaspl`, and `libraries/formats/web-assembly-object.yaspl` are compiled into the bootstrap `library-compiler`, `main-stub`, and `linker` binaries, so changes to them require `--define yaspl_bootstrap=true`—or refreshing `prebuilt/saved/` via `./scripts/prebuild-binaries.sh`—to take effect on `wasm32_wasi` builds.)
+(Note that `libraries/yaspl/intermediate-to-wasm.yaspl`, `libraries/yaspl/wasm-runtime.yaspl`, `libraries/yaspl/wasm-linker.yaspl`, `libraries/formats/web-assembly-object.yaspl`, and `libraries/core-language/conversions/lower-to-wasm.yaspl` are compiled into the bootstrap `library_compiler`, `main_stub`, `linker`, and `core_language_compiler` binaries, so changes to them require `--define yaspl_bootstrap=true`—or refreshing `prebuilt/saved/` via `./scripts/prebuild-binaries.sh`—to take effect on `wasm32_wasi` builds.)
 
 See [`docs/execution-model.md`](docs/execution-model.md#cross-backend-semantic-differences) for known Wasm vs. x86-64 semantic differences (bounds checking, narrow integer casts, WASI vs. POSIX errnos, and `panic` behavior).
 
@@ -159,7 +159,7 @@ See [`docs/yaspl-style-guide.md`](docs/yaspl-style-guide.md) for YASPL module st
   ```
   On a clean tree, this script should output only `//meta:lint-test` and `//meta:validate-ir-test`.
 - **Non-YASPL test rules in `ALL_PACKAGES`:** Any non-YASPL test target inside a package listed in `ALL_PACKAGES` (such as `sh_test`, `node_test`, `racket_test`, or `binary_test`) must set `testonly = 0` so it can be collected by the package's `testonly = 0` `package_tests` `test_suite`, and its rule kind must be handled by `transitivify_impl` in [`tools/yaspl-transitive-rules.bzl`](tools/yaspl-transitive-rules.bzl) so `//meta:*` aspects traversing `//:all_tests` accept it (`sh_test`, `node_test`, `racket_test`, and `binary_test` are already supported).
-- **Host-only `target_compatible_with`:** New x86-64/host-only targets—such as `racket_library`, `racket_binary`, `racket_test`, or `genrule` targets in `bootstrap/` (and subpackages), as well as `core_library`, `prim_library`, or native-only tests—must set `target_compatible_with = ["@platforms//cpu:x86_64"]` so `--platforms=//constraints/platforms:wasm32_wasi //...` skips them cleanly instead of failing toolchain resolution.
+- **Host-only `target_compatible_with`:** New x86-64/host-only targets—such as `racket_library`, `racket_binary`, `racket_test`, or `genrule` targets in `bootstrap/` (and subpackages), hardware/OS-specific `core_library` targets (such as `libraries/os/*.core` and `libraries/yaspl/runtime/{initialize-heap,fill-stack}`), `prim_library`, or native-only tests—must set `target_compatible_with = ["@platforms//cpu:x86_64"]` so `--platforms=//constraints/platforms:wasm32_wasi //...` skips them cleanly instead of failing toolchain resolution (portable `core_library` targets build on `wasm32_wasi` by default).
 
 ## Helper Scripts (`scripts/`)
 
