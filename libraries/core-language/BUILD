@@ -18,11 +18,15 @@ yaspl_bootstrap_binary(
         ":compiler-lib",
         "//libraries:io",
         "//libraries:machine-code-writer",
+        "//libraries:module-signature-serialization",
         "//libraries:system-abi",
+        "//libraries/core-language/conversions:lifted-to-module-signature",
+        "//libraries/core-language/conversions:lower-to-wasm",
         "//libraries/data:bytes",
         "//libraries/data:either",
         "//libraries/data:list",
         "//libraries/data:maybe",
+        "//libraries/formats:web-assembly-object",
     ],
 )
 
@@ -37,6 +41,8 @@ yaspl_bootstrap_library(
         "//libraries:io",
         "//libraries:module-signature",
         "//libraries:prim-implementation",
+        "//libraries/core-language/languages:lifted-values-language",
+        "//libraries/core-language/languages:source-language",
         "//libraries/data:either",
         "//libraries/data:list",
         "//libraries/yaspl:parser",
@@ -139,6 +145,42 @@ yaspl_test(
     ],
 )
 
+yaspl_test(
+    name = "lower-to-wasm-test",
+    size = "small",
+    srcs = ["lower-to-wasm-test.yaspl"],
+    deps = [
+        ":core-parser",
+        ":lexer",
+        ":lr-parser",
+        ":sized-types",
+        ":source-to-register",
+        ":struct-info",
+        "//libraries:module-name",
+        "//libraries:module-signature",
+        "//libraries:prim-implementation",
+        "//libraries:prim-names",
+        "//libraries:prim-types",
+        "//libraries:top-level-name",
+        "//libraries:yunit",
+        "//libraries/core-language/conversions:lifted-to-module-signature",
+        "//libraries/core-language/conversions:lower-to-wasm",
+        "//libraries/core-language/languages:lifted-values-language",
+        "//libraries/data:bytes",
+        "//libraries/data:dict",
+        "//libraries/data:either",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:source-location",
+        "//libraries/data:tuples",
+        "//libraries/formats:web-assembly",
+        "//libraries/formats:web-assembly-object",
+        "//libraries/yaspl:math-operations",
+        "//libraries/yaspl:var",
+        "//libraries/yaspl:wasm-linker",
+    ],
+)
+
 yaspl_bootstrap_library(
     name = "lr-parser",
     srcs = ["lr-parser.yaspl"],
@@ -197,12 +239,14 @@ yaspl_bootstrap_library(
     deps = [
         "//libraries:module-signature",
         "//libraries/core-language/conversions:lift-values",
+        "//libraries/core-language/conversions:lifted-to-module-signature",
         "//libraries/core-language/conversions:lower-to-register",
         "//libraries/core-language/conversions:process-structs",
         "//libraries/core-language/conversions:resolve-imports",
         "//libraries/core-language/conversions:resolve-types",
         "//libraries/core-language/conversions:resolve-vars",
         "//libraries/core-language/conversions:type-check",
+        "//libraries/core-language/languages:lifted-values-language",
         "//libraries/core-language/languages:source-language",
         "//libraries/data:either",
         "//libraries/data:list",
@@ -264,6 +308,21 @@ toolchain(
         "@platforms//cpu:x86_64",
     ],
     toolchain = ":yasplos_core_language_toolchain_impl",
+    toolchain_type = ":core_language_toolchain",
+)
+
+core_language_toolchain(
+    name = "wasm_core_language_toolchain_impl",
+    platform = "wasm",
+)
+
+toolchain(
+    name = "wasm_core_language_toolchain",
+    target_compatible_with = [
+        "@platforms//os:wasi",
+        "@platforms//cpu:wasm32",
+    ],
+    toolchain = ":wasm_core_language_toolchain_impl",
     toolchain_type = ":core_language_toolchain",
 )
 

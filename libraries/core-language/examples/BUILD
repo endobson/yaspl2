@@ -8,7 +8,6 @@ package(
 core_library(
     name = "example-functions",
     srcs = ["example-functions.core"],
-    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 yaspl_test(

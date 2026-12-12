@@ -23,10 +23,21 @@ yaspl_bootstrap_library(
 )
 
 yaspl_bootstrap_library(
+    name = "lifted-to-module-signature",
+    srcs = ["lifted-to-module-signature.yaspl"],
+    deps = [
+        "//libraries:module-signature",
+        "//libraries:top-level-name",
+        "//libraries/core-language/languages:lifted-values-language",
+        "//libraries/data:bytes",
+        "//libraries/data:dict",
+    ],
+)
+
+yaspl_bootstrap_library(
     name = "lower-to-register",
     srcs = ["lower-to-register.yaspl"],
     deps = [
-        "//libraries:module-signature",
         "//libraries:top-level-name",
         "//libraries:types",
         "//libraries/core-language:sized-types",
@@ -45,6 +56,33 @@ yaspl_bootstrap_library(
         "//libraries/yaspl:mangle-names",
         "//libraries/yaspl:math-operations",
         "//libraries/yaspl:top-level-objects",
+        "//libraries/yaspl:var",
+    ],
+)
+
+yaspl_bootstrap_library(
+    name = "lower-to-wasm",
+    srcs = ["lower-to-wasm.yaspl"],
+    deps = [
+        "//libraries:prim-names",
+        "//libraries:prim-types",
+        "//libraries:top-level-name",
+        "//libraries:types",
+        "//libraries/core-language:sized-types",
+        "//libraries/core-language:struct-info",
+        "//libraries/core-language/languages:lifted-values-language",
+        "//libraries/data:bytes",
+        "//libraries/data:dict",
+        "//libraries/data:either",
+        "//libraries/data:join-list",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:tuples",
+        "//libraries/formats:web-assembly",
+        "//libraries/formats:web-assembly-object",
+        "//libraries/yaspl:mangle-names",
+        "//libraries/yaspl:math-operations",
         "//libraries/yaspl:var",
     ],
 )

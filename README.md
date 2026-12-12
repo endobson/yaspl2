@@ -42,7 +42,7 @@ To build from scratch without `prebuilt/saved/`, pass `--define yaspl_bootstrap=
 
 ## WebAssembly (WASI)
 
-Target `--platforms=//constraints/platforms:wasm32_wasi` to compile `yaspl_library`, `yaspl_binary`, `yaspl_test`, `prim_library`, `prim_binary`, and `binary_test` targets incrementally into relocatable WebAssembly `.o` objects, link them statically into WASI Preview 1 `.wasm` modules, and run them via Node.js (`libraries/yaspl/wasi-runner.mjs` wrapper):
+Target `--platforms=//constraints/platforms:wasm32_wasi` to compile `yaspl_library`, `yaspl_binary`, `yaspl_test`, `core_library`, `prim_library`, `prim_binary`, and `binary_test` targets incrementally into relocatable WebAssembly `.o` objects, link them statically into WASI Preview 1 `.wasm` modules, and run them via Node.js (`libraries/yaspl/wasi-runner.mjs` wrapper):
 
 ```bash
 bazel test --platforms=//constraints/platforms:wasm32_wasi //:all_tests
@@ -54,9 +54,9 @@ bazel build --platforms=//constraints/platforms:wasm32_wasi --output_groups=wasm
 (Add `--define yaspl_bootstrap=true` if `prebuilt/saved/` is not populated, or replace `//:all_tests` with `//...` to build and test every Wasm-compatible target in the repository.)
 
 Current Wasm/WASI runtime limitations (see [`docs/execution-model.md`](docs/execution-model.md) for memory layout, runtime details, and cross-backend semantic differences):
-- **Limited host/OS primitives:** `open-input-file`, `open-output-file`, `delete-file`, and `make-directory` are supported via `.` and `/` preopens in `libraries/yaspl/wasi-runner.mjs`, while `set_file_or_directory_permissions`, sockets/networking, `ioctl`, `mmap_anon`, stack/memory inspection, and Mach IPC primitives are stubbed as `unreachable` traps. Host-only targets (`bootstrap/`, `meta/`, OCI images, `core_library`, x86-64/host-specific `prim_library` targets—`//libraries/yaspl/runtime:read-memory` and `//libraries/yaspl/runtime:variant-descriptor`, which is replaced natively on Wasm by `libraries/yaspl/wasm-runtime.yaspl`—and native-only tests such as `//libraries/yaspl/runtime:fill-stack-test`) are marked `@platforms//cpu:x86_64` and skipped automatically on `wasm32_wasi`.
+- **Limited host/OS primitives:** `open-input-file`, `open-output-file`, `delete-file`, and `make-directory` are supported via `.` and `/` preopens in `libraries/yaspl/wasi-runner.mjs`, while `set_file_or_directory_permissions`, sockets/networking, `ioctl`, `mmap_anon`, stack/memory inspection, and Mach IPC primitives are stubbed as `unreachable` traps. Host-only targets (`bootstrap/`, `meta/`, OCI images, hardware/OS-specific `core_library` targets—`libraries/os/*.core`, `//libraries/yaspl/runtime:initialize-heap`, and `//libraries/yaspl/runtime:fill-stack` along with `//libraries:stack-trace`—x86-64/host-specific `prim_library` targets—`//libraries/yaspl/runtime:read-memory` and `//libraries/yaspl/runtime:variant-descriptor`, which is replaced natively on Wasm by `libraries/yaspl/wasm-runtime.yaspl`—and native-only tests such as `//libraries/yaspl/runtime:fill-stack-test`) are marked `@platforms//cpu:x86_64` and skipped automatically on `wasm32_wasi`.
 - **Linear-memory allocator:** uses a monotonic 8-byte-aligned bump allocator over Wasm32 linear memory with no garbage collection.
-- **Tail calls required (YASPL):** emitted YASPL `.wasm` binaries require the WebAssembly Tail Calls proposal (`return_call` / `return_call_indirect`, supported by the hermetic Node.js toolchain); standalone `prim_binary` modules use standard direct calls only.
+- **Tail calls required (YASPL & `core-language`):** emitted `.wasm` binaries (including those linking `core_library` modules) require the WebAssembly Tail Calls proposal (`return_call` / `return_call_indirect`, supported by the hermetic Node.js toolchain); standalone `prim_binary` modules use standard direct calls only.
 
 ## Contributing
 
