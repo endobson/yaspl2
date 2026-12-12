@@ -70,6 +70,37 @@
       [var-types : (Dict Bytes Type)]
       [struct-infos : (Dict Type StructInfo)])))
 
+(define (merge-dicts/either
+          [d1 : (Dict Bytes Type)]
+          [d2 : (Dict Bytes Type)])
+  : (Either Bytes (Dict Bytes Type))
+  (dict-fold
+    d2
+    (lambda ([k : Bytes] [val : Type] [acc : (Either Bytes (Dict Bytes Type))])
+      : (Either Bytes (Dict Bytes Type))
+      (case acc
+        [(left err) (left err)]
+        [(right d)
+         (case (dict-maybe-add d k val)
+           [(nothing) (left (bytes-append (varargs list #"Duplicate top-level binding name: " k)))]
+           [(just d) (right d)])]))
+    (ann (Either Bytes (Dict Bytes Type)) (right d1))))
+
+(define (bind-parameters
+          [params : (List Parameter)]
+          [seen : (Set Bytes)]
+          [var-types : (Dict Bytes Type)])
+  : (Either Bytes (Dict Bytes Type))
+  (case params
+    [(empty) (right var-types)]
+    [(cons (parameter param-name param-type) rest)
+     (if (set-member? seen param-name)
+         (left (bytes-append (varargs list #"Duplicate parameter name: " param-name)))
+         (bind-parameters
+           rest
+           (set-add seen param-name)
+           (dict-set var-types param-name param-type)))]))
+
 (define (type-check [mod : ps:Module]) : (Either Bytes Module)
   (match-define (ps:module name imports exports structs globals functions) mod)
 
@@ -108,21 +139,21 @@
               (case i
                 [(import-external _ ty) ty]
                 [(import-value _ ty) ty]))))
-        (match-define env
-          (global-environment
-            (merge-dicts
-              imported-function-types
-              (merge-dicts
-                local-function-types
-                local-global-types))
-            structs))
-        (match-define exports
-          (map (lambda ([e : ps:Export]) (convert-export e env)) exports))
+        (case (merge-dicts/either local-function-types local-global-types)
+          [(left err) (left err)]
+          [(right local-types)
+           (case (merge-dicts/either imported-function-types local-types)
+             [(left err) (left err)]
+             [(right all-global-types)
+              (match-define env
+                (global-environment all-global-types structs))
+              (match-define exports
+                (map (lambda ([e : ps:Export]) (convert-export e env)) exports))
 
-        (case (map/failure/env type-check/function functions env)
-          [(left v) (left v)]
-          [(right functions)
-           (right (module name imports exports globals functions))]))))
+              (case (map/failure/env type-check/function functions env)
+                [(left v) (left v)]
+                [(right functions)
+                 (right (module name imports exports globals functions))])])]))))
 
 
 (define (convert-export [e : ps:Export] [env : GlobalEnvironment]) : Export
@@ -137,21 +168,14 @@
   (match-define (ps:function-definition name parameters return-type body) f)
   (match-define (global-environment global-var-types struct-infos) env)
 
-  (match-define initial-var-types : (Dict Bytes Type)
-    (dict-add-all
-      global-var-types
-      (map
-        (lambda ([p : Parameter])
-          (match-define (parameter name type) p)
-          (tuple2 name type))
-        parameters)))
-
-  (match-define env (environment return-type initial-var-types struct-infos))
-
-  (case (type-check/statements body env)
-    [(left v) (left v)]
-    [(right body)
-     (right (function-definition name parameters return-type body))]))
+  (case (bind-parameters parameters (make-set bytes-cmp) global-var-types)
+    [(left err) (left err)]
+    [(right initial-var-types)
+     (match-define env (environment return-type initial-var-types struct-infos))
+     (case (type-check/statements body env)
+       [(left v) (left v)]
+       [(right body)
+        (right (function-definition name parameters return-type body))])]))
 
 
 (define (type-check/statements [ss : (List ps:Statement)] [env : Environment])

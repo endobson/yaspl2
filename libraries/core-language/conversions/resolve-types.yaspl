@@ -77,58 +77,75 @@
     (environment
       [types : (Dict Bytes Type)])))
 
+(define (merge-types/either
+          [d1 : (Dict Bytes Type)]
+          [d2 : (Dict Bytes Type)])
+  : (Either Bytes (Dict Bytes Type))
+  (dict-fold
+    d2
+    (lambda ([k : Bytes] [val : Type] [acc : (Either Bytes (Dict Bytes Type))])
+      : (Either Bytes (Dict Bytes Type))
+      (case acc
+        [(left err) (left err)]
+        [(right d)
+         (case (dict-maybe-add d k val)
+           [(nothing) (left (bytes-append (varargs list #"Duplicate struct definition: " k)))]
+           [(just d) (right d)])]))
+    (ann (Either Bytes (Dict Bytes Type)) (right d1))))
+
 (define (resolve-types [mod : ri:Module]) : (Either Bytes Module)
   (match-define (ri:module mod-name value-imports type-imports exports structs globals functions) mod)
 
-  (match-define struct-types : (Dict Bytes Type)
-    (dict-add-all
-      (make-dict bytes-cmp)
-      (map
-        (lambda ([s : ri:StructDefinition])
-          (match-define (ri:struct-definition name _) s)
-          (tuple2 name (abstract-type mod-name name (empty) (memory-kind))))
-        structs)))
+  (case (dict-maybe-add-all
+          (ann (Dict Bytes Type) (make-dict bytes-cmp))
+          (map
+            (lambda ([s : ri:StructDefinition])
+              (match-define (ri:struct-definition name _) s)
+              (tuple2 name (abstract-type mod-name name (empty) (memory-kind))))
+            structs))
+    [(left (tuple2 dup-name _))
+     (left (bytes-append (varargs list #"Duplicate struct definition: " dup-name)))]
+    [(right struct-types)
+     (case (merge-types/either
+             (dict-value-map
+               type-imports
+               (lambda ([sig : TypeSignature])
+                 (match-define (type-signature t _) sig)
+                 t))
+             struct-types)
+       [(left err) (left err)]
+       [(right types)
+        (match-define struct-imports : (Dict Type StructInfo)
+          (dict-add-all
+            (make-dict type-cmp)
+            (dict-values
+              (dict-filter-map
+                type-imports
+                (lambda ([_name : Bytes] [sig : TypeSignature]) : (Maybe (Tuple2 Type StructInfo))
+                  (match-define (type-signature t struct-info) sig)
+                  (case struct-info
+                    [(nothing) (nothing)]
+                    [(just struct-info) (just (tuple2 t struct-info))]))))))
 
-  (match-define types
-    (merge-dicts
-      (dict-value-map
-        type-imports
-        (lambda ([sig : TypeSignature])
-          (match-define (type-signature t _) sig)
-          t))
-      struct-types))
+        (match-define env : Environment
+          (environment types))
 
-  (match-define struct-imports : (Dict Type StructInfo)
-    (dict-add-all
-      (make-dict type-cmp)
-      (dict-values
-        (dict-filter-map
-          type-imports
-          (lambda ([_name : Bytes] [sig : TypeSignature]) : (Maybe (Tuple2 Type StructInfo))
-            (match-define (type-signature t struct-info) sig)
-            (case struct-info
-              [(nothing) (nothing)]
-              [(just struct-info) (just (tuple2 t struct-info))]))))))
-
-  (match-define env : Environment
-    (environment types))
-
-  (case (resolve-types/imports value-imports env)
-    [(left v) (left v)]
-    [(right value-imports)
-     (case (map/failure/env resolve-types/export exports env)
-       [(left v) (left v)]
-       [(right exports)
-        (case (map/failure/env resolve-types/struct structs env)
+        (case (resolve-types/imports value-imports env)
           [(left v) (left v)]
-          [(right structs)
-           (case (map/failure/env resolve-types/global globals env)
+          [(right value-imports)
+           (case (map/failure/env resolve-types/export exports env)
              [(left v) (left v)]
-             [(right globals)
-              (case (map/failure/env resolve-types/function functions env)
+             [(right exports)
+              (case (map/failure/env resolve-types/struct structs env)
                 [(left v) (left v)]
-                [(right functions)
-                 (right (module mod-name value-imports struct-imports exports structs globals functions))])])])])]))
+                [(right structs)
+                 (case (map/failure/env resolve-types/global globals env)
+                   [(left v) (left v)]
+                   [(right globals)
+                    (case (map/failure/env resolve-types/function functions env)
+                      [(left v) (left v)]
+                      [(right functions)
+                       (right (module mod-name value-imports struct-imports exports structs globals functions))])])])])])])]))
 
 (define (resolve-types/imports [is : (Dict Bytes ri:Import)] [env : Environment])
   : (Either Bytes (Dict Bytes Import))

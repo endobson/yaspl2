@@ -58,7 +58,9 @@
      (case (definition->struct-info def acc)
        [(left v) (left v)]
        [(right (tuple2 ty info))
-        (definitions->struct-infos defs (dict-add acc ty info))])]))
+        (case (dict-maybe-add acc ty info)
+          [(nothing) (left #"Duplicate struct definition")]
+          [(just acc) (definitions->struct-infos defs acc)])])]))
 
 
 (define (definition->struct-info
@@ -83,10 +85,13 @@
      (case (dict-maybe-add acc name (struct-field offset type))
        [(nothing) (left #"Duplicate field")]
        [(just acc)
-        (case (space-type->size space-type known-structs)
-          [(nothing) (left #"Struct field must be of sized type")]
-          [(just (lifted-int size))
-           (process-fields fields (+ offset size) known-structs acc)])])]))
+        (case (space-type->size space-type known-structs #"Struct field must be of sized type")
+          [(left err) (left err)]
+          [(right (lifted-int size))
+           (let ([max-s64 9223372036854775807])
+             (if (> size (- max-s64 offset))
+                 (left #"Struct size overflow")
+                 (process-fields fields (+ offset size) known-structs acc)))])])]))
 
 
 (define (definitions->global-infos
@@ -97,18 +102,17 @@
   (case defs
     [(empty) (right acc)]
     [(cons (rt:global-definition name type alignment) defs)
-     (case (space-type->size type known-structs)
-       [(nothing) (left #"Global's type must be a sized type")]
-       [(just (lifted-int size))
+     (case (space-type->size type known-structs #"Global's type must be a sized type")
+       [(left err) (left err)]
+       [(right (lifted-int size))
         (match-define alignment
           (case alignment
             [(nothing) 3] ;; Treat unspecified alignment as 3 (8 byte aligned)
             [(just (lifted-int x)) x]))
-
-        (definitions->global-infos
-          defs
-          known-structs
-          (dict-add acc name (global-info (space-type->type type) alignment size)))])]))
+        (case (dict-maybe-add acc name (global-info (space-type->type type) alignment size))
+          [(nothing) (left (bytes-append (varargs list #"Duplicate global definition: " name)))]
+          [(just acc)
+           (definitions->global-infos defs known-structs acc)])])]))
 
 
 (define (space-type->type [t : rt:SpaceType]) : Type
@@ -116,14 +120,28 @@
     [(rt:raw-space-type t) t]
     [(rt:fixed-array-space-type t _) (array-type t)]))
 
-(define (space-type->size [t : rt:SpaceType] [known-structs : (Dict Type StructInfo)])
-  : (Maybe LiftedInt)
+(define (space-type->size
+          [t : rt:SpaceType]
+          [known-structs : (Dict Type StructInfo)]
+          [unsized-err : Bytes])
+  : (Either Bytes LiftedInt)
   (case t
-    [(rt:raw-space-type t) (type->size t known-structs)]
+    [(rt:raw-space-type t)
+     (case (type->size t known-structs)
+       [(nothing) (left unsized-err)]
+       [(just s) (right s)])]
     [(rt:fixed-array-space-type t len)
      (case (type->size t known-structs)
-       [(nothing) (nothing)]
-       [(just (lifted-int s)) (just (lifted-int (* s len)))])]))
+       [(nothing) (left unsized-err)]
+       [(just (lifted-int s))
+        (let ([max-s64 9223372036854775807])
+          (if (or (< len 0) (> len max-s64))
+              (left #"Invalid fixed-array length or size overflow")
+              (if (= s 0)
+                  (right (lifted-int 0))
+                  (if (> len (quotient max-s64 s))
+                      (left #"Invalid fixed-array length or size overflow")
+                      (right (lifted-int (* s len)))))))])]))
 
 (define (type->size [ty : Type] [known-structs : (Dict Type StructInfo)]) : (Maybe LiftedInt)
   (case (kind->bytes-size (type->kind ty))
