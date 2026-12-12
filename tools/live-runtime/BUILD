@@ -1,3 +1,5 @@
+load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load", "oci_push")
+load("@rules_pkg//pkg:pkg.bzl", "pkg_tar")
 load(
     "//libraries:yaspl.bzl",
     "node_test",
@@ -6,6 +8,7 @@ load(
     "yaspl_test",
     "yaspl_wasm_artifact",
 )
+load("//rules:yaspl-embed-file.bzl", "yaspl_embed_file")
 load("//tools/live-runtime:rules.bzl", "yaspl_wasm_stdlib_bundle")
 
 package(
@@ -132,8 +135,46 @@ yaspl_wasm_stdlib_bundle(
     ],
 )
 
+pkg_tar(
+    name = "static-site-web-tar",
+    srcs = [
+        "web/app.js",
+        "web/index.html",
+        "web/protocol.js",
+        "web/styles.css",
+        "web/wasi.js",
+        "web/worker.js",
+    ],
+    strip_prefix = "web",
+)
+
+pkg_tar(
+    name = "static-site",
+    srcs = [
+        ":compiler-wasm",
+        ":stdlib-bundle",
+    ],
+    strip_prefix = ".",
+    deps = [":static-site-web-tar"],
+)
+
+filegroup(
+    name = "static-site-files",
+    srcs = [
+        "web/app.js",
+        "web/index.html",
+        "web/protocol.js",
+        "web/styles.css",
+        "web/wasi.js",
+        "web/worker.js",
+        ":compiler-wasm",
+        ":stdlib-bundle",
+    ],
+)
+
 node_test(
     name = "compiler-wasm-test",
+    size = "small",
     data = [
         ":compiler-wasm",
         ":stdlib-bundle",
@@ -142,6 +183,145 @@ node_test(
     script = "tests/compiler-wasm-test.mjs",
     target_compatible_with = ["@platforms//cpu:x86_64"],
     testonly = False,
+)
+
+yaspl_embed_file(
+    name = "embed-index-html",
+    srcs = ["web/index.html"],
+    module_name = "tools live-runtime embed index-html",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+)
+
+yaspl_embed_file(
+    name = "embed-styles-css",
+    srcs = ["web/styles.css"],
+    module_name = "tools live-runtime embed styles-css",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+)
+
+yaspl_embed_file(
+    name = "embed-wasi-js",
+    srcs = ["web/wasi.js"],
+    module_name = "tools live-runtime embed wasi-js",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+)
+
+yaspl_embed_file(
+    name = "embed-protocol-js",
+    srcs = ["web/protocol.js"],
+    module_name = "tools live-runtime embed protocol-js",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+)
+
+yaspl_embed_file(
+    name = "embed-worker-js",
+    srcs = ["web/worker.js"],
+    module_name = "tools live-runtime embed worker-js",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+)
+
+yaspl_embed_file(
+    name = "embed-app-js",
+    srcs = ["web/app.js"],
+    module_name = "tools live-runtime embed app-js",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+)
+
+yaspl_embed_file(
+    name = "embed-compiler-wasm",
+    srcs = [":compiler-wasm"],
+    module_name = "tools live-runtime embed compiler-wasm",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+)
+
+yaspl_embed_file(
+    name = "embed-stdlib-bin",
+    srcs = [":stdlib-bundle"],
+    module_name = "tools live-runtime embed stdlib-bin",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+)
+
+yaspl_binary(
+    name = "live-runtime-server",
+    srcs = ["live-runtime-server-main.yaspl"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    deps = [
+        ":embed-app-js",
+        ":embed-compiler-wasm",
+        ":embed-index-html",
+        ":embed-protocol-js",
+        ":embed-stdlib-bin",
+        ":embed-styles-css",
+        ":embed-wasi-js",
+        ":embed-worker-js",
+        "//libraries:http-server",
+        "//libraries:io",
+        "//libraries:ip",
+        "//libraries:tcp",
+        "//libraries/data:bytes",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:numbers",
+        "//libraries/protocols/http:http-response",
+        "//libraries/protocols/http:http-responses",
+    ],
+)
+
+node_test(
+    name = "server-and-wasi-test",
+    size = "small",
+    data = [
+        ":compiler-wasm",
+        ":live-runtime-server",
+        ":static-site",
+        ":stdlib-bundle",
+        "web/app.js",
+        "web/index.html",
+        "web/protocol.js",
+        "web/styles.css",
+        "web/wasi.js",
+        "web/worker.js",
+    ],
+    script = "tests/server-and-wasi-test.mjs",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    testonly = False,
+)
+
+pkg_tar(
+    name = "live-runtime-layer",
+    srcs = [
+        ":live-runtime-server",
+    ],
+    strip_prefix = ".",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+)
+
+oci_image(
+    name = "live-runtime-image",
+    architecture = "amd64",
+    entrypoint = [
+        "/live-runtime-server",
+        "0.0.0.0",
+        "8080",
+    ],
+    os = "linux",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    tars = [":live-runtime-layer"],
+)
+
+oci_push(
+    name = "live-runtime-push",
+    image = ":live-runtime-image",
+    repository = "gcr.io/crucial-bloom-404/live-runtime",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+)
+
+oci_load(
+    name = "live-runtime-load",
+    image = ":live-runtime-image",
+    repo_tags = ["live-runtime:latest"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 test_suite(
@@ -153,5 +333,8 @@ filegroup(
     name = "package_binaries",
     srcs = [
         ":compiler",
-    ],
+    ] + select({
+        "@platforms//cpu:x86_64": [":live-runtime-server"],
+        "//conditions:default": [],
+    }),
 )
