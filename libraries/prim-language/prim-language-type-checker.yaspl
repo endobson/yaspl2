@@ -42,9 +42,9 @@
 
 (define (type-check/function [f : FunctionDefinition] [fun-types : (Dict Bytes FunctionType)]) : (Maybe Bytes)
   (match-define (function-definition _ args return-type body) f)
-  (type-check/statements
-    body
-    (initial-environment args fun-types return-type)))
+  (case (initial-environment args fun-types return-type)
+    [(left err) (just err)]
+    [(right env) (type-check/statements body env)]))
 
 (define (type-check/statements [statements : (List Statement)] [env : Environment]) : (Maybe Bytes)
   (case statements
@@ -65,7 +65,8 @@
     [(declaration var e)
      (case (type-infer/expression e env)
        [(left v) (left v)]
-       [(right type) (right (environment-add-binding env var type))])]
+       [(right type)
+        (environment-add-binding env var type #"Duplicate variable name: ")])]
     [(assignment var e)
      (case (environment-ref-binding env var)
        [(nothing) (left (bytes-append (varargs list #"Unbound variable: " var)))]
@@ -141,12 +142,15 @@
        [(right _)
         (left #"Cannot dereference non pointer type")])]
     [(array-index-expr t pointer offset)
-     (case (type-check/expression pointer env (pointer-type (array-type t)))
-       [(just v) (left v)]
-       [(nothing)
-        (case (type-check/expression offset env (int64-type))
+     (case t
+       [(value-type _)
+        (case (type-check/expression pointer env (pointer-type (array-type t)))
           [(just v) (left v)]
-          [(nothing) (right (pointer-type t))])])]
+          [(nothing)
+           (case (type-check/expression offset env (int64-type))
+             [(just v) (left v)]
+             [(nothing) (right (pointer-type t))])])]
+       [_ (left #"Cannot index array of non-fixed-size memory type")])]
     [(bin-op-expr (numeric-bin-op _) l r)
      (case (type-check/expression l env (int64-type))
        [(just v) (left v)]
@@ -216,22 +220,34 @@
        [(nothing)
         (type-check/function-arguments arg-types exprs env)])]))
 
+(define (add-param-bindings
+          [args : (List (Tuple2 Bytes Type))]
+          [env : Environment]) : (Either Bytes Environment)
+  (case args
+    [(empty) (right env)]
+    [(cons arg rest)
+     (case arg
+       [(tuple2 name type)
+        (case (environment-add-binding env name type #"Duplicate parameter name: ")
+          [(left err) (left err)]
+          [(right env) (add-param-bindings rest env)])])]))
+
 (define (initial-environment
           [args : (List (Tuple2 Bytes Type))]
           [fun-types : (Dict Bytes FunctionType)]
-          [return-type : Type]) : Environment
-  (foldl
-    (lambda ([arg : (Tuple2 Bytes Type)] [env : Environment])
-      (case arg
-        [(tuple2 name type)
-         (environment-add-binding env name type)]))
-    args
-    (environment (make-dict bytes-cmp) fun-types return-type)))
+          [return-type : Type]) : (Either Bytes Environment)
+  (add-param-bindings args (environment (make-dict bytes-cmp) fun-types return-type)))
 
 
-(define (environment-add-binding [env : Environment] [name : Bytes] [t : Type]) : Environment
+(define (environment-add-binding
+          [env : Environment]
+          [name : Bytes]
+          [t : Type]
+          [err-prefix : Bytes]) : (Either Bytes Environment)
   (match-define (environment variables functions return-type) env)
-  (environment (dict-add variables name t) functions return-type))
+  (case (dict-maybe-add variables name t)
+    [(nothing) (left (bytes-append (varargs list err-prefix name)))]
+    [(just variables) (right (environment variables functions return-type))]))
 
 (define (environment-ref-binding [env : Environment] [name : Bytes]) : (Maybe Type)
   (match-define (environment variables _functions _return-type) env)
