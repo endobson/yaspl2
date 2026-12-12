@@ -43,9 +43,19 @@ def _lib_impl(ctx):
     ),
     yaspl_provider(
       signature = output_signature,
+      input_signatures = dep_signatures,
       transitive_objects = depset(
         direct = [output_object],
         transitive = [dep[yaspl_provider].transitive_objects for dep in ctx.attr.deps],
+      ),
+      transitive_modules = depset(
+        direct = [struct(
+          module_name_file = output_module_name,
+          signature = output_signature,
+          object = output_object,
+          input_signatures = tuple(dep_signatures),
+        )],
+        transitive = [dep[yaspl_provider].transitive_modules for dep in ctx.attr.deps],
       ),
       module_name_file = output_module_name
     )

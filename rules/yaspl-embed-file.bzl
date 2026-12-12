@@ -38,19 +38,21 @@ raw_yaspl_embed_file = rule(
     },
 )
 
-def yaspl_embed_file(name, srcs, module_name):
+def yaspl_embed_file(name, srcs, module_name, target_compatible_with=[]):
   gen_file = name + ".yaspl"
 
   raw_yaspl_embed_file(
     name = name + "_gen",
     srcs = srcs,
     module_name = module_name,
-    output = gen_file
+    output = gen_file,
+    target_compatible_with = target_compatible_with,
   )
 
   yaspl_library(
     name = name,
-    srcs = [gen_file]
+    srcs = [gen_file],
+    target_compatible_with = target_compatible_with,
   )
     
 
