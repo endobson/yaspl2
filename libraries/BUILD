@@ -270,6 +270,18 @@ yaspl_library(
     ],
 )
 
+yaspl_test(
+    name = "http-server-test",
+    size = "small",
+    srcs = ["http-server-test.yaspl"],
+    deps = [
+        ":http-server",
+        ":yunit",
+        "//libraries/data:list",
+        "//libraries/protocols/http:http-response",
+    ],
+)
+
 yaspl_bootstrap_library(
     name = "intermediate-expression",
     srcs = ["intermediate-expression.yaspl"],
