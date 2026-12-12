@@ -1,0 +1,887 @@
+#:module (prim-language prim-to-wasm-test)
+#:import {
+  (bytes)
+  (data lifted-primitives)
+  (data source-location)
+  (either)
+  (formats web-assembly)
+  (formats web-assembly-object)
+  (list)
+  (maybe)
+  (prim)
+  {(prim-language)
+    {#:values
+      array-index-expr
+      array-type
+      assignment
+      bin-op-expr
+      call-expr
+      function-definition
+      int-literal
+      int64-type
+      int8-type
+      [module p:module]
+      pointer-assignment
+      pointer-ref-expr
+      pointer-type
+      return
+      syscall-expr
+      value-type
+      var-expr
+    }
+  }
+  (prim-language prim-to-wasm)
+  (prim-language-compiler)
+  (syscalls)
+  (tuples)
+  (yaspl math-operations)
+  (yaspl wasm-linker)
+  (yunit)
+}
+(export
+  (#:values main))
+(types)
+
+(define (src->sbytes [src : Bytes]) : SourcedBytes
+  (sourced-bytes (unnamed-source) src))
+
+(define (roundtrip-obj [obj : WasmObject]) : (Either Bytes WasmObject)
+  (case (serialize-wasm-object obj)
+    [(left err) (left err)]
+    [(right bs) (deserialize-wasm-object bs)]))
+
+(define (link-obj [obj : WasmObject]) : (Either Bytes Bytes)
+  (case (serialize-wasm-object obj)
+    [(left err) (left err)]
+    [(right bs) (link-wasm-object-files (varargs list bs))]))
+
+(define (has-memory-import? [imps : (List Import)] [mod : Bytes] [name : Bytes]) : Boolean
+  (ormap
+    (lambda ([imp : Import]) : Boolean
+      (case imp
+        [(import m n (memory-import _))
+         (and (bytes=? m mod) (bytes=? n name))]
+        [_ #f]))
+    imps))
+
+(define (has-table-import? [imps : (List Import)]) : Boolean
+  (ormap
+    (lambda ([imp : Import]) : Boolean
+      (case imp
+        [(import _ _ (table-import _ _)) #t]
+        [_ #f]))
+    imps))
+
+(define (has-func-import? [imps : (List Import)] [mod : Bytes] [name : Bytes]) : Boolean
+  (ormap
+    (lambda ([imp : Import]) : Boolean
+      (case imp
+        [(import m n (function-import _))
+         (and (bytes=? m mod) (bytes=? n name))]
+        [_ #f]))
+    imps))
+
+(define (find-func-sym [syms : (List WasmSymbol)] [target : Bytes]) : (Maybe WasmSymbol)
+  (case syms
+    [(empty) (nothing)]
+    [(cons sym rest)
+     (case sym
+       [(wasm-func-symbol _ _ name)
+        (if (bytes=? name target)
+            (just sym)
+            (find-func-sym rest target))]
+       [_ (find-func-sym rest target)])]))
+
+(define (has-custom-section? [secs : (List WasmSection)] [target : Bytes]) : Boolean
+  (ormap
+    (lambda ([sec : WasmSection]) : Boolean
+      (match-define (wasm-section id payload) sec)
+      (if (= id 0)
+          (case (read-unsigned-leb128 payload 0 (bytes-length payload))
+            [(left _) #f]
+            [(right (tuple2 (lifted-int name-len) (lifted-int pos)))
+             (if (<= (+ pos name-len) (bytes-length payload))
+                 (bytes=? (subbytes payload pos (+ pos name-len)) target)
+                 #f)])
+          #f))
+    secs))
+
+(define (expect-left [res : (Either Bytes WasmObject)] [substr : Bytes])
+  : (Maybe FailedAssertion)
+  (case res
+    [(right _)
+     (just (failure (bytes-append (varargs list #"Expected error containing: " substr))))]
+    [(left err)
+     (if (bytes-contains? err substr)
+         (nothing)
+         (just (failure
+                 (bytes-append
+                   (varargs list #"Unexpected error: " err #" expected substring: " substr)))))]))
+
+(define (expect-func-reloc
+          [body : Bytes]
+          [reloc : WasmRelocation]
+          [expected-sym : Int]
+          [expected-fidx : Int]) : (Maybe FailedAssertion)
+  (match-define (wasm-relocation rtype offset sym-idx addend) reloc)
+  (case rtype
+    [(r-wasm-function-index-leb)
+     ((and-check
+        (varargs list
+          (lambda () (expect-equal/int sym-idx expected-sym))
+          (lambda () (expect-equal/int addend 0))
+          (lambda ()
+            (case (read-unsigned-leb128 body offset (bytes-length body))
+              [(left err) (just (failure err))]
+              [(right (tuple2 (lifted-int v) _))
+               (expect-equal/int v expected-fidx)])))))]
+    [_ (just (failure #"Expected r-wasm-function-index-leb relocation"))]))
+
+;; 1. Empty library module
+(define (test-empty-library-module) : (Maybe FailedAssertion)
+  (match-define src #"(module empty_mod (types))")
+  (case (compile-prim-program->wasm-object (src->sbytes src))
+    [(left err) (just (failure err))]
+    [(right obj)
+     (case (roundtrip-obj obj)
+       [(left err) (just (failure err))]
+       [(right (wasm-object types imps funcs globals segs syms features))
+        (case (link-obj obj)
+          [(left err) (just (failure err))]
+          [(right _)
+           ((and-check
+              (varargs list
+                (lambda () (expect-equal/int (length types) 0))
+                (lambda () (expect-equal/int (length imps) 1))
+                (lambda ()
+                  (expect-equal/boolean (has-memory-import? imps #"env" #"__linear_memory") #t))
+                (lambda () (expect-equal/boolean (has-table-import? imps) #f))
+                (lambda () (expect-equal/int (length funcs) 0))
+                (lambda () (expect-equal/int (length globals) 0))
+                (lambda () (expect-equal/int (length segs) 0))
+                (lambda () (expect-equal/int (length syms) 0))
+                (lambda () (expect-equal/int (length features) 0)))))])])]))
+
+;; 2. Library mode call1: deduplicated types, no WASI imports, exact unlinked func-idx immediates
+(define (test-library-mode-call1) : (Maybe FailedAssertion)
+  (match-define src
+    #"(module call1 (types) (define (main [x : int64]) : int64 (return (call f (call f x)))) (define (f [x : int64]) : int64 (return (* x (+ x 1)))))")
+  (case (compile-prim-program->wasm-object (src->sbytes src))
+    [(left err) (just (failure err))]
+    [(right obj)
+     (case (roundtrip-obj obj)
+       [(left err) (just (failure err))]
+       [(right (wasm-object types imps funcs _ _ syms features))
+        (case funcs
+          [(cons (wasm-object-function main-tidx main-body main-relocs)
+                 (cons (wasm-object-function f-tidx _ f-relocs) (empty)))
+           ((and-check
+              (varargs list
+                (lambda () (expect-equal/int (length types) 1))
+                (lambda () (expect-equal/int (length imps) 1))
+                (lambda () (expect-equal/boolean (has-table-import? imps) #f))
+                (lambda () (expect-equal/int (length syms) 2))
+                (lambda () (expect-equal/int (length features) 0))
+                (lambda () (expect-equal/int main-tidx 0))
+                (lambda () (expect-equal/int f-tidx 0))
+                (lambda () (expect-equal/int (length main-relocs) 2))
+                (lambda () (expect-equal/int (length f-relocs) 0))
+                (lambda ()
+                  (case (find-func-sym syms #"main")
+                    [(just (wasm-func-symbol flags idx _))
+                     ((and-check
+                        (varargs list
+                          (lambda () (expect-equal/int flags (wasm-sym-binding-global)))
+                          (lambda () (expect-equal/int idx 0)))))]
+                    [_ (just (failure #"Missing main func symbol"))]))
+                (lambda ()
+                  (case (find-func-sym syms #"f")
+                    [(just (wasm-func-symbol flags idx _))
+                     ((and-check
+                        (varargs list
+                          (lambda () (expect-equal/int flags (wasm-sym-binding-global)))
+                          (lambda () (expect-equal/int idx 1)))))]
+                    [_ (just (failure #"Missing f func symbol"))]))
+                (lambda ()
+                  (case main-relocs
+                    [(cons r1 (cons r2 (empty)))
+                     ((and-check
+                        (varargs list
+                          (lambda () (expect-func-reloc main-body r1 1 1))
+                          (lambda () (expect-func-reloc main-body r2 1 1)))))]
+                    [_ (just (failure #"Expected 2 relocs in main"))])))))]
+          [_ (just (failure #"Expected 2 functions"))])])]))
+
+;; 3. Binary mode call1 + linking
+(define (test-binary-mode-call1-and-link) : (Maybe FailedAssertion)
+  (match-define src
+    #"(module call1 (types) (define (main [x : int64]) : int64 (return (call f (call f x)))) (define (f [x : int64]) : int64 (return (* x (+ x 1)))))")
+  (case (compile-prim-binary->wasm-object (src->sbytes src))
+    [(left err) (just (failure err))]
+    [(right obj)
+     (case (roundtrip-obj obj)
+       [(left err) (just (failure err))]
+       [(right (wasm-object types imps funcs _ _ syms features))
+        (case (link-obj obj)
+          [(left err) (just (failure err))]
+          [(right linked-bytes)
+           (case (parse-wasm-sections linked-bytes)
+             [(left err) (just (failure err))]
+             [(right secs)
+              (match-define imp-sec
+                (case (find-wasm-section secs 2) [(just p) p] [(nothing) #""]))
+              (match-define func-sec
+                (case (find-wasm-section secs 3) [(just p) p] [(nothing) #""]))
+              (match-define exp-sec
+                (case (find-wasm-section secs 7) [(just p) p] [(nothing) #""]))
+              ((and-check
+                 (varargs list
+                   ;; 4 deduped types: args_sizes_get, proc_exit, _start, (i64)->(i64)
+                   (lambda () (expect-equal/int (length types) 4))
+                   (lambda () (expect-equal/int (length imps) 3))
+                   (lambda ()
+                     (expect-equal/boolean (has-memory-import? imps #"env" #"__linear_memory") #t))
+                   (lambda ()
+                     (expect-equal/boolean
+                       (has-func-import? imps #"wasi_snapshot_preview1" #"args_sizes_get") #t))
+                   (lambda ()
+                     (expect-equal/boolean
+                       (has-func-import? imps #"wasi_snapshot_preview1" #"proc_exit") #t))
+                   (lambda ()
+                     (expect-equal/boolean
+                       (has-func-import? imps #"wasi_snapshot_preview1" #"fd_write") #f))
+                   (lambda () (expect-equal/boolean (has-table-import? imps) #f))
+                   (lambda () (expect-equal/int (length funcs) 3))
+                   (lambda () (expect-equal/int (length syms) 5))
+                   (lambda () (expect-equal/int (length features) 0))
+                   (lambda ()
+                     (case (find-func-sym syms #"_start")
+                       [(just (wasm-func-symbol flags idx _))
+                        ((and-check
+                           (varargs list
+                             (lambda () (expect-equal/boolean (wasm-sym-exported? flags) #t))
+                             (lambda () (expect-equal/boolean (wasm-sym-no-strip? flags) #t))
+                             (lambda () (expect-equal/int idx 2)))))]
+                       [_ (just (failure #"Missing _start symbol"))]))
+                   (lambda ()
+                     (case (find-func-sym syms #"main")
+                       [(just (wasm-func-symbol _ idx _)) (expect-equal/int idx 3)]
+                       [_ (just (failure #"Missing main symbol"))]))
+                   (lambda ()
+                     (case (find-func-sym syms #"f")
+                       [(just (wasm-func-symbol _ idx _)) (expect-equal/int idx 4)]
+                       [_ (just (failure #"Missing f symbol"))]))
+                   ;; Linked Wasm checks: 2 imports, 3 defined funcs, 2 exports, no target_features
+                   (lambda ()
+                     (if (> (bytes-length imp-sec) 0)
+                         (expect-equal/int (u8->s64 (bytes-ref imp-sec 0)) 2)
+                         (just (failure #"Missing import section"))))
+                   (lambda ()
+                     (if (> (bytes-length func-sec) 0)
+                         (expect-equal/int (u8->s64 (bytes-ref func-sec 0)) 3)
+                         (just (failure #"Missing function section"))))
+                   (lambda ()
+                     (if (> (bytes-length exp-sec) 0)
+                         (expect-equal/int (u8->s64 (bytes-ref exp-sec 0)) 2)
+                         (just (failure #"Missing export section"))))
+                   (lambda () (expect-equal/boolean (bytes-contains? exp-sec #"_start") #t))
+                   (lambda () (expect-equal/boolean (bytes-contains? exp-sec #"memory") #t))
+                   (lambda ()
+                     (expect-equal/boolean (has-custom-section? secs #"target_features") #f)))))])])])]))
+
+;; 4. 0-arg and 7-arg arities + type deduplication
+(define (test-arities-and-type-dedup) : (Maybe FailedAssertion)
+  (match-define src
+    #"(module arities (types) (define (zero1) : int64 (return 1)) (define (zero2) : int64 (return 2)) (define (seven [a : int64] [b : int64] [c : int64] [d : int64] [e : int64] [f : int64] [g : int64]) : int64 (return (+ a (+ b (+ c (+ d (+ e (+ f g)))))))) (define (main [x : int64]) : int64 (return (+ (call zero1) (+ (call zero2) (call seven x x x x x x x))))))")
+  (case (compile-prim-binary->wasm-object (src->sbytes src))
+    [(left err) (just (failure err))]
+    [(right obj)
+     (case (roundtrip-obj obj)
+       [(left err) (just (failure err))]
+       [(right (wasm-object types _ funcs _ _ _ _))
+        (case (link-obj obj)
+          [(left err) (just (failure err))]
+          [(right _)
+           (match-define zero-ty (function-type (empty) (varargs list (i64))))
+           (match-define start-ty (function-type (empty) (empty)))
+           (match-define seven-ty
+             (function-type
+               (varargs list (i64) (i64) (i64) (i64) (i64) (i64) (i64))
+               (varargs list (i64))))
+           (case funcs
+             [(cons (wasm-object-function start-tidx _ _)
+                    (cons (wasm-object-function z1-tidx _ _)
+                          (cons (wasm-object-function z2-tidx _ _)
+                                (cons (wasm-object-function seven-tidx _ _)
+                                      (cons (wasm-object-function _ _ _) (empty))))))
+              ((and-check
+                 (varargs list
+                   ;; 6 types: args_sizes_get, proc_exit, ()->(), ()->(i64), (i64x7)->(i64), (i64)->(i64)
+                   (lambda () (expect-equal/int (length types) 6))
+                   (lambda () (expect-equal/int z1-tidx z2-tidx))
+                   (lambda () (expect-equal/boolean (= start-tidx z1-tidx) #f))
+                   (lambda ()
+                     (case (list-ref types start-tidx)
+                       [(just t) (expect-equal/boolean (type=? t start-ty) #t)]
+                       [(nothing) (just (failure #"Invalid start type index"))]))
+                   (lambda ()
+                     (case (list-ref types z1-tidx)
+                       [(just t) (expect-equal/boolean (type=? t zero-ty) #t)]
+                       [(nothing) (just (failure #"Invalid zero-arg type index"))]))
+                   (lambda ()
+                     (case (list-ref types seven-tidx)
+                       [(just t) (expect-equal/boolean (type=? t seven-ty) #t)]
+                       [(nothing) (just (failure #"Invalid 7-arg type index"))])))))]
+             [_ (just (failure #"Expected 5 functions"))])])])]))
+
+;; 5. Selective WASI imports in library mode (including recursive syscall scan)
+(define (test-selective-wasi-imports) : (Maybe FailedAssertion)
+  (match-define exit-src
+    #"(module exit_only (types) (define (f [x : int64]) : int64 (def a (syscall exit x)) (return a)))")
+  (match-define write-src
+    #"(module write_only (types) (define (f [p : (pointer (array int8))] [n : int64]) : int64 (return (syscall write 1 p n))))")
+  (match-define nested-src
+    #"(module nested_sc (types) (define (f [p : (pointer (array int8))] [n : int64]) : int64 (def a (syscall exit (syscall write 1 p n))) (return a)))")
+  (case (compile-prim-program->wasm-object (src->sbytes exit-src))
+    [(left err) (just (failure err))]
+    [(right exit-obj)
+     (case (compile-prim-program->wasm-object (src->sbytes write-src))
+       [(left err) (just (failure err))]
+       [(right write-obj)
+        (case (compile-prim-program->wasm-object (src->sbytes nested-src))
+          [(left err) (just (failure err))]
+          [(right nested-obj)
+           (match-define (wasm-object _ exit-imps _ _ _ exit-syms _) exit-obj)
+           (match-define (wasm-object _ write-imps _ _ _ write-syms _) write-obj)
+           (match-define (wasm-object _ nested-imps _ _ _ _ _) nested-obj)
+           ((and-check
+              (varargs list
+                ;; exit-only: env.__linear_memory + proc_exit
+                (lambda () (expect-equal/int (length exit-imps) 2))
+                (lambda ()
+                  (expect-equal/boolean
+                    (has-func-import? exit-imps #"wasi_snapshot_preview1" #"proc_exit") #t))
+                (lambda ()
+                  (expect-equal/boolean
+                    (has-func-import? exit-imps #"wasi_snapshot_preview1" #"args_sizes_get") #f))
+                (lambda ()
+                  (expect-equal/boolean
+                    (has-func-import? exit-imps #"wasi_snapshot_preview1" #"fd_write") #f))
+                (lambda ()
+                  (case (find-func-sym exit-syms #"proc_exit")
+                    [(just (wasm-func-symbol flags idx _))
+                     ((and-check
+                        (varargs list
+                          (lambda () (expect-equal/boolean (wasm-sym-undefined? flags) #t))
+                          (lambda () (expect-equal/int idx 0)))))]
+                    [_ (just (failure #"Missing proc_exit undefined sym"))]))
+                ;; write-only: env.__linear_memory + fd_write
+                (lambda () (expect-equal/int (length write-imps) 2))
+                (lambda ()
+                  (expect-equal/boolean
+                    (has-func-import? write-imps #"wasi_snapshot_preview1" #"fd_write") #t))
+                (lambda ()
+                  (expect-equal/boolean
+                    (has-func-import? write-imps #"wasi_snapshot_preview1" #"proc_exit") #f))
+                (lambda ()
+                  (expect-equal/boolean
+                    (has-func-import? write-imps #"wasi_snapshot_preview1" #"args_sizes_get") #f))
+                (lambda ()
+                  (case (find-func-sym write-syms #"fd_write")
+                    [(just (wasm-func-symbol flags idx _))
+                     ((and-check
+                        (varargs list
+                          (lambda () (expect-equal/boolean (wasm-sym-undefined? flags) #t))
+                          (lambda () (expect-equal/int idx 0)))))]
+                    [_ (just (failure #"Missing fd_write undefined sym"))]))
+                ;; nested: env.__linear_memory + proc_exit + fd_write (no args_sizes_get)
+                (lambda () (expect-equal/int (length nested-imps) 3))
+                (lambda ()
+                  (expect-equal/boolean
+                    (has-func-import? nested-imps #"wasi_snapshot_preview1" #"proc_exit") #t))
+                (lambda ()
+                  (expect-equal/boolean
+                    (has-func-import? nested-imps #"wasi_snapshot_preview1" #"fd_write") #t))
+                (lambda ()
+                  (expect-equal/boolean
+                    (has-func-import? nested-imps #"wasi_snapshot_preview1" #"args_sizes_get") #f))
+                (lambda ()
+                  (case (roundtrip-obj nested-obj)
+                    [(left err) (just (failure err))]
+                    [(right _) (nothing)])))))])])]))
+
+;; 6. int8 vs int64 memory ops and array-index
+(define (test-memory-widths-and-array-index) : (Maybe FailedAssertion)
+  (match-define src
+    #"(module mem_ops (types) (define (rw8 [p : (pointer (array int8))] [i : int64] [v : int8]) : int8 (ptr-set! (array-index int8 p i) v) (return (ptr-ref (array-index int8 p i)))) (define (rw64 [p : (pointer (array int64))] [i : int64] [v : int64]) : int64 (ptr-set! (array-index int64 p i) v) (return (ptr-ref (array-index int64 p i)))) (define (main [x : int64]) : int64 (return x)))")
+  (case (compile-prim-binary->wasm-object (src->sbytes src))
+    [(left err) (just (failure err))]
+    [(right obj)
+     (case (roundtrip-obj obj)
+       [(left err) (just (failure err))]
+       [(right (wasm-object _ _ funcs _ _ _ _))
+        (case (link-obj obj)
+          [(left err) (just (failure err))]
+          [(right _)
+           (case funcs
+             [(cons _ (cons (wasm-object-function _ body8 _) (cons (wasm-object-function _ body64 _) _)))
+              ((and-check
+                 (varargs list
+                   ;; rw8 uses i64.store8 align=0 offset=0 (0x3C 0x00 0x00) and i64.load8_u align=0 offset=0 (0x31 0x00 0x00)
+                   (lambda () (expect-equal/boolean (bytes-contains? body8 #"\x3C\x00\x00") #t))
+                   (lambda () (expect-equal/boolean (bytes-contains? body8 #"\x31\x00\x00") #t))
+                   ;; rw8 does NOT use 8-byte store/load (0x37 / 0x29)
+                   (lambda () (expect-equal/boolean (bytes-contains? body8 #"\x37\x00\x00") #f))
+                   (lambda () (expect-equal/boolean (bytes-contains? body8 #"\x29\x00\x00") #f))
+                   ;; rw64 uses i64.store align=0 offset=0 (0x37 0x00 0x00), i64.load align=0 offset=0 (0x29 0x00 0x00), and * 8 (0x42 0x08 0x7E)
+                   (lambda () (expect-equal/boolean (bytes-contains? body64 #"\x37\x00\x00") #t))
+                   (lambda () (expect-equal/boolean (bytes-contains? body64 #"\x29\x00\x00") #t))
+                   (lambda () (expect-equal/boolean (bytes-contains? body64 #"\x42\x08\x7E") #t)))))]
+             [_ (just (failure #"Expected at least 3 functions"))])])])]))
+
+;; 7. All 6 casts (truncate mask & 255, plus pointer type propagation)
+(define (test-casts) : (Maybe FailedAssertion)
+  (match-define src
+    #"(module casts (types) (define (trunc [x : int64]) : int64 (return (cast int8->int64 (cast int64->int8 x)))) (define (ptrs [addr : int64]) : int64 (def raw (cast int64->pointer addr)) (def p8 (cast (refine-pointer int8) raw)) (def b (ptr-ref p8)) (def raw2 (cast (unrefine-pointer int8) p8)) (def n (cast pointer->int64 raw2)) (return (+ n (cast int8->int64 b)))) (define (main [x : int64]) : int64 (return (call trunc x))))")
+  (case (compile-prim-binary->wasm-object (src->sbytes src))
+    [(left err) (just (failure err))]
+    [(right obj)
+     (case (roundtrip-obj obj)
+       [(left err) (just (failure err))]
+       [(right (wasm-object _ _ funcs _ _ _ _))
+        (case (link-obj obj)
+          [(left err) (just (failure err))]
+          [(right _)
+           (case funcs
+             [(cons _ (cons (wasm-object-function _ trunc-body _) (cons (wasm-object-function _ ptrs-body _) _)))
+              ((and-check
+                 (varargs list
+                   ;; i64.const 255 (0x42 0xFF 0x01) followed by i64.and (0x83)
+                   (lambda () (expect-equal/boolean (bytes-contains? trunc-body #"\x42\xFF\x01\x83") #t))
+                   ;; refine-pointer int8 -> ptr-ref emits load8_u_i64 (0x31 0x00 0x00)
+                   (lambda () (expect-equal/boolean (bytes-contains? ptrs-body #"\x31\x00\x00") #t)))))]
+             [_ (just (failure #"Expected at least 3 functions"))])])])]))
+
+;; 8. Control flow, trailing unreachable, while loop, and sibling branch shadowing
+(define (test-control-flow-and-lexical-scoping) : (Maybe FailedAssertion)
+  (match-define src
+    #"(module cf (types) (define (branch_ret [x : int64]) : int64 (if (< x 5) (then (return (+ x 1))) (else (return (+ x 2))))) (define (loop_fn [x : int64]) : int64 (def a 1) (def b 1) (while (> x 0) (def c (+ a b)) (set! b a) (set! a c) (set! x (- x 1))) (return b)) (define (shadow [cond : boolean] [addr : int64]) : int64 (if cond (then (def p (cast (refine-pointer int8) (cast int64->pointer addr))) (return (cast int8->int64 (ptr-ref p)))) (else (def p (cast (refine-pointer int64) (cast int64->pointer addr))) (return (ptr-ref p))))) (define (main [x : int64]) : int64 (return (+ (call branch_ret x) (call loop_fn x)))))")
+  (case (compile-prim-binary->wasm-object (src->sbytes src))
+    [(left err) (just (failure err))]
+    [(right obj)
+     (case (roundtrip-obj obj)
+       [(left err) (just (failure err))]
+       [(right (wasm-object _ _ funcs _ _ _ _))
+        (case (link-obj obj)
+          [(left err) (just (failure err))]
+          [(right _)
+           (case funcs
+             [(cons _ (cons (wasm-object-function _ br-body _)
+                            (cons _ (cons (wasm-object-function _ shadow-body _) _))))
+              (match-define br-len (bytes-length br-body))
+              ((and-check
+                 (varargs list
+                   ;; Trailing unreachable (0x00) + end (0x0B)
+                   (lambda () (expect-equal/bytes (subbytes br-body (- br-len 2) br-len) #"\x00\x0B"))
+                   ;; Sibling then/else declare `p` with int8 vs int64 -> both load8_u and load64 emitted
+                   (lambda () (expect-equal/boolean (bytes-contains? shadow-body #"\x31\x00\x00") #t))
+                   (lambda () (expect-equal/boolean (bytes-contains? shadow-body #"\x29\x00\x00") #t)))))]
+             [_ (just (failure #"Expected at least 4 functions"))])])])]))
+
+;; 9. Nested write-syscall, exit-syscall in exprs, dead code after return, negative literals, all BinOps
+(define (test-syscalls-negative-literals-and-all-binops) : (Maybe FailedAssertion)
+  (match-define src
+    #"(module nested_and_dead (types) (define (main [x : int64]) : int64 (def buf (cast (refine-pointer (array int8)) (cast int64->pointer 1024))) (def n (syscall write 1 buf (syscall write 1 buf x))) (if (= n 0) (then (def _dead (syscall exit 7)) (return 99)) (else (return n) (def after 42) (return after)))))")
+  (match-define int64-min (- 0 (logical-shift-left 1 63)))
+  (match-define all-binops-mod
+    (p:module
+      #"all_binops"
+      (void)
+      (varargs list
+        (function-definition
+          #"main"
+          (varargs list (tuple2 #"x" (int64-type)))
+          (int64-type)
+          (varargs list
+            (return
+              (bin-op-expr
+                (numeric-bin-op (add-op))
+                (bin-op-expr
+                  (numeric-bin-op (sub-op))
+                  (bin-op-expr
+                    (numeric-bin-op (mult-op))
+                    (bin-op-expr
+                      (numeric-bin-op (quotient-op))
+                      (var-expr #"x")
+                      (int-literal (- 0 42)))
+                    (bin-op-expr
+                      (numeric-bin-op (remainder-op))
+                      (var-expr #"x")
+                      (int-literal int64-min)))
+                  (bin-op-expr
+                    (numeric-bin-op (bitwise-and-op))
+                    (bin-op-expr
+                      (numeric-bin-op (bitwise-ior-op))
+                      (var-expr #"x")
+                      (int-literal 7))
+                    (bin-op-expr
+                      (numeric-bin-op (logical-shift-left-op))
+                      (bin-op-expr
+                        (numeric-bin-op (logical-shift-right-op))
+                        (var-expr #"x")
+                        (int-literal 1))
+                      (int-literal 2))))
+                (bin-op-expr
+                  (logical-bin-op (ior-op))
+                  (bin-op-expr
+                    (logical-bin-op (and-op))
+                    (bin-op-expr (comparison-bin-op (less-than-op)) (var-expr #"x") (int-literal 1))
+                    (bin-op-expr (comparison-bin-op (less-than-or-equal-op)) (var-expr #"x") (int-literal 2)))
+                  (bin-op-expr
+                    (logical-bin-op (and-op))
+                    (bin-op-expr
+                      (logical-bin-op (ior-op))
+                      (bin-op-expr (comparison-bin-op (equal-op)) (var-expr #"x") (int-literal 3))
+                      (bin-op-expr (comparison-bin-op (not-equal-op)) (var-expr #"x") (int-literal 4)))
+                    (bin-op-expr
+                      (logical-bin-op (and-op))
+                      (bin-op-expr (comparison-bin-op (greater-than-op)) (var-expr #"x") (int-literal 5))
+                      (bin-op-expr (comparison-bin-op (greater-than-or-equal-op)) (var-expr #"x") (int-literal 6))))))))))))
+  (case (compile-prim-binary->wasm-object (src->sbytes src))
+    [(left err) (just (failure err))]
+    [(right obj1)
+     (case (roundtrip-obj obj1)
+       [(left err) (just (failure err))]
+       [(right _)
+        (case (link-obj obj1)
+          [(left err) (just (failure err))]
+          [(right _)
+           (case (compile-prim-binary-module->wasm-object all-binops-mod)
+             [(left err) (just (failure err))]
+             [(right obj2)
+              (case (roundtrip-obj obj2)
+                [(left err) (just (failure err))]
+                [(right _)
+                 (case (link-obj obj2)
+                   [(left err) (just (failure err))]
+                   [(right _) (nothing)])])])])])]))
+
+;; 10. Binary mode 1-arg main with non-int64 return and non-first position
+(define (test-non-int64-non-first-main) : (Maybe FailedAssertion)
+  (match-define src
+    #"(module non_first_main (types) (define (helper [a : int64]) : int64 (return (+ a 1))) (define (main [x : int64]) : int8 (return (cast int64->int8 (call helper x)))))")
+  (case (compile-prim-binary->wasm-object (src->sbytes src))
+    [(left err) (just (failure err))]
+    [(right obj)
+     (case (roundtrip-obj obj)
+       [(left err) (just (failure err))]
+       [(right (wasm-object _ _ funcs _ _ syms _))
+        (case (link-obj obj)
+          [(left err) (just (failure err))]
+          [(right _)
+           (case funcs
+             [(cons (wasm-object-function _ start-body start-relocs) _)
+              (case start-relocs
+                [(cons r-asg (cons r-main (cons r-pe (empty))))
+                 ((and-check
+                    (varargs list
+                      ;; args_sizes_get = 0, proc_exit = 1, _start = 2, helper = 3, main = 4
+                      (lambda () (expect-func-reloc start-body r-asg 0 0))
+                      (lambda () (expect-func-reloc start-body r-main 4 4))
+                      (lambda () (expect-func-reloc start-body r-pe 1 1))
+                      (lambda ()
+                        (case (find-func-sym syms #"main")
+                          [(just (wasm-func-symbol _ idx _)) (expect-equal/int idx 4)]
+                          [_ (just (failure #"Missing main sym"))])))))]
+                [_ (just (failure #"Expected 3 relocs in _start"))])]
+             [_ (just (failure #"Expected _start function"))])])])]))
+
+;; 11. Binary mode validation errors
+(define (test-binary-validation-errors) : (Maybe FailedAssertion)
+  (match-define no-main #"(module no_main (types) (define (f [x : int64]) : int64 (return x)))")
+  (match-define zero-main #"(module zero_main (types) (define (main) : int64 (return 0)))")
+  (match-define two-main #"(module two_main (types) (define (main [x : int64] [y : int64]) : int64 (return (+ x y))))")
+  (match-define user-start #"(module user_start (types) (define (_start [x : int64]) : int64 (return x)) (define (main [x : int64]) : int64 (return x)))")
+  ((and-check
+     (varargs list
+       (lambda () (expect-left (compile-prim-binary->wasm-object (src->sbytes no-main)) #"main"))
+       (lambda () (expect-left (compile-prim-binary->wasm-object (src->sbytes zero-main)) #"1 argument"))
+       (lambda () (expect-left (compile-prim-binary->wasm-object (src->sbytes two-main)) #"1 argument"))
+       (lambda () (expect-left (compile-prim-binary->wasm-object (src->sbytes user-start)) #"_start"))))))
+
+;; 12. Defensive AST validation errors (directly bypassing type-checker)
+(define (test-defensive-ast-errors) : (Maybe FailedAssertion)
+  (match-define dup-fn
+    (p:module #"m" (void)
+      (varargs list
+        (function-definition #"f" (empty) (int64-type) (varargs list (return (int-literal 1))))
+        (function-definition #"f" (empty) (int64-type) (varargs list (return (int-literal 2)))))))
+  (match-define dup-param
+    (p:module #"m" (void)
+      (varargs list
+        (function-definition #"f"
+          (varargs list (tuple2 #"x" (int64-type)) (tuple2 #"x" (int64-type)))
+          (int64-type)
+          (varargs list (return (var-expr #"x")))))))
+  (match-define unknown-callee
+    (p:module #"m" (void)
+      (varargs list
+        (function-definition #"f" (empty) (int64-type)
+          (varargs list (return (call-expr #"missing" (empty))))))))
+  (match-define unbound-var
+    (p:module #"m" (void)
+      (varargs list
+        (function-definition #"f" (empty) (int64-type)
+          (varargs list (return (var-expr #"nope")))))))
+  (match-define unbound-assign
+    (p:module #"m" (void)
+      (varargs list
+        (function-definition #"f" (empty) (int64-type)
+          (varargs list (assignment #"nope" (int-literal 1)) (return (int-literal 0)))))))
+  (match-define bad-exit-args
+    (p:module #"m" (void)
+      (varargs list
+        (function-definition #"f" (empty) (int64-type)
+          (varargs list (return (syscall-expr (exit-syscall) (empty))))))))
+  (match-define bad-write-args
+    (p:module #"m" (void)
+      (varargs list
+        (function-definition #"f" (empty) (int64-type)
+          (varargs list
+            (return (syscall-expr (write-syscall) (varargs list (int-literal 1) (int-literal 2)))))))))
+  (match-define bad-deref
+    (p:module #"m" (void)
+      (varargs list
+        (function-definition #"f"
+          (varargs list (tuple2 #"p" (pointer-type (array-type (value-type (int8-type))))))
+          (int64-type)
+          (varargs list (return (pointer-ref-expr (var-expr #"p"))))))))
+  (match-define bad-arity-call
+    (p:module #"m" (void)
+      (varargs list
+        (function-definition #"g" (varargs list (tuple2 #"x" (int64-type))) (int64-type)
+          (varargs list (return (var-expr #"x"))))
+        (function-definition #"f" (empty) (int64-type)
+          (varargs list (return (call-expr #"g" (empty))))))))
+  (match-define bad-ptr-set
+    (p:module #"m" (void)
+      (varargs list
+        (function-definition #"f"
+          (varargs list (tuple2 #"p" (pointer-type (array-type (value-type (int8-type))))))
+          (int64-type)
+          (varargs list
+            (pointer-assignment (var-expr #"p") (int-literal 0))
+            (return (int-literal 0)))))))
+  (match-define bad-array-index
+    (p:module #"m" (void)
+      (varargs list
+        (function-definition #"f"
+          (varargs list (tuple2 #"p" (pointer-type (array-type (array-type (value-type (int8-type)))))))
+          (int64-type)
+          (varargs list
+            (return (array-index-expr (array-type (value-type (int8-type))) (var-expr #"p") (int-literal 0))))))))
+  ((and-check
+     (varargs list
+       (lambda () (expect-left (compile-prim-module->wasm-object dup-fn) #"Duplicate function"))
+       (lambda () (expect-left (compile-prim-module->wasm-object dup-param) #"Duplicate parameter"))
+       (lambda () (expect-left (compile-prim-module->wasm-object unknown-callee) #"Unknown function"))
+       (lambda () (expect-left (compile-prim-module->wasm-object bad-arity-call) #"Wrong number of arguments"))
+       (lambda () (expect-left (compile-prim-module->wasm-object unbound-var) #"Unbound variable"))
+       (lambda () (expect-left (compile-prim-module->wasm-object unbound-assign) #"Unbound variable"))
+       (lambda () (expect-left (compile-prim-module->wasm-object bad-exit-args) #"exit syscall"))
+       (lambda () (expect-left (compile-prim-module->wasm-object bad-write-args) #"write syscall"))
+       (lambda () (expect-left (compile-prim-module->wasm-object bad-deref) #"non-value pointer"))
+       (lambda () (expect-left (compile-prim-module->wasm-object bad-ptr-set) #"non-value pointer"))
+       (lambda () (expect-left (compile-prim-module->wasm-object bad-array-index) #"fixed size"))))))
+
+;; 13. Duplicate parameter/variable/shadowing type-checker rejection (BUG-1)
+(define (test-duplicate-bindings-errors) : (Maybe FailedAssertion)
+  (match-define dup-param
+    #"(module dp (types) (define (f [x : int64] [x : int64]) : int64 (return x)) (define (main [a : int64]) : int64 (return a)))")
+  (match-define redecl-param
+    #"(module rp (types) (define (main [a : int64]) : int64 (def a 1) (return a)))")
+  (match-define dup-local
+    #"(module dl (types) (define (main [a : int64]) : int64 (def x 1) (def x 2) (return (+ a x))))")
+  (match-define shadow-if
+    #"(module si (types) (define (main [a : int64]) : int64 (def x 1) (if (= a 1) (then (def x 2) (return x)) (else (return x)))))")
+  (match-define shadow-while
+    #"(module sw (types) (define (main [a : int64]) : int64 (def x 1) (while (= a 0) (def x 2)) (return x)))")
+  ((and-check
+     (varargs list
+       (lambda ()
+         (expect-left (compile-prim-program->wasm-object (src->sbytes dup-param)) #"Duplicate parameter name"))
+       (lambda ()
+         (expect-left (compile-prim-binary->wasm-object (src->sbytes dup-param)) #"Duplicate parameter name"))
+       (lambda ()
+         (expect-left (compile-prim-binary->wasm-object (src->sbytes redecl-param)) #"Duplicate variable name"))
+       (lambda ()
+         (expect-left (compile-prim-binary->wasm-object (src->sbytes dup-local)) #"Duplicate variable name"))
+       (lambda ()
+         (expect-left (compile-prim-binary->wasm-object (src->sbytes shadow-if)) #"Duplicate variable name"))
+       (lambda ()
+         (expect-left (compile-prim-binary->wasm-object (src->sbytes shadow-while)) #"Duplicate variable name"))))))
+
+;; 14. Binary mode main parameter & return type validation vs unrestricted library mode (BUG-4)
+(define (test-main-signature-validation) : (Maybe FailedAssertion)
+  (match-define bad-param-bool
+    #"(module bp1 (types) (define (main [x : boolean]) : int64 (if x (then (return 1)) (else (return 0)))))")
+  (match-define bad-param-i8
+    #"(module bp2 (types) (define (main [x : int8]) : int64 (return (cast int8->int64 x))))")
+  (match-define bad-param-ptr
+    #"(module bp3 (types) (define (main [x : (pointer int64)]) : int64 (return (ptr-ref x))))")
+  (match-define bad-param-uptr
+    #"(module bp4 (types) (define (main [x : undetermined-pointer]) : int64 (return (cast pointer->int64 x))))")
+  (match-define bad-ret-ptr
+    #"(module br1 (types) (define (main [x : int64]) : (pointer int64) (return (cast (refine-pointer int64) (cast int64->pointer x)))))")
+  (match-define bad-ret-bool
+    #"(module br2 (types) (define (main [x : int64]) : boolean (return (= x 0))))")
+  ((and-check
+     (varargs list
+       (lambda ()
+         (expect-left
+           (compile-prim-binary->wasm-object (src->sbytes bad-param-bool))
+           #"argument must have type int64"))
+       (lambda ()
+         (expect-left
+           (compile-prim-binary->wasm-object (src->sbytes bad-param-i8))
+           #"argument must have type int64"))
+       (lambda ()
+         (expect-left
+           (compile-prim-binary->wasm-object (src->sbytes bad-param-ptr))
+           #"argument must have type int64"))
+       (lambda ()
+         (expect-left
+           (compile-prim-binary->wasm-object (src->sbytes bad-param-uptr))
+           #"argument must have type int64"))
+       (lambda ()
+         (expect-left
+           (compile-prim-binary->wasm-object (src->sbytes bad-ret-ptr))
+           #"must return int64 or int8"))
+       (lambda ()
+         (expect-left
+           (compile-prim-binary->wasm-object (src->sbytes bad-ret-bool))
+           #"must return int64 or int8"))
+       ;; Library mode remains unrestricted on `main`
+       (lambda ()
+         (case (compile-prim-program->wasm-object (src->sbytes bad-param-bool))
+           [(left err) (just (failure err))]
+           [(right _) (nothing)]))
+       (lambda ()
+         (case (compile-prim-program->wasm-object (src->sbytes bad-ret-ptr))
+           [(left err) (just (failure err))]
+           [(right _) (nothing)]))))))
+
+;; 15. Multi-prim-library linking: duplicate-symbol rejection & fd_write WASI import deduplication
+(define (make-multi-lib-caller-stub) : WasmObject
+  (match-define types
+    (varargs list
+      (function-type (empty) (empty))
+      (function-type (varargs list (i32)) (empty))
+      (function-type (varargs list (i64)) (varargs list (i64)))))
+  (match-define imports
+    (varargs list
+      (import #"env" #"__linear_memory" (memory-import (limits-min 1)))
+      (import #"wasi_snapshot_preview1" #"proc_exit" (function-import 1))
+      (import #"env" #"emit_a" (function-import 2))
+      (import #"env" #"emit_b" (function-import 2))))
+  (match-define (tuple2 body relocs)
+    (encode-function-body/relocs
+      (empty)
+      (varargs list
+        (const-i64-inst 1024)
+        (reloc-call-inst 1 1)
+        (const-i64-inst 1024)
+        (reloc-call-inst 2 2)
+        (add-i64-inst)
+        (wrap-i64-i32-inst)
+        (reloc-call-inst 0 0)
+        (unreachable-inst))))
+  (match-define start-flags (bitwise-ior (wasm-sym-exported) (wasm-sym-no-strip)))
+  (match-define syms
+    (varargs list
+      (wasm-func-symbol (wasm-sym-undefined) 0 #"proc_exit")
+      (wasm-func-symbol (wasm-sym-undefined) 1 #"emit_a")
+      (wasm-func-symbol (wasm-sym-undefined) 2 #"emit_b")
+      (wasm-func-symbol start-flags 3 #"_start")))
+  (wasm-object
+    types
+    imports
+    (varargs list (wasm-object-function 0 body relocs))
+    (empty)
+    (empty)
+    syms
+    (empty)))
+
+(define (test-multi-prim-library-linking) : (Maybe FailedAssertion)
+  (match-define dup-a #"(module dup_a (types) (define (shared_fn [x : int64]) : int64 (return x)))")
+  (match-define dup-b #"(module dup_b (types) (define (shared_fn [x : int64]) : int64 (return (+ x 1))))")
+  (match-define lib-a
+    #"(module lib_a (types) (define (emit_a [addr : int64]) : int64 (def buf (cast (refine-pointer (array int8)) (cast int64->pointer addr))) (return (syscall write 1 buf 1))))")
+  (match-define lib-b
+    #"(module lib_b (types) (define (emit_b [addr : int64]) : int64 (def buf (cast (refine-pointer (array int8)) (cast int64->pointer addr))) (return (syscall write 1 buf 1))))")
+  (case (compile-prim-program->wasm-object (src->sbytes dup-a))
+    [(left err) (just (failure err))]
+    [(right obj-da)
+     (case (compile-prim-program->wasm-object (src->sbytes dup-b))
+       [(left err) (just (failure err))]
+       [(right obj-db)
+        (case (compile-prim-program->wasm-object (src->sbytes lib-a))
+          [(left err) (just (failure err))]
+          [(right obj-la)
+           (case (compile-prim-program->wasm-object (src->sbytes lib-b))
+             [(left err) (just (failure err))]
+             [(right obj-lb)
+              ((and-check
+                 (varargs list
+                   ;; Linking two prim_libraries defining the same symbol fails cleanly
+                   (lambda ()
+                     (case (link-wasm-objects (varargs list obj-da obj-db))
+                       [(right _) (just (failure #"Expected duplicate symbol error"))]
+                       [(left err)
+                        (if (bytes-contains? err #"Duplicate symbol definition")
+                            (nothing)
+                            (just (failure err)))]))
+                   ;; Linking two prim_libraries both importing fd_write deduplicates fd_write
+                   (lambda ()
+                     (case (link-wasm-objects
+                             (varargs list (make-multi-lib-caller-stub) obj-la obj-lb))
+                       [(left err) (just (failure err))]
+                       [(right linked-bs)
+                        (case (parse-wasm-sections linked-bs)
+                          [(left err) (just (failure err))]
+                          [(right secs)
+                           (match-define imp-sec
+                             (case (find-wasm-section secs 2) [(just p) p] [(nothing) #""]))
+                           ((and-check
+                              (varargs list
+                                ;; Exactly 2 imports: proc_exit + deduplicated fd_write
+                                (lambda ()
+                                  (if (> (bytes-length imp-sec) 0)
+                                      (expect-equal/int (u8->s64 (bytes-ref imp-sec 0)) 2)
+                                      (just (failure #"Missing import section"))))
+                                (lambda ()
+                                  (expect-equal/boolean (bytes-contains? imp-sec #"proc_exit") #t))
+                                (lambda ()
+                                  (expect-equal/boolean (bytes-contains? imp-sec #"fd_write") #t)))))])])))))])])])]))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (yunit/main stderr
+    (varargs list
+      (test-case #"empty library module" test-empty-library-module)
+      (test-case #"library mode call1" test-library-mode-call1)
+      (test-case #"binary mode call1 and linking" test-binary-mode-call1-and-link)
+      (test-case #"0-arg and 7-arg arities with type dedup" test-arities-and-type-dedup)
+      (test-case #"selective WASI imports in library mode" test-selective-wasi-imports)
+      (test-case #"int8 vs int64 memory widths and array-index" test-memory-widths-and-array-index)
+      (test-case #"all 6 casts and pointer propagation" test-casts)
+      (test-case #"control flow, trailing unreachable, and sibling shadowing"
+        test-control-flow-and-lexical-scoping)
+      (test-case #"nested write-syscall, negative literals, dead code, all binops"
+        test-syscalls-negative-literals-and-all-binops)
+      (test-case #"non-int64 non-first main in binary mode" test-non-int64-non-first-main)
+      (test-case #"binary mode validation errors" test-binary-validation-errors)
+      (test-case #"defensive AST validation errors" test-defensive-ast-errors)
+      (test-case #"duplicate parameter, local, and shadowing errors" test-duplicate-bindings-errors)
+      (test-case #"binary main signature validation vs library mode" test-main-signature-validation)
+      (test-case #"multi-prim-library duplicate rejection and fd_write dedup"
+        test-multi-prim-library-linking))))

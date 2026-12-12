@@ -7,7 +7,6 @@ package(
 prim_library(
     name = "call1_lib",
     srcs = ["call1.prim"],
-    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 prim_binary(
@@ -15,7 +14,6 @@ prim_binary(
     srcs = [
         "call1.prim",
     ],
-    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 binary_test(
@@ -29,7 +27,6 @@ binary_test(
 prim_binary(
     name = "call2",
     srcs = ["call2.prim"],
-    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 binary_test(
@@ -43,7 +40,6 @@ binary_test(
 prim_binary(
     name = "call3",
     srcs = ["call3.prim"],
-    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 binary_test(
@@ -57,7 +53,6 @@ binary_test(
 prim_binary(
     name = "cast1",
     srcs = ["cast1.prim"],
-    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 binary_test(
@@ -70,7 +65,6 @@ binary_test(
 prim_binary(
     name = "exit",
     srcs = ["exit.prim"],
-    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 binary_test(
@@ -83,7 +77,6 @@ binary_test(
 prim_binary(
     name = "factorial",
     srcs = ["factorial.prim"],
-    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 binary_test(
@@ -101,7 +94,6 @@ binary_test(
 prim_binary(
     name = "spill",
     srcs = ["spill.prim"],
-    target_compatible_with = ["@platforms//cpu:x86_64"],
 )
 
 binary_test(

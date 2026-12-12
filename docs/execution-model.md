@@ -160,6 +160,7 @@ Register usage is defined in [`lower-x86-64.yaspl`](../libraries/prim-language/l
   - Direct calls (`call-function-expr`) pass `0` for `clos_ptr` and emit `call` or `return_call`.
   - Indirect calls (`call-closure-expr`) pass `clos_ptr`, load `table_idx` from `[clos_ptr + 8]`, and emit `call_indirect` or `return_call_indirect`. The indirect function table starts at index `1` so slot `0` remains a null sentinel (`unreachable` / trap on invalid indirect call). (Emitted modules require the **WebAssembly Tail Calls** proposal.)
   - Functions with free variables load `[clos_ptr + 16 + 8*i]` into Wasm locals in their entry sequence.
+- **`prim-language` calling convention** ([`prim-to-wasm.yaspl`](../libraries/prim-language/prim-to-wasm.yaspl)): Lowers structured `prim-language` directly to relocatable `WasmObject` `.o` files using a plain direct-call ABI `(param i64 x N) -> (result i64)` with raw unmangled function symbols, no `clos_ptr`, no `__indirect_function_table`, and no tail-call instructions.
 
 ---
 
@@ -203,6 +204,7 @@ Register usage is defined in [`lower-x86-64.yaspl`](../libraries/prim-language/l
 1. **Per-object compilation & linking pipeline:**
    - Each module is compiled by `library-compiler` ([`intermediate-to-wasm.yaspl`](../libraries/yaspl/intermediate-to-wasm.yaspl)) into a standalone relocatable WebAssembly `.o` file using standard `linking` v2 metadata and `reloc.CODE` / `reloc.DATA` sections ([`web-assembly-object.yaspl`](../libraries/formats/web-assembly-object.yaspl)).
    - `main-stub` emits a relocatable runtime `.o` object containing `_start`, the WASI Preview 1 imports, runtime helpers (`alloc`, `bytes_eq`, `cstr_len`, `init_preopens`, `panic`), mutable preopen globals (`__yaspl_cwd_preopen_fd`, `__yaspl_root_preopen_fd`, initialized to `-2`), and the call into `main(args_bytes, 0, 1, 2, main_closure_addr)`.
+   - `prim_library` and `prim_binary` ([`prim-to-wasm.yaspl`](../libraries/prim-language/prim-to-wasm.yaspl)) compile directly from structured `prim-language` into Linking v2 relocatable `.o` files (bypassing `register-language`). Standalone `prim_binary` modules synthesize a minimal exported `_start : () -> ()` calling WASI `args_sizes_get(0, 4)`, `main(argc)`, and `proc_exit`, and lower `exit-syscall` / `write-syscall` directly to `proc_exit` / `fd_write` via the `[0 .. 19]` scratch region (passing raw linear-memory addresses to `fd_write`, with no `+16` `Bytes` header). In [`prim-language.bzl`](../libraries/prim-language/prim-language.bzl), `prim_binary` links `.o` to `.wasm` (exposed via `--output_groups=wasm`) and emits a Node.js wrapper invoking [`wasi-runner.mjs`](../libraries/yaspl/wasi-runner.mjs) so `binary_test` executes it directly.
    - `linker` ([`wasm-linker.yaspl`](../libraries/yaspl/wasm-linker.yaspl)) performs relocation-driven symbol resolution and unreachable section/function/global/type GC across `.o` files (stripping unused filesystem WASI imports and preopen globals from non-filesystem binaries), assigns deduplicated types and indirect call table slots (starting at index `1`, reserving slot `0` as a null sentinel), lays out data segments from offset `1024`, defines `__heap_base`, and emits the final `.wasm` binary.
 2. **Linear memory map:**
    ```text
@@ -242,6 +244,7 @@ Register usage is defined in [`lower-x86-64.yaspl`](../libraries/prim-language/l
 | **`panic`** | Sets `%rbp`, points `%rdi` at byte payload (`+16`), executes `ud2` (no stderr output) | Writes message to fd `2` (`stderr`) via `fd_write`, then traps (`unreachable`) | Raises `error-sentinal` caught by `exit-parameter` (exit code `255`) |
 | **`try-read-bytes`** | Returns negated Linux/macOS POSIX errno | Returns negated WASI Preview 1 errno | Unsupported in bootstrap subset |
 | **Filesystem paths** | Expects NUL-terminated `Bytes` passed directly to syscalls | Computes length up to NUL via `__yaspl_cstr_len` (traps if empty); lazily initializes `"."` and `"/"` WASI preopens via `__yaspl_init_preopens` (traps if missing) and passes `O_CREAT | O_EXCL` for output files | Strips trailing NUL byte before passing to Racket path I/O |
+| **`prim-language` `(pointer int8)` loads/stores** | Hardcodes 8-byte loads/stores ([`prim-to-register.yaspl`](../libraries/prim-language/prim-to-register.yaspl)) | 1-byte `i64.load8_u`/`i64.store8`, packed-safe `align=0` ([`prim-to-wasm.yaspl`](../libraries/prim-language/prim-to-wasm.yaspl)) | N/A |
 
 ### Byte Literal Escapes (`.yaspl` Syntax)
 
@@ -274,5 +277,6 @@ Other C/Racket escapes such as `\0` or `\t` are rejected by the lexer — write 
 | [`libraries/yaspl/x86-64-runtime.yaspl`](../libraries/yaspl/x86-64-runtime.yaspl), [`runtime/initialize-heap.core`](../libraries/yaspl/runtime/initialize-heap.core), [`runtime/variant-descriptor.prim`](../libraries/yaspl/runtime/variant-descriptor.prim) | `_start`/`start`, `yprim_heap_allocate`, syscalls, descriptor reflection |
 | [`libraries/yaspl/intermediate-to-wasm.yaspl`](../libraries/yaspl/intermediate-to-wasm.yaspl), [`libraries/yaspl/wasm-runtime.yaspl`](../libraries/yaspl/wasm-runtime.yaspl) | Per-module relocatable Wasm lowering, linear memory map, bump allocator, WASI Preview 1 runtime |
 | [`libraries/formats/web-assembly-object.yaspl`](../libraries/formats/web-assembly-object.yaspl), [`libraries/yaspl/wasm-linker.yaspl`](../libraries/yaspl/wasm-linker.yaspl) | Relocatable Wasm `.o` serialization (`linking` v2 / `reloc.*`) and static Wasm linker |
+| [`libraries/prim-language/prim-to-wasm.yaspl`](../libraries/prim-language/prim-to-wasm.yaspl) | Direct structured-AST → relocatable Wasm `.o` lowering for `prim-language` (plain ABI, WASI syscalls, standalone `_start`) |
 | [`libraries/sexp-lexer.yaspl`](../libraries/sexp-lexer.yaspl), [`libraries/byte-escapes.yaspl`](../libraries/byte-escapes.yaspl) | Byte literal escape syntax and parsing |
 | [`bootstrap/README.md`](../bootstrap/README.md) | Racket bootstrapper architecture, invariants, and subset differences |

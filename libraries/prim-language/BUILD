@@ -6,7 +6,7 @@ load(
     "yaspl_library",
     "yaspl_test",
 )
-load(":prim-language.bzl", "prim_language_toolchain")
+load(":prim-language.bzl", "prim_language_toolchain", "prim_language_wasm_toolchain")
 
 package(
     default_visibility = ["//visibility:public"],
@@ -25,6 +25,7 @@ yaspl_binary(
         "//libraries/data:either",
         "//libraries/data:list",
         "//libraries/data:maybe",
+        "//libraries/formats:web-assembly-object",
         "//libraries/yaspl:x86-64-assembly",
     ],
 )
@@ -41,6 +42,7 @@ yaspl_bootstrap_binary(
         "//libraries/data:either",
         "//libraries/data:list",
         "//libraries/data:maybe",
+        "//libraries/formats:web-assembly-object",
         "//libraries/yaspl:x86-64-assembly",
     ],
 )
@@ -242,6 +244,7 @@ yaspl_bootstrap_library(
         ":prim-language-parser",
         ":prim-language-type-checker",
         ":prim-to-register",
+        ":prim-to-wasm",
         ":register-language-compiler",
         ":simplify-register-language",
         "//libraries:sexp-parser",
@@ -253,6 +256,7 @@ yaspl_bootstrap_library(
         "//libraries/data:maybe",
         "//libraries/data:source-location",
         "//libraries/data:tuples",
+        "//libraries/formats:web-assembly-object",
         "//libraries/yaspl:x86-64-assembly",
     ],
 )
@@ -364,6 +368,50 @@ yaspl_bootstrap_library(
         "//libraries/data:tuples",
         "//libraries/yaspl:math-operations",
         "//libraries/yaspl:var",
+    ],
+)
+
+yaspl_bootstrap_library(
+    name = "prim-to-wasm",
+    srcs = ["prim-to-wasm.yaspl"],
+    deps = [
+        ":prim-language",
+        ":syscalls",
+        "//libraries/data:bytes",
+        "//libraries/data:dict",
+        "//libraries/data:either",
+        "//libraries/data:join-list",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:tuples",
+        "//libraries/formats:web-assembly",
+        "//libraries/formats:web-assembly-object",
+        "//libraries/yaspl:math-operations",
+    ],
+)
+
+yaspl_test(
+    name = "prim-to-wasm-test",
+    size = "small",
+    srcs = ["prim-to-wasm-test.yaspl"],
+    deps = [
+        ":prim-language",
+        ":prim-language-compiler_lib",
+        ":prim-to-wasm",
+        ":syscalls",
+        "//libraries:yunit",
+        "//libraries/data:bytes",
+        "//libraries/data:either",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:source-location",
+        "//libraries/data:tuples",
+        "//libraries/formats:web-assembly",
+        "//libraries/formats:web-assembly-object",
+        "//libraries/yaspl:math-operations",
+        "//libraries/yaspl:wasm-linker",
     ],
 )
 
@@ -545,6 +593,20 @@ toolchain(
         "@platforms//cpu:x86_64",
     ],
     toolchain = ":linux_prim_language_toolchain_impl",
+    toolchain_type = ":prim_language_toolchain",
+)
+
+prim_language_wasm_toolchain(
+    name = "wasm_prim_language_toolchain_impl",
+)
+
+toolchain(
+    name = "wasm_prim_language_toolchain",
+    target_compatible_with = [
+        "@platforms//os:wasi",
+        "@platforms//cpu:wasm32",
+    ],
+    toolchain = ":wasm_prim_language_toolchain_impl",
     toolchain_type = ":prim_language_toolchain",
 )
 
