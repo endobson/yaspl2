@@ -1,0 +1,559 @@
+#:module (core_language examples runtime_test)
+
+#:import_module (prim)
+#:import_module (core_language examples runtime_test_dep)
+#:import_module (core_language examples runtime_test_helper)
+
+#:declare_external yprim_bytes_variant_descriptor U64*
+#:declare_external yprim_trivial_closure_variant_descriptor U64*
+
+#:export_value weighted_sum8
+#:export_value call_yaspl_helpers
+#:export_value call_capturing_cb
+#:export_value get_double_fn
+#:export_value global_fn_slot_test
+#:export_value cross_module_pair_cb
+#:export_value call_returned_closure
+#:export_value record_step
+#:export_value run_nested_callee_order
+#:export_value trace_code
+#:export_value init_and_run_packed_cbs
+#:export_value is_even
+#:export_value is_odd
+#:export_value call_colliding_peers
+#:export_value check_packed_struct_layout
+#:export_value check_narrow_store_non_clobber
+#:export_value load_high_u8
+#:export_value load_high_u16
+#:export_value load_high_u32
+#:export_value load_signed_s8
+#:export_value load_signed_s16
+#:export_value load_signed_s32
+#:export_value check_empty_struct_layout
+#:export_value sum_linked_nodes
+#:export_value check_double_ptr_and_struct_array
+#:export_value get_empty_bytes
+#:export_value get_nul_bytes
+#:export_value get_escaped_bytes
+#:export_value check_alignments
+#:export_value check_external_descriptors
+#:export_value check_wraparound_and_eager_logic
+#:export_value check_highbit_u64_wasm
+#:export_value check_64bit_truthiness
+#:export_value nested_shadow_loops
+#:export_value dead_code_after_return
+#:export_value empty_then_nonempty_else
+#:export_value sibling_branch_shadow
+
+#:define_struct Packed {
+  U8 a;
+  U16 b;
+  U32 c;
+  U64 d;
+}
+
+#:define_struct EmptyStruct {
+}
+
+#:define_struct WithEmpty {
+  U8 before;
+  EmptyStruct empty_field;
+  U8 after;
+}
+
+#:define_struct Node {
+  U64 val;
+  Node* next;
+}
+
+#:define_struct SlotPair {
+  U32 left;
+  U32 right;
+}
+
+#:define_global (U64 -> U64) g_fn_slot
+#:define_global Pair g_pair
+#:define_global PackedCb[2] g_cbs
+#:define_global U64[8] g_trace
+#:define_global U64 g_trace_len
+#:define_global Packed g_packed
+#:define_global U8[8] g_sentinel_buf
+#:define_global U8 g_u8_cell
+#:define_global U16 g_u16_cell
+#:define_global U32 g_u32_cell
+#:define_global S8 g_s8_cell
+#:define_global S16 g_s16_cell
+#:define_global S32 g_s32_cell
+#:define_global WithEmpty g_with_empty
+#:define_global Node[3] g_nodes
+#:define_global U64 g_target
+#:define_global U64* g_ptr_to_target
+#:define_global SlotPair[4] g_pair_arr
+#:define_global U8 g_pad1
+#:define_global U64 g_default_aligned
+#:define_global #:alignment_bits 0 U8 g_align0
+#:define_global #:alignment_bits 4 U8[17] g_align16
+#:define_global U8 g_pad2
+#:define_global #:alignment_bits 8 U8[33] g_align256
+#:define_global #:alignment_bits 12 U8[64] g_align4096
+#:define_global U8[0] g_zero_arr
+#:define_global U64 g_eager_count
+
+#:define_function
+U64 weighted_sum8(U64 a, U64 b, U64 c, U64 d, U64 e, U64 f, U64 g, U64 h) {
+  U64 p1 := (a * 1) + (b * 2);
+  U64 p2 := (c * 3) + (d * 4);
+  U64 p3 := (e * 5) + (f * 6);
+  U64 p4 := (g * 7) + (h * 8);
+  return (p1 + p2) + (p3 + p4);
+}
+
+#:define_function
+U64 call_yaspl_helpers(U64 x, U64 y, U64 z) {
+  return (yaspl_add_offset(x)) + (yaspl_combine3(x, y, z));
+}
+
+#:define_function
+U64 call_capturing_cb((U64 -> U64) cb, U64 a, U64 b) {
+  return (cb(a)) + (cb(b));
+}
+
+#:define_function
+U64 internal_double(U64 x) {
+  return x * 2;
+}
+
+#:define_function
+(U64 -> U64) get_double_fn() {
+  return internal_double;
+}
+
+#:define_function
+U64 helper_plus3(U64 x) {
+  return x + 3;
+}
+
+#:define_function
+U64 helper_times5(U64 x) {
+  return x * 5;
+}
+
+#:define_function
+U64 global_fn_slot_test(U64 x) {
+  *g_fn_slot <- helper_plus3;
+  U64 r1 := (*g_fn_slot)(x);
+  *g_fn_slot <- helper_times5;
+  return (*g_fn_slot)(r1);
+}
+
+#:define_function
+U64 cross_module_pair_cb(U64 a, U64 b, (U64 -> U64) cb) {
+  *g_pair->&first <- a;
+  *g_pair->&second <- b;
+  return pair_apply(g_pair, cb);
+}
+
+#:define_function
+U64 call_returned_closure((U64 -> (U64 -> U64)) maker, U64 seed, U64 arg) {
+  (U64 -> U64) fn := maker(seed);
+  return fn(arg);
+}
+
+#:define_function
+U64 record_step(U64 tag) {
+  U64 idx := *g_trace_len;
+  *g_trace->&[idx] <- tag;
+  *g_trace_len <- idx + 1;
+  return tag;
+}
+
+#:define_function
+U64 run_nested_callee_order((U64 -> (U64, U64 -> U64)) get_cb) {
+  *g_trace_len <- 0;
+  return (get_cb(record_step(1)))(record_step(2), record_step(3));
+}
+
+#:define_function
+U64 trace_code() {
+  return (((g_trace->[0]) * 1000) + ((g_trace->[1]) * 100)) + (((g_trace->[2]) * 10) + (g_trace->[3]));
+}
+
+#:define_function
+U64 init_and_run_packed_cbs(
+    (U64, S8, S16, S32 -> U64) cb0,
+    (U64, S8, S16, S32 -> U64) cb1,
+    Boolean check_neg) {
+  PackedCb* s0 := g_cbs->&[0];
+  *s0->&pad0 <- as<U8>(#x5A);
+  *s0->&v8 <- as<S8>(12);
+  *s0->&v16 <- as<S16>(345);
+  *s0->&v32 <- as<S32>(67890);
+  *s0->&pad1 <- as<U8>(#xA5);
+  *s0->&cb <- cb0;
+
+  PackedCb* s1 := g_cbs->&[1];
+  *s1->&pad0 <- as<U8>(#x3C);
+  if (check_neg) {
+    *s1->&v8 <- as<S8>(#x80);
+    *s1->&v16 <- as<S16>(#x8000);
+    *s1->&v32 <- as<S32>(#x80000000);
+  } else {
+    *s1->&v8 <- as<S8>(7);
+    *s1->&v16 <- as<S16>(89);
+    *s1->&v32 <- as<S32>(1011);
+  }
+  *s1->&pad1 <- as<U8>(#xC3);
+  *s1->&cb <- cb1;
+
+  if (((as<U64>(s0->pad0)) != #x5A) || ((as<U64>(s0->pad1)) != #xA5)) {
+    return 999991;
+  }
+  if (((as<U64>(s1->pad0)) != #x3C) || ((as<U64>(s1->pad1)) != #xC3)) {
+    return 999992;
+  }
+
+  U64 r0 := (s0->cb)(10, s0->v8, s0->v16, s0->v32);
+  U64 r1 := (s1->cb)(20, s1->v8, s1->v16, s1->v32);
+  return r0 + r1;
+}
+
+#:define_function
+Boolean is_even(U64 n) {
+  if (n == 0) {
+    return 1 == 1;
+  } else {
+    return is_odd(n - 1);
+  }
+}
+
+#:define_function
+Boolean is_odd(U64 n) {
+  if (n == 0) {
+    return 0 == 1;
+  } else {
+    return is_even(n - 1);
+  }
+}
+
+#:define_function
+U64 call_colliding_peers() {
+  return ((foo()) + (foo_closure())) + (bar());
+}
+
+#:define_function
+Boolean check_packed_struct_layout() {
+  U64 base := as<U64>(g_packed);
+  U64 off_a := (as<U64>(g_packed->&a)) - base;
+  U64 off_b := (as<U64>(g_packed->&b)) - base;
+  U64 off_c := (as<U64>(g_packed->&c)) - base;
+  U64 off_d := (as<U64>(g_packed->&d)) - base;
+  Boolean offs_ok := (((off_a == 0) && (off_b == 1)) && (off_c == 3)) && (off_d == 7);
+
+  *g_packed->&a <- as<U8>(#x5A);
+  *g_packed->&b <- as<U16>(#xBEEF);
+  *g_packed->&c <- as<U32>(#xCAFEBABE);
+  *g_packed->&d <- #x0123456789ABCDEF;
+
+  Boolean vals_ok := ((((as<U64>(g_packed->a)) == #x5A) &&
+                       ((as<U64>(g_packed->b)) == #xBEEF)) &&
+                      ((as<U64>(g_packed->c)) == #xCAFEBABE)) &&
+                     ((g_packed->d) == #x0123456789ABCDEF);
+  return offs_ok && vals_ok;
+}
+
+#:define_function
+Boolean check_narrow_store_non_clobber() {
+  U64 i := 0;
+  while (i < 8) {
+    *g_sentinel_buf->&[i] <- as<U8>(#xAA);
+    i := i + 1;
+  }
+  U64 base := as<U64>(g_sentinel_buf);
+  *as<U8*>(base + 1) <- as<U8>(#x1234);
+  *as<U16*>(base + 2) <- as<U16>(#x12345678);
+  Boolean step1 := (((((as<U64>(g_sentinel_buf->[0])) == #xAA) &&
+                      ((as<U64>(g_sentinel_buf->[1])) == #x34)) &&
+                     ((as<U64>(g_sentinel_buf->[2])) == #x78)) &&
+                    ((as<U64>(g_sentinel_buf->[3])) == #x56)) &&
+                   ((((as<U64>(g_sentinel_buf->[4])) == #xAA) &&
+                     ((as<U64>(g_sentinel_buf->[5])) == #xAA)) &&
+                    (((as<U64>(g_sentinel_buf->[6])) == #xAA) &&
+                     ((as<U64>(g_sentinel_buf->[7])) == #xAA)));
+
+  i := 0;
+  while (i < 8) {
+    *g_sentinel_buf->&[i] <- as<U8>(#xAA);
+    i := i + 1;
+  }
+  *as<U32*>(base + 3) <- as<U32>(#x1122334455667788);
+  Boolean step2 := (((((as<U64>(g_sentinel_buf->[0])) == #xAA) &&
+                      ((as<U64>(g_sentinel_buf->[1])) == #xAA)) &&
+                     ((as<U64>(g_sentinel_buf->[2])) == #xAA)) &&
+                    ((as<U64>(g_sentinel_buf->[3])) == #x88)) &&
+                   ((((as<U64>(g_sentinel_buf->[4])) == #x77) &&
+                     ((as<U64>(g_sentinel_buf->[5])) == #x66)) &&
+                    (((as<U64>(g_sentinel_buf->[6])) == #x55) &&
+                     ((as<U64>(g_sentinel_buf->[7])) == #xAA)));
+  return step1 && step2;
+}
+
+#:define_function
+U64 load_high_u8(U64 raw) {
+  *g_u8_cell <- as<U8>(raw);
+  return as<U64>(*g_u8_cell);
+}
+
+#:define_function
+U64 load_high_u16(U64 raw) {
+  *g_u16_cell <- as<U16>(raw);
+  return as<U64>(*g_u16_cell);
+}
+
+#:define_function
+U64 load_high_u32(U64 raw) {
+  *g_u32_cell <- as<U32>(raw);
+  return as<U64>(*g_u32_cell);
+}
+
+#:define_function
+S8 load_signed_s8(U64 raw) {
+  *g_s8_cell <- as<S8>(raw);
+  return *g_s8_cell;
+}
+
+#:define_function
+S16 load_signed_s16(U64 raw) {
+  *g_s16_cell <- as<S16>(raw);
+  return *g_s16_cell;
+}
+
+#:define_function
+S32 load_signed_s32(U64 raw) {
+  *g_s32_cell <- as<S32>(raw);
+  return *g_s32_cell;
+}
+
+#:define_function
+Boolean check_empty_struct_layout() {
+  U64 base := as<U64>(g_with_empty);
+  U64 off_before := (as<U64>(g_with_empty->&before)) - base;
+  U64 off_empty := (as<U64>(g_with_empty->&empty_field)) - base;
+  U64 off_after := (as<U64>(g_with_empty->&after)) - base;
+  *g_with_empty->&before <- as<U8>(11);
+  *g_with_empty->&after <- as<U8>(22);
+  Boolean offs_ok := ((off_before == 0) && (off_empty == 1)) && (off_after == 1);
+  Boolean vals_ok := ((as<U64>(g_with_empty->before)) == 11) && ((as<U64>(g_with_empty->after)) == 22);
+  return offs_ok && vals_ok;
+}
+
+#:define_function
+U64 sum_linked_nodes(U64 a, U64 b, U64 c) {
+  Node* n0 := g_nodes->&[0];
+  Node* n1 := g_nodes->&[1];
+  Node* n2 := g_nodes->&[2];
+  *n0->&val <- a;
+  *n0->&next <- n1;
+  *n1->&val <- b;
+  *n1->&next <- n2;
+  *n2->&val <- c;
+  *n2->&next <- as<Node*>(0);
+
+  U64 sum := 0;
+  Node* cur := n0;
+  while ((as<U64>(cur)) != 0) {
+    sum := sum + (cur->val);
+    cur := cur->next;
+  }
+  return sum;
+}
+
+#:define_function
+U64 check_double_ptr_and_struct_array() {
+  *g_target <- 100;
+  *g_ptr_to_target <- g_target;
+  U64** pp := g_ptr_to_target;
+  *(*pp) <- (*(*pp)) + 23;
+  U64 v := *(*pp);
+
+  U64 i := 0;
+  while (i < 4) {
+    SlotPair* sp := g_pair_arr->&[i];
+    *sp->&left <- as<U32>(i + 1);
+    *sp->&right <- as<U32>((i + 1) * 10);
+    i := i + 1;
+  }
+  U64 acc := 0;
+  i := 0;
+  while (i < 4) {
+    SlotPair* sp := g_pair_arr->&[i];
+    acc := acc + ((as<U64>(sp->left)) + (as<U64>(sp->right)));
+    i := i + 1;
+  }
+  return v + acc;
+}
+
+#:define_function
+Bytes get_empty_bytes() {
+  return #"";
+}
+
+#:define_function
+Bytes get_nul_bytes() {
+  return #"a\x00b\x00c";
+}
+
+#:define_function
+Bytes get_escaped_bytes() {
+  return #"\"\r\n\\\x01\x7f\x80\xff";
+}
+
+#:define_function
+Boolean check_alignments() {
+  *g_align0 <- as<U8>(#x42);
+  *g_pad2 <- as<U8>(#x99);
+  Boolean def_ok := (((as<U64>(g_pad1)) & #x7) == 0) && (((as<U64>(g_default_aligned)) & #x7) == 0);
+  Boolean a16_ok := ((as<U64>(g_align16)) & #xF) == 0;
+  Boolean a256_ok := ((as<U64>(g_align256)) & #xFF) == 0;
+  Boolean a4096_ok := ((as<U64>(g_align4096)) & #xFFF) == 0;
+  Boolean zero_ok := (((as<U64>(g_zero_arr)) != 0) && ((as<U64>(*g_align0)) == #x42)) &&
+                     ((as<U64>(*g_pad2)) == #x99);
+  return ((def_ok && a16_ok) && (a256_ok && a4096_ok)) && zero_ok;
+}
+
+#:define_function
+Boolean check_external_descriptors(Bytes sample) {
+  U64 mask := 0 - 256;
+  U64 ext_bytes := as<U64>(yprim_bytes_variant_descriptor);
+  U64 ext_clos := as<U64>(yprim_trivial_closure_variant_descriptor);
+  U64 sample_desc := (*as<U64*>(sample)) & mask;
+  U64 const_desc := (*as<U64*>(#"dedup_bytes_literal")) & mask;
+  U64 fn_desc := (*as<U64*>(get_empty_bytes)) & mask;
+  Boolean nonzero := (ext_bytes != 0) && (ext_clos != 0);
+  Boolean aligned256 := ((ext_bytes & #xFF) == 0) && ((ext_clos & #xFF) == 0);
+  Boolean distinct := ext_bytes != ext_clos;
+  Boolean match_bytes := (sample_desc == (ext_bytes & mask)) && (const_desc == (ext_bytes & mask));
+  Boolean match_clos := fn_desc == (ext_clos & mask);
+  return (((nonzero && aligned256) && distinct) && match_bytes) && match_clos;
+}
+
+#:define_function
+Boolean bump_and_ret(Boolean ret_val) {
+  *g_eager_count <- (*g_eager_count) + 1;
+  return ret_val;
+}
+
+#:define_function
+U64 check_wraparound_and_eager_logic() {
+  U64 max_u64 := 0 - 1;
+  if ((max_u64 + 1) != 0) {
+    return 991;
+  }
+  if ((max_u64 & #xFFFFFFFF) != #xFFFFFFFF) {
+    return 992;
+  }
+  if (((max_u64 >> 32) & #xFFFFFFFF) != #xFFFFFFFF) {
+    return 993;
+  }
+  if (((#xF000 | #x00F0) | #x000F) != #xF0FF) {
+    return 994;
+  }
+  *g_eager_count <- 0;
+  Boolean r1 := (0 == 1) && (bump_and_ret(1 == 1));
+  Boolean r2 := (1 == 1) || (bump_and_ret(0 == 1));
+  if ((!r1) && r2) {
+    return *g_eager_count;
+  }
+  return 999;
+}
+
+#:define_function
+Boolean check_highbit_u64_wasm() {
+  U64 hi_min := 1 << 63;
+  U64 lo_max := #x7FFFFFFFFFFFFFFF;
+  U64 u64_max := 0 - 1;
+  Boolean cmp_ok := (((hi_min > lo_max) && (lo_max < hi_min)) &&
+                     ((u64_max > hi_min) && (0 < hi_min))) &&
+                    !(u64_max < hi_min);
+  Boolean div_ok := (((u64_max / 2) == lo_max) && ((hi_min / 2) == #x4000000000000000)) &&
+                    (((u64_max / hi_min) == 1) && ((hi_min / u64_max) == 0));
+  Boolean rem_ok := (((u64_max % 10) == 5) && ((hi_min % 3) == 2)) &&
+                    (((u64_max % hi_min) == lo_max) && ((hi_min % u64_max) == hi_min));
+  Boolean shr_ok := (((hi_min >> 1) == #x4000000000000000) && ((u64_max >> 63) == 1)) &&
+                    ((hi_min >> 63) == 1);
+  return ((cmp_ok && div_ok) && rem_ok) && shr_ok;
+}
+
+#:define_function
+U64 check_64bit_truthiness() {
+  U64 high_only := 1 << 32;
+  U64 score := 0;
+  if (as<Boolean>(high_only)) {
+    score := score + 10;
+  }
+  U64 cur := high_only;
+  while (as<Boolean>(cur)) {
+    score := score + 1;
+    cur := 0;
+  }
+  if (as<Boolean>(0)) {
+    score := score + 100;
+  }
+  return score;
+}
+
+#:define_function
+U64 nested_shadow_loops(
+    (U64 -> Boolean) cond_fn,
+    (U64 -> Boolean) pred,
+    (U64, U64 -> U64) cb) {
+  U64 x := 1000;
+  U64 i := 0;
+  U64 acc := 0;
+  while (cond_fn(i)) {
+    Boolean x := pred(x + i);
+    if (x) {
+      U64 j := 0;
+      while (j < 2) {
+        U8 x := as<U8>(cb(i, j));
+        acc := acc + (as<U64>(x));
+        j := j + 1;
+      }
+    }
+    i := i + 1;
+  }
+  return x + acc;
+}
+
+#:define_function
+U64 dead_code_after_return(U64 x) {
+  return x + 7;
+  U64 dead := x * 99;
+  while (dead > 0) {
+    dead := dead - 1;
+  }
+  return dead;
+}
+
+#:define_function
+U64 empty_then_nonempty_else(Boolean c, U64 x) {
+  U64 res := x + 1;
+  if (c) {
+  } else {
+    res := x * 3;
+  }
+  return res;
+}
+
+#:define_function
+U64 sibling_branch_shadow(Boolean c, U64 x) {
+  U64 t := x + 1;
+  U64 out := 0;
+  if (c) {
+    U64 t := x + 10;
+    out := t;
+  } else {
+    U8 t := as<U8>(x + 20);
+    out := as<U64>(t);
+  }
+  return (out * 100) + t;
+}
