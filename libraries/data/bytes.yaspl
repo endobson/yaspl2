@@ -65,15 +65,29 @@
         (bytes-set! b offset fill)
         (make-bytes/fill* (+ 1 offset) fill b))))
 
+(define (bytes-equal-range?
+          [b1 : Bytes] [off1 : Int]
+          [b2 : Bytes] [off2 : Int]
+          [len : Int]) : Boolean
+  (if (= len 0)
+      #t
+      (if (= (u8->s64 (bytes-ref b1 off1))
+             (u8->s64 (bytes-ref b2 off2)))
+          (bytes-equal-range? b1 (+ off1 1) b2 (+ off2 1) (- len 1))
+          #f)))
+
 (define (starts-with? [bytes : Bytes] [prefix : Bytes]) : Boolean
-  (if (>= (bytes-length bytes) (bytes-length prefix))
-      (bytes=? (subbytes bytes 0 (bytes-length prefix)) prefix)
-      #f))
+  (let ([prefix-len (bytes-length prefix)])
+    (if (>= (bytes-length bytes) prefix-len)
+        (bytes-equal-range? bytes 0 prefix 0 prefix-len)
+        #f)))
 
 (define (ends-with? [bytes : Bytes] [suffix : Bytes]) : Boolean
-  (if (>= (bytes-length bytes) (bytes-length suffix))
-      (bytes=? (subbytes bytes (- (bytes-length bytes) (bytes-length suffix)) (bytes-length bytes)) suffix)
-      #f))
+  (let ([suffix-len (bytes-length suffix)])
+    (let ([offset (- (bytes-length bytes) suffix-len)])
+      (if (>= offset 0)
+          (bytes-equal-range? bytes offset suffix 0 suffix-len)
+          #f))))
 
 (define (subbytes [src : Bytes] [start : Int] [end : Int]) : Bytes
   (if (< end start)
@@ -322,17 +336,32 @@
       v)))
 
 (define (bytes-split [bytes : Bytes] [sep : Bytes]) : (List Bytes)
-  (bytes-split* bytes 0 0 sep))
+  (let ([sep-len (bytes-length sep)])
+    (if (= sep-len 0)
+        (panic #"bytes-split: separator must be non-empty")
+        (bytes-split* bytes (bytes-length bytes) 0 0 sep sep-len (empty)))))
 
-(define (bytes-split* [bytes : Bytes] [start : Int] [cur : Int] [sep : Bytes]) : (List Bytes)
-  (cond
-    [(= cur (bytes-length bytes))
-     (cons (subbytes bytes start cur) (empty))]
-    [(starts-with? (subbytes bytes cur (bytes-length bytes)) sep)
-     (cons (subbytes bytes start cur)
-           (bytes-split* bytes (+ cur (bytes-length sep)) (+ cur (bytes-length sep)) sep))]
-    [else
-     (bytes-split* bytes start (+ 1 cur) sep)]))
+;; Scans `bytes` left-to-right for non-overlapping occurrences of `sep`.
+;; Invariants: `len = (bytes-length bytes)`, `sep-len = (bytes-length sep) > 0`,
+;; `0 <= start <= cur <= len`, and `rev-acc` holds completed `[..., start)` slices in
+;; reverse order so all recursive steps are tail calls with zero slice allocation while scanning.
+;; Once `cur + sep-len > len`, no further match is possible and `[start, len)` is emitted last.
+(define (bytes-split*
+          [bytes : Bytes]
+          [len : Int]
+          [start : Int]
+          [cur : Int]
+          [sep : Bytes]
+          [sep-len : Int]
+          [rev-acc : (List Bytes)]) : (List Bytes)
+  (if (> (+ cur sep-len) len)
+      (reverse (cons (subbytes bytes start len) rev-acc))
+      (if (bytes-equal-range? bytes cur sep 0 sep-len)
+          (let ([next (+ cur sep-len)])
+            (bytes-split*
+              bytes len next next sep sep-len
+              (cons (subbytes bytes start cur) rev-acc)))
+          (bytes-split* bytes len start (+ 1 cur) sep sep-len rev-acc))))
 
 (define (read-null-terminated-bytes [bytes : Bytes] [init : Int]) : Bytes
   (read-null-terminated-bytes* bytes init init))
