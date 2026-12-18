@@ -173,6 +173,7 @@ yaspl_test(
         "//libraries/data:either",
         "//libraries/data:list",
         "//libraries/data:maybe",
+        "//libraries/data:numbers",
         "//libraries/data:source-location",
         "//libraries/data:tuples",
         "//libraries/formats:web-assembly",

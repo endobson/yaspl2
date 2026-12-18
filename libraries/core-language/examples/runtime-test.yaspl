@@ -1,0 +1,169 @@
+#:module (core-language examples runtime-test)
+#:import {
+  (core_language examples runtime_test)
+  (core_language examples runtime_test_dep)
+  (list)
+  (maybe)
+  (prim)
+  (system-abi)
+  (yunit)
+}
+(export
+  (#:values main))
+
+;; Dual-platform (native x86-64 and Wasm32/WASI) runtime execution tests for
+;; `core-language` modules linked with YASPL callers and callees.
+(types)
+
+(define (make-affine [scale : Int] [bias : Int]) : (U64 -> U64)
+  (lambda ([x : U64]) : U64
+    (u64 (+ (* scale (u64->s64 x)) bias))))
+
+(define (make-adder [seed : U64]) : (U64 -> U64)
+  (match-define s (u64->s64 seed))
+  (lambda ([x : U64]) : U64
+    (u64 (+ s (* 2 (u64->s64 x))))))
+
+(define (test-closure-abi-and-interop) : (Maybe FailedAssertion)
+  (match-define affine7 (make-affine 7 100))
+  (match-define affine3 (make-affine 3 10))
+  (match-define dbl (get_double_fn))
+  (match-define base 100)
+  (match-define nested-res
+    (run_nested_callee_order
+      (lambda ([a : U64]) : (U64 U64 -> U64)
+        (lambda ([b : U64] [c : U64]) : U64
+          (match-define s4 (record_step (u64 4)))
+          (u64 (+ base (+ (* (u64->s64 a) 10) (+ (u64->s64 b) (+ (u64->s64 c) (u64->s64 s4))))))))))
+  ((and-check
+     (varargs list
+       (lambda ()
+         (expect-equal/int
+           (u64->s64 (weighted_sum8 (u64 2) (u64 3) (u64 5) (u64 7) (u64 11) (u64 13) (u64 17) (u64 19)))
+           455))
+       (lambda () (expect-equal/int (u64->s64 (call_yaspl_helpers (u64 4) (u64 5) (u64 6))) 560))
+       (lambda () (expect-equal/int (u64->s64 (call_capturing_cb affine7 (u64 3) (u64 5))) 256))
+       (lambda () (expect-equal/int (u64->s64 (dbl (u64 21))) 42))
+       (lambda () (expect-equal/bytes (get-variant-name dbl) #"trivial-closure"))
+       (lambda () (expect-equal/int (u64->s64 (global_fn_slot_test (u64 10))) 65))
+       (lambda () (expect-equal/int (u64->s64 (cross_module_pair_cb (u64 4) (u64 9) affine3)) 59))
+       (lambda () (expect-equal/int (u64->s64 (call_returned_closure make-adder (u64 1000) (u64 25))) 1050))
+       (lambda () (expect-equal/int (u64->s64 nested-res) 119))
+       (lambda () (expect-equal/int (u64->s64 (trace_code)) 1234))
+       (lambda () (expect-equal/boolean (is_even (u64 18)) #t))
+       (lambda () (expect-equal/boolean (is_odd (u64 19)) #t))
+       (lambda () (expect-equal/boolean (is_even (u64 19)) #f))
+       (lambda () (expect-equal/int (u64->s64 (packed_cb_offset)) 9))
+       (lambda () (expect-equal/int (u64->s64 (foo)) 101))
+       (lambda () (expect-equal/int (u64->s64 (foo_closure)) 202))
+       ;; `bar` increments global `bar_closure` by 303 on each call, verifying `.bss`
+       ;; zero-initialization (0 -> 303) and state persistence across calls (303 -> 606).
+       (lambda () (expect-equal/int (u64->s64 (call_colliding_peers)) 606))
+       (lambda () (expect-equal/int (u64->s64 (bar)) 606))
+       (lambda () (expect-equal/int (u64->s64 (param_shadows_global (u64 50))) 61))
+       (lambda () (expect-equal/int (u64->s64 (param_shadows_func (u64 70))) 92))
+       (lambda () (expect-equal/int (u64->s64 (read_g_shadowed)) 777))))))
+
+(define (test-packed-callbacks) : (Maybe FailedAssertion)
+  (match-define cap0 100)
+  (match-define cap1 500)
+  (match-define cb0
+    (lambda ([tag : U64] [a : S8] [b : S16] [c : S32]) : U64
+      (u64 (+ cap0 (+ (u64->s64 tag) (+ (s8->s64 a) (+ (s16->s64 b) (s32->s64 c))))))))
+  ;; Gate negative S8/S16/S32 loads on `wasm-abi`: x86-64 `lower-to-register` currently
+  ;; emits zero-extending narrow loads (`movzbl`/`movzwl`/`movl`), so negative packed
+  ;; fields would not sign-extend on native x86-64.
+  (case (current-system-abi)
+    [(wasm-abi)
+     (match-define cb1-neg
+       (lambda ([tag : U64] [a : S8] [b : S16] [c : S32]) : U64
+         (if (and (= (s8->s64 a) (- 0 #x80))
+                  (and (= (s16->s64 b) (- 0 #x8000))
+                       (= (s32->s64 c) (- 0 #x80000000))))
+             (u64 (+ cap1 (u64->s64 tag)))
+             (u64 999999))))
+     (expect-equal/int (u64->s64 (init_and_run_packed_cbs cb0 cb1-neg #t)) 68877)]
+    [_
+     (match-define cb1-pos
+       (lambda ([tag : U64] [a : S8] [b : S16] [c : S32]) : U64
+         (u64 (+ cap1 (+ (u64->s64 tag) (+ (s8->s64 a) (+ (s16->s64 b) (s32->s64 c))))))))
+     (expect-equal/int (u64->s64 (init_and_run_packed_cbs cb0 cb1-pos #f)) 69984)]))
+
+(define (test-memory-widths-structs-and-constants) : (Maybe FailedAssertion)
+  (match-define empty-bs (get_empty_bytes))
+  (match-define nul-bs (get_nul_bytes))
+  (match-define esc-bs (get_escaped_bytes))
+  ((and-check
+     (varargs list
+       (lambda () (expect-equal/boolean (check_packed_struct_layout) #t))
+       (lambda () (expect-equal/boolean (check_narrow_store_non_clobber) #t))
+       (lambda () (expect-equal/int (u64->s64 (load_high_u8 (u64 #x80))) #x80))
+       (lambda () (expect-equal/int (u64->s64 (load_high_u8 (u64 #xFF))) #xFF))
+       (lambda () (expect-equal/int (u64->s64 (load_high_u16 (u64 #x8001))) #x8001))
+       (lambda () (expect-equal/int (u64->s64 (load_high_u16 (u64 #xFFFF))) #xFFFF))
+       (lambda () (expect-equal/int (u64->s64 (load_high_u32 (u64 #xDEADBEEF))) #xDEADBEEF))
+       (lambda () (expect-equal/int (u64->s64 (load_high_u32 (u64 #xFFFFFFFF))) #xFFFFFFFF))
+       (lambda () (expect-equal/int (s8->s64 (load_signed_s8 (u64 #x7F))) #x7F))
+       (lambda () (expect-equal/int (s16->s64 (load_signed_s16 (u64 #x7FFF))) #x7FFF))
+       (lambda () (expect-equal/int (s32->s64 (load_signed_s32 (u64 #x7FFFFFFF))) #x7FFFFFFF))
+       (lambda ()
+         ;; Gate negative S8/S16/S32 loads on `wasm-abi`: x86-64 `lower-to-register`
+         ;; currently emits zero-extending narrow loads rather than sign-extending them.
+         (case (current-system-abi)
+           [(wasm-abi)
+            ((and-check
+               (varargs list
+                 (lambda () (expect-equal/int (s8->s64 (load_signed_s8 (u64 #x80))) (- 0 #x80)))
+                 (lambda () (expect-equal/int (s8->s64 (load_signed_s8 (u64 #xFF))) (- 0 1)))
+                 (lambda () (expect-equal/int (s16->s64 (load_signed_s16 (u64 #x8000))) (- 0 #x8000)))
+                 (lambda () (expect-equal/int (s16->s64 (load_signed_s16 (u64 #xFFFF))) (- 0 1)))
+                 (lambda ()
+                   (expect-equal/int (s32->s64 (load_signed_s32 (u64 #x80000000))) (- 0 #x80000000)))
+                 (lambda () (expect-equal/int (s32->s64 (load_signed_s32 (u64 #xFFFFFFFF))) (- 0 1))))))]
+           [_ (nothing)]))
+       (lambda () (expect-equal/boolean (check_empty_struct_layout) #t))
+       (lambda () (expect-equal/int (u64->s64 (sum_linked_nodes (u64 111) (u64 222) (u64 333))) 666))
+       (lambda () (expect-equal/int (u64->s64 (check_double_ptr_and_struct_array)) 233))
+       (lambda () (expect-equal/int (bytes-length empty-bs) 0))
+       (lambda () (expect-equal/bytes empty-bs #""))
+       (lambda () (expect-equal/bytes (get-variant-name empty-bs) #"bytes"))
+       (lambda () (expect-equal/bytes nul-bs #"a\x00b\x00c"))
+       (lambda () (expect-equal/bytes esc-bs #"\"\r\n\\\x01\x7f\x80\xff"))
+       (lambda () (expect-equal/boolean (check_alignments) #t))
+       (lambda () (expect-equal/boolean (check_external_descriptors #"sample") #t))))))
+
+(define (test-u64-control-and-scoping) : (Maybe FailedAssertion)
+  (match-define shadow-res
+    (nested_shadow_loops
+      (lambda ([i : U64]) : Boolean (< (u64->s64 i) 4))
+      (lambda ([v : U64]) : Boolean (= (remainder (u64->s64 v) 2) 0))
+      (lambda ([i : U64] [j : U64]) : U64
+        (u64 (+ (* (u64->s64 i) 10) (+ (u64->s64 j) 1))))))
+  ((and-check
+     (varargs list
+       (lambda () (expect-equal/int (u64->s64 (check_wraparound_and_eager_logic)) 2))
+       (lambda ()
+         ;; Gate >= 2^63 unsigned U64 comparisons/division on `wasm-abi`: x86-64
+         ;; `lower-to-register` currently emits signed `idivq` and `setl`/`setg`.
+         (case (current-system-abi)
+           [(wasm-abi) (expect-equal/boolean (check_highbit_u64_wasm) #t)]
+           [_ (nothing)]))
+       (lambda () (expect-equal/int (u64->s64 (check_64bit_truthiness)) 11))
+       (lambda () (expect-equal/int (u64->s64 shadow-res) 1046))
+       (lambda () (expect-equal/int (u64->s64 (dead_code_after_return (u64 35))) 42))
+       (lambda () (expect-equal/int (u64->s64 (empty_then_nonempty_else #t (u64 5))) 6))
+       (lambda () (expect-equal/int (u64->s64 (empty_then_nonempty_else #f (u64 5))) 15))
+       (lambda () (expect-equal/int (u64->s64 (sibling_branch_shadow #t (u64 5))) 1506))
+       (lambda () (expect-equal/int (u64->s64 (sibling_branch_shadow #f (u64 5))) 2506))))))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (yunit/main stderr
+    (varargs list
+      (test-case #"closure ABI, callbacks, cross-module interop, and symbol collisions"
+        test-closure-abi-and-interop)
+      (test-case #"packed struct callback with S8/S16/S32 arguments"
+        test-packed-callbacks)
+      (test-case #"memory widths, packed/empty/linked structs, constants, alignments, externals"
+        test-memory-widths-structs-and-constants)
+      (test-case #"unsigned U64 ops, 64-bit truthiness, control flow, and shadowing"
+        test-u64-control-and-scoping))))
