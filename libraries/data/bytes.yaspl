@@ -100,16 +100,8 @@
 (define (bytes=? [b1 : Bytes] [b2 : Bytes]) : Boolean
   (let ([len (bytes-length b1)])
     (if (= len (bytes-length b2))
-        (bytes=?-helper 0 len b1 b2)
+        (bytes-equal-range? b1 0 b2 0 len)
         #f)))
-
-(define (bytes=?-helper [offset : Int] [len : Int] [b1 : Bytes] [b2 : Bytes]) : Boolean
-  (if (= offset len)
-      #t
-      (if (= (u8->s64 (bytes-ref b1 offset))
-             (u8->s64 (bytes-ref b2 offset)))
-          (bytes=?-helper (+ offset 1) len b1 b2)
-          #f)))
 
 (define (bytes-append [bytess : (List Bytes)]) : Bytes
   (let ([acc (make-bytes (sum bytes-length bytess))])
@@ -385,13 +377,17 @@
   (read-null-terminated-byte-array bytes))
 
 (define (read-null-terminated-byte-array [bytes : Bytes]) : (List Bytes)
-  (read-null-terminated-byte-array* bytes 0))
+  (read-null-terminated-byte-array* bytes (bytes-length bytes) 0 (empty)))
 
-(define (read-null-terminated-byte-array* [bytes : Bytes] [offset : Int]) : (List Bytes)
-  (if (= offset (bytes-length bytes))
-      (empty)
+;; Scans concatenated null-terminated byte strings in `bytes` from `offset`,
+;; accumulating decoded slices in reverse order into `rev-acc` so recursion is tail-recursive.
+(define (read-null-terminated-byte-array*
+          [bytes : Bytes] [len : Int] [offset : Int] [rev-acc : (List Bytes)]) : (List Bytes)
+  (if (= offset len)
+      (reverse rev-acc)
       (let ([elem (read-null-terminated-bytes bytes offset)])
-        (cons elem (read-null-terminated-byte-array* bytes (+ offset (+ (bytes-length elem) 1)))))))
+        (read-null-terminated-byte-array*
+          bytes len (+ offset (+ (bytes-length elem) 1)) (cons elem rev-acc)))))
 
 (define (bytes-reverse [bytes : Bytes]) : Bytes
   (bytes-reverse* bytes 0 (make-bytes (bytes-length bytes))))
@@ -403,32 +399,25 @@
         (bytes-set! acc index (bytes-ref bytes (- (bytes-length bytes) (+ index 1))))
         (bytes-reverse* bytes (+ index 1) acc))))
 
+;; Returns the first byte offset in `hay` where `needle` occurs, or `(nothing)` if absent.
+;; An empty `needle` matches at offset 0 (including when `hay` is empty).
 (define (bytes-find-subbytes-first-index [hay : Bytes] [needle : Bytes]) : (Maybe LiftedInt)
-  (bytes-find-subbytes-first-index/loop hay needle 0))
+  (let ([hay-len (bytes-length hay)])
+    (let ([needle-len (bytes-length needle)])
+      (bytes-find-subbytes-first-index/loop hay hay-len needle needle-len 0))))
 
-(define (bytes-find-subbytes-first-index/loop [hay : Bytes] [needle : Bytes] [start : Int])
-  : (Maybe LiftedInt)
-  (if (>= start (bytes-length hay))
+;; Scans `hay` from `start` while `start + needle-len <= hay-len` using `bytes-equal-range?`.
+(define (bytes-find-subbytes-first-index/loop
+          [hay : Bytes] [hay-len : Int]
+          [needle : Bytes] [needle-len : Int]
+          [start : Int]) : (Maybe LiftedInt)
+  (if (> (+ start needle-len) hay-len)
       (nothing)
-      (case (bytes-find-subbytes-first-index/loop-inner hay needle start 0)
-        [(just v) (just v)]
-        [(nothing) (bytes-find-subbytes-first-index/loop hay needle (+ 1 start))])))
-
-(define (bytes-find-subbytes-first-index/loop-inner
-          [hay : Bytes] [needle : Bytes] [offset : Int] [index : Int])
-  : (Maybe LiftedInt)
-  (if (= index (bytes-length needle))
-      (just (lifted-int offset))
-      (if (>= (+ index offset) (bytes-length hay))
-          (nothing)
-          (if (= (u8->s64 (bytes-ref hay (+ index offset)))
-                 (u8->s64 (bytes-ref needle index)))
-              (bytes-find-subbytes-first-index/loop-inner hay needle offset (+ 1 index))
-              (nothing)))))
+      (if (bytes-equal-range? hay start needle 0 needle-len)
+          (just (lifted-int start))
+          (bytes-find-subbytes-first-index/loop hay hay-len needle needle-len (+ 1 start)))))
 
 (define (bytes-contains? [hay : Bytes] [needle : Bytes]) : Boolean
-  (if (= (bytes-length needle) 0)
-      #t
-      (case (bytes-find-subbytes-first-index hay needle)
-        [(just _) #t]
-        [(nothing) #f])))
+  (case (bytes-find-subbytes-first-index hay needle)
+    [(just _) #t]
+    [(nothing) #f]))

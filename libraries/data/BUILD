@@ -73,6 +73,7 @@ yaspl_test(
     srcs = ["bytes-test.yaspl"],
     deps = [
         ":bytes",
+        ":lifted-primitives",
         ":list",
         ":maybe",
         ":ordering",
