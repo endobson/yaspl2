@@ -430,6 +430,8 @@ yaspl_bootstrap_library(
         "//libraries/formats:web-assembly",
         "//libraries/formats:web-assembly-object",
         "//libraries/yaspl:math-operations",
+        "//libraries/yaspl:wasm-abi",
+        "//libraries/yaspl:wasm-codegen",
     ],
 )
 
