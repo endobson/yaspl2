@@ -270,6 +270,18 @@ yaspl_library(
     ],
 )
 
+yaspl_test(
+    name = "http-server-test",
+    size = "small",
+    srcs = ["http-server-test.yaspl"],
+    deps = [
+        ":http-server",
+        ":yunit",
+        "//libraries/data:list",
+        "//libraries/protocols/http:http-response",
+    ],
+)
+
 yaspl_bootstrap_library(
     name = "intermediate-expression",
     srcs = ["intermediate-expression.yaspl"],
@@ -289,9 +301,43 @@ yaspl_bootstrap_library(
     srcs = ["intermediate-expression-printer.yaspl"],
     deps = [
         ":intermediate-expression",
+        ":intermediate-language",
+        ":module-name",
         ":pretty-print",
+        ":top-level-name",
+        ":types",
+        ":variant-info",
+        "//libraries/data:bytes",
+        "//libraries/data:join-list",
         "//libraries/data:list",
+        "//libraries/data:maybe",
         "//libraries/data:numbers",
+        "//libraries/yaspl:math-operations",
+        "//libraries/yaspl:var",
+    ],
+)
+
+yaspl_test(
+    name = "intermediate-expression-printer-test",
+    size = "small",
+    srcs = ["intermediate-expression-printer-test.yaspl"],
+    deps = [
+        ":intermediate-expression",
+        ":intermediate-expression-printer",
+        ":intermediate-language",
+        ":module-name",
+        ":pretty-print",
+        ":prim-types",
+        ":top-level-name",
+        ":variant-info",
+        ":yunit",
+        "//libraries/data:bytes",
+        "//libraries/data:dict",
+        "//libraries/data:join-list",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/yaspl:math-operations",
         "//libraries/yaspl:var",
     ],
 )

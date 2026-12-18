@@ -15,7 +15,6 @@ yaspl_library(
         "//libraries:top-level-name",
         "//libraries/data:join-list",
         "//libraries/data:list",
-        "//libraries/data:maybe",
         "//libraries/formats:html",
         "//libraries/formats:xml",
         "//libraries/yaspl:var",

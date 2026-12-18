@@ -1,0 +1,157 @@
+#:module (tools live-runtime live-runtime-server-main)
+#:import {
+  (bytes)
+  (data lifted-primitives)
+  (http-server)
+  (io)
+  (ip)
+  (list)
+  (maybe)
+  (numbers)
+  (prim)
+  (protocols http http-response)
+  (protocols http http-responses)
+  (tcp)
+  {(tools live-runtime embed app-js)
+    {#:values [value app-js]}}
+  {(tools live-runtime embed compiler-wasm)
+    {#:values [value embedded-compiler-wasm]}}
+  {(tools live-runtime embed index-html)
+    {#:values [value index-html]}}
+  {(tools live-runtime embed protocol-js)
+    {#:values [value protocol-js]}}
+  {(tools live-runtime embed stdlib-bin)
+    {#:values [value embedded-stdlib-bin]}}
+  {(tools live-runtime embed styles-css)
+    {#:values [value styles-css]}}
+  {(tools live-runtime embed wasi-js)
+    {#:values [value wasi-js]}}
+  {(tools live-runtime embed worker-js)
+    {#:values [value worker-js]}}
+}
+(export
+  (#:values main))
+(types)
+
+(define (strip-query-string/loop [path : Bytes] [i : Int] [len : Int]) : Bytes
+  (if (= i len)
+      path
+      (if (= (u8->s64 (bytes-ref path i)) 63)
+          (subbytes path 0 i)
+          (strip-query-string/loop path (+ i 1) len))))
+
+(define (strip-query-string [path : Bytes]) : Bytes
+  (strip-query-string/loop path 0 (bytes-length path)))
+
+(define (html-response [body : Bytes]) : HttpResponse
+  (http-response/headers
+    200
+    #"OK"
+    #"text/html; charset=utf-8"
+    (varargs list (http-response-header #"Cache-Control" #"no-cache"))
+    body))
+
+(define (asset-response [content-type : Bytes] [body : Bytes]) : HttpResponse
+  (http-response/headers
+    200
+    #"OK"
+    content-type
+    (varargs list (http-response-header #"Cache-Control" #"public, max-age=3600"))
+    body))
+
+(define (make-request-handler
+          [compiler-wasm-bytes : Bytes]
+          [stdlib-bin-bytes : Bytes]) : (HttpRequest -> HttpResponse)
+  (lambda ([request : HttpRequest])
+    (case request
+      [(http-request raw-path _headers)
+       (let ([path (strip-query-string raw-path)])
+         (cond
+           [(or (bytes=? path #"/") (bytes=? path #"/index.html"))
+            (html-response (index-html))]
+           [(bytes=? path #"/styles.css")
+            (asset-response #"text/css; charset=utf-8" (styles-css))]
+           [(bytes=? path #"/wasi.js")
+            (asset-response #"application/javascript; charset=utf-8" (wasi-js))]
+           [(bytes=? path #"/protocol.js")
+            (asset-response #"application/javascript; charset=utf-8" (protocol-js))]
+           [(bytes=? path #"/worker.js")
+            (asset-response #"application/javascript; charset=utf-8" (worker-js))]
+           [(bytes=? path #"/app.js")
+            (asset-response #"application/javascript; charset=utf-8" (app-js))]
+           [(bytes=? path #"/compiler.wasm")
+            (asset-response #"application/wasm" compiler-wasm-bytes)]
+           [(bytes=? path #"/stdlib.bin")
+            (asset-response #"application/octet-stream" stdlib-bin-bytes)]
+           [else
+            (not-found)]))])))
+
+(define (valid-ipv4-octet? [b : Bytes]) : Boolean
+  (let ([len (bytes-length b)])
+    (and (> len 0)
+         (and (<= len 3)
+              (case (decimal-bytes->integer b)
+                [(nothing) #f]
+                [(just (lifted-int v))
+                 (and (<= 0 v) (<= v 255))])))))
+
+(define (valid-ipv4-bytes? [ip-addr-bytes : Bytes]) : Boolean
+  (case (bytes-split ip-addr-bytes #".")
+    [(cons o1 (cons o2 (cons o3 (cons o4 (empty)))))
+     (and (valid-ipv4-octet? o1)
+          (and (valid-ipv4-octet? o2)
+               (and (valid-ipv4-octet? o3)
+                    (valid-ipv4-octet? o4))))]
+    [_ #f]))
+
+(define (parse-port [port-bytes : Bytes]) : (Maybe LiftedInt)
+  (let ([len (bytes-length port-bytes)])
+    (if (and (> len 0) (<= len 10))
+        (case (decimal-bytes->integer port-bytes)
+          [(nothing) (nothing)]
+          [(just (lifted-int port))
+           (if (and (<= 0 port) (<= port 65535))
+               (just (lifted-int port))
+               (nothing))])
+        (nothing))))
+
+(define (parse-ipv4-address [ip-addr-bytes : Bytes]) : (Maybe Ipv4Address)
+  (if (valid-ipv4-bytes? ip-addr-bytes)
+      (bytes->ipv4-address ip-addr-bytes)
+      (nothing)))
+
+(define (start-server
+          [ip-addr-bytes : Bytes]
+          [port-bytes : Bytes]
+          [compiler-wasm-bytes : Bytes]
+          [stdlib-bin-bytes : Bytes]
+          [stderr : OutputPort]) : Int
+  (case (parse-ipv4-address ip-addr-bytes)
+    [(nothing)
+     (begin
+       (write-line #"Unparsable ip address" stderr)
+       1)]
+    [(just ip-addr)
+     (case (parse-port port-bytes)
+       [(nothing)
+        (begin
+          (write-line #"Unparsable port number" stderr)
+          1)]
+       [(just (lifted-int port))
+        (begin
+          (run-http-server (tcp-address ip-addr port)
+                           (make-request-handler compiler-wasm-bytes stdlib-bin-bytes))
+          (write-line #"Http server stopped running." stderr)
+          1)])]))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (case (args->list args)
+    [(cons _ (cons ip-addr (cons port (empty))))
+     (start-server ip-addr port
+                   (embedded-compiler-wasm)
+                   (embedded-stdlib-bin)
+                   stderr)]
+    [_
+     (begin
+       (write-line #"Usage: live-runtime-server <ip-addr> <port>" stderr)
+       1)]))

@@ -1,5 +1,5 @@
 yaspl_provider = provider(fields = ["source_file", "module_name_file", "input_signatures",
-                                    "signature", "transitive_objects"])
+                                    "signature", "transitive_objects", "transitive_modules"])
 yaspl_src_provider = provider(fields = ["files"])
 
 def _runfiles_path(workspace, f):
@@ -84,6 +84,15 @@ def _lib_impl(ctx):
       transitive_objects = depset(
         direct = [output_object],
         transitive = [dep[yaspl_provider].transitive_objects for dep in ctx.attr.deps]
+      ),
+      transitive_modules = depset(
+        direct = [struct(
+          module_name_file = output_module_name,
+          signature = output_signature,
+          object = output_object,
+          input_signatures = tuple(input_signatures),
+        )],
+        transitive = [dep[yaspl_provider].transitive_modules for dep in ctx.attr.deps],
       ),
     ),
     DefaultInfo(
@@ -369,6 +378,7 @@ def yaspl_test(name, srcs=[], deps=[], size="medium", tags=[], data=[], args=[],
     source_rule_name = name,
     srcs = srcs,
     deps = deps,
+    target_compatible_with = target_compatible_with,
   )
 
   yaspl_prim_test(
@@ -390,6 +400,7 @@ def yaspl_binary(name, srcs=[], deps=[], target_compatible_with=[]):
     source_rule_name = name,
     srcs = srcs,
     deps = deps,
+    target_compatible_with = target_compatible_with,
   )
 
   yaspl_prim_binary(
@@ -397,6 +408,47 @@ def yaspl_binary(name, srcs=[], deps=[], target_compatible_with=[]):
     deps = [name + "_mainlib"],
     target_compatible_with = target_compatible_with,
   )
+
+def _wasm_transition_impl(settings, attr):
+  return {"//command_line_option:platforms": [str(Label("//constraints/platforms:wasm32_wasi"))]}
+
+wasm_transition = transition(
+  implementation = _wasm_transition_impl,
+  inputs = [],
+  outputs = ["//command_line_option:platforms"],
+)
+
+def _yaspl_wasm_artifact_impl(ctx):
+  binary_target = ctx.attr.binary[0]
+  wasm_files = binary_target[OutputGroupInfo].wasm.to_list()
+  if len(wasm_files) != 1:
+    fail("Expected exactly 1 wasm output file, got %d" % len(wasm_files))
+  src_wasm = wasm_files[0]
+  out_name = ctx.attr.out if ctx.attr.out else ctx.attr.name + ".wasm"
+  expected_short_path = (ctx.label.package + "/" + out_name) if ctx.label.package else out_name
+  expected_path = ctx.bin_dir.path + "/" + expected_short_path
+  if src_wasm.path == expected_path:
+    out = src_wasm
+  else:
+    out = ctx.actions.declare_file(out_name)
+    ctx.actions.symlink(output = out, target_file = src_wasm)
+  return [
+    DefaultInfo(
+      files = depset([out]),
+      runfiles = ctx.runfiles(files = [out]),
+    ),
+  ]
+
+yaspl_wasm_artifact = rule(
+  implementation = _yaspl_wasm_artifact_impl,
+  attrs = {
+    "binary": attr.label(
+      mandatory = True,
+      cfg = wasm_transition,
+    ),
+    "out": attr.string(default = ""),
+  },
+)
 
 def _node_test_impl(ctx):
   node_info = ctx.toolchains["@rules_nodejs//nodejs:toolchain_type"].nodeinfo

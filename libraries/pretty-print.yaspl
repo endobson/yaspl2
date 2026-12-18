@@ -9,7 +9,20 @@
 }
 (export
   (#:types Doc)
-  (#:values pretty-print doc-text doc-flush doc-append doc-choice))
+  (#:values pretty-print pretty-print/width pretty-print/best
+            doc-text doc-flush doc-append doc-choice))
+
+;; Pareto-frontier pretty printer for column-aligned `Doc` trees.
+;;
+;; Callers construct layout alternatives with `(doc-choice flat broken)`, placing
+;; the single-line layout in `a` (`flat`) and the multi-line indented layout in
+;; `b` (`broken`). `pretty-print` and `pretty-print/width` search the Pareto
+;; frontier of layouts fitting within the width limit and return the shortest one
+;; (or `(nothing)` if none fits). `pretty-print/best` falls back to a linear-time
+;; O(|doc|) pass that deterministically selects the second (`broken`) branch of
+;; every `doc-choice`, guaranteeing rendering never fails on wide tokens or deep
+;; indentation.
+
 (types
   (define-type Doc
     (doc-choice [a : Doc] [b : Doc])
@@ -20,6 +33,10 @@
     (content-text [text : Bytes])
     (content-flush [c : Content])
     (content-append [left : Content] [right : Content]))
+  ;; Summary metrics for a candidate rendered `Content`: `height` is the number
+  ;; of newlines, `max-width` is the longest line length relative to the start
+  ;; column, and `last-line-offset` is the final line length relative to the
+  ;; start column.
   (define-type Layout
     (layout
       [height : Int]
@@ -27,8 +44,14 @@
       [last-line-offset : Int]
       [content : Content])))
 
+;; Pretty-prints `doc` within 80 columns, returning `(nothing)` if no layout fits.
 (define (pretty-print [doc : Doc]) : (Maybe (JoinList Bytes))
-  (case (sort (doc->layouts doc)
+  (pretty-print/width doc 80))
+
+;; Pretty-prints `doc` within `max-width` columns using a Pareto-frontier search
+;; minimizing height, returning `(nothing)` if no layout fits within `max-width`.
+(define (pretty-print/width [doc : Doc] [max-width : Int]) : (Maybe (JoinList Bytes))
+  (case (sort (doc->layouts doc max-width)
               (lambda ([l : Layout] [r : Layout])
                     (case (tuple2 l r)
                       [(tuple2 (layout hl _ _ _) (layout hr _ _ _))
@@ -36,27 +59,50 @@
     [(empty) (nothing)]
     [(cons (layout _ _ _ content) _) (just (render-content content))]))
 
-(define (doc->layouts [doc : Doc]) : (List Layout)
+;; Pretty-prints `doc` within `max-width` columns, falling back to an O(|doc|)
+;; rendering that picks the second (broken) branch of every `doc-choice` when no
+;; layout fits within `max-width`.
+(define (pretty-print/best [doc : Doc] [max-width : Int]) : (JoinList Bytes)
+  (case (pretty-print/width doc max-width)
+    [(just rendered) rendered]
+    [(nothing) (render-content (doc->broken-content doc))]))
+
+;; Deterministically lowers `doc` to `Content` in O(|doc|) time by always
+;; choosing the second branch of each `doc-choice`.
+(define (doc->broken-content [doc : Doc]) : Content
+  (case doc
+    [(doc-text text) (content-text text)]
+    [(doc-flush d) (content-flush (doc->broken-content d))]
+    [(doc-choice _ b) (doc->broken-content b)]
+    [(doc-append l r)
+     (content-append (doc->broken-content l) (doc->broken-content r))]))
+
+(define (doc->layouts [doc : Doc] [max-width : Int]) : (List Layout)
   (pareto-frontier
-    (filter layout-valid?
+    (filter
+      (lambda ([l : Layout]) (layout-valid? l max-width))
       (case doc
         [(doc-text text)
          (varargs list (layout 0 (bytes-length text) (bytes-length text) (content-text text)))]
         [(doc-flush doc)
-         (map layout-flush (doc->layouts doc))]
+         (map layout-flush (doc->layouts doc max-width))]
         [(doc-choice a b)
-         (append (doc->layouts a) (doc->layouts b))]
+         (append (doc->layouts a max-width) (doc->layouts b max-width))]
         [(doc-append l r)
-         (match-define l-layouts (doc->layouts l))
-         (match-define r-layouts (doc->layouts r))
-         (append*
-           (map
-             (lambda ([l-layout : Layout])
-               (map
-                 (lambda ([r-layout : Layout])
-                   (layout-append l-layout r-layout))
-                 r-layouts))
-             l-layouts))]))))
+         (case (doc->layouts l max-width)
+           [(empty) (empty)]
+           [l-layouts
+            (case (doc->layouts r max-width)
+              [(empty) (empty)]
+              [r-layouts
+               (append*
+                 (map
+                   (lambda ([l-layout : Layout])
+                     (map
+                       (lambda ([r-layout : Layout])
+                         (layout-append l-layout r-layout))
+                       r-layouts))
+                   l-layouts))])])]))))
 
 
 (define (layout-flush [l : Layout]) : Layout
@@ -107,8 +153,7 @@
           [(tuple2 (lifted-int indent) text-r)
            (tuple2 (lifted-int indent) (append-jl text-l text-r))])])]))
 
-(define (layout-valid? [l : Layout]) : Boolean
-  (match-define num-columns 80)
+(define (layout-valid? [l : Layout] [num-columns : Int]) : Boolean
   (case l
     [(layout _ max-width _ _)
      (<= max-width num-columns)]))
