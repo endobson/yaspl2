@@ -176,6 +176,7 @@ yaspl_test(
         "//libraries/data:source-location",
         "//libraries/data:tuples",
         "//libraries/formats:wasm-linker",
+        "//libraries/formats:wasm-object-test-helpers",
         "//libraries/formats:web-assembly",
         "//libraries/formats:web-assembly-object",
         "//libraries/formats:web-assembly-object-writer",
@@ -187,7 +188,10 @@ yaspl_test(
 node_test(
     name = "core-wasm-execution-test",
     size = "small",
-    data = [":lower-to-wasm-test"],
+    data = [
+        ":lower-to-wasm-test",
+        "//libraries/yaspl:wasm-test-harness.mjs",
+    ],
     script = "core-wasm-execution-test.mjs",
     target_compatible_with = ["@platforms//cpu:x86_64"],
     testonly = 0,

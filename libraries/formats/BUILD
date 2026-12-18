@@ -239,12 +239,14 @@ yaspl_test(
     srcs = ["wasm-linker-test.yaspl"],
     deps = [
         ":wasm-linker",
+        ":wasm-object-test-helpers",
         ":web-assembly",
         ":web-assembly-object",
         ":web-assembly-object-writer",
         "//libraries:yunit",
         "//libraries/data:bytes",
         "//libraries/data:either",
+        "//libraries/data:join-list",
         "//libraries/data:lifted-primitives",
         "//libraries/data:list",
         "//libraries/data:maybe",
@@ -269,6 +271,21 @@ yaspl_bootstrap_library(
         "//libraries/data:ordering",
         "//libraries/data:set",
         "//libraries/data:tuples",
+    ],
+)
+
+yaspl_library(
+    name = "wasm-object-test-helpers",
+    srcs = ["wasm-object-test-helpers.yaspl"],
+    deps = [
+        ":web-assembly",
+        ":web-assembly-object",
+        ":web-assembly-object-writer",
+        "//libraries:yunit",
+        "//libraries/data:bytes",
+        "//libraries/data:either",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
     ],
 )
 

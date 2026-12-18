@@ -176,6 +176,7 @@ yaspl_test(
         "//libraries/data:list",
         "//libraries/data:maybe",
         "//libraries/formats:wasm-linker",
+        "//libraries/formats:wasm-object-test-helpers",
         "//libraries/formats:web-assembly",
         "//libraries/formats:web-assembly-object",
         "//libraries/formats:web-assembly-object-writer",
@@ -188,6 +189,7 @@ node_test(
     data = [
         ":intermediate-to-wasm-test",
         ":wasi-runner.mjs",
+        ":wasm-test-harness.mjs",
     ],
     script = "wasm-execution-test.mjs",
     target_compatible_with = ["@platforms//cpu:x86_64"],
@@ -466,7 +468,10 @@ yaspl_bootstrap_library(
     ],
 )
 
-exports_files(["wasi-runner.mjs"])
+exports_files([
+    "wasi-runner.mjs",
+    "wasm-test-harness.mjs",
+])
 
 test_suite(
     name = "package_tests",
