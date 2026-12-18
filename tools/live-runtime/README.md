@@ -134,17 +134,21 @@ The four elements of each entry are:
 | [`stdlib-loader.yaspl`](stdlib-loader.yaspl) | `:stdlib-loader` | Lazy zero-copy `YSB1` transitive closure loader and collision/integrity validator |
 | [`compiler.yaspl`](compiler.yaspl) | `:compiler_lib` | In-memory UTF-8/parse/typecheck/IR/Wasm-codegen/link pipeline (`compile-request->response`) |
 | [`compiler-main.yaspl`](compiler-main.yaspl) | `:compiler`, `:compiler-wasm` | WASI stdin→stdout framing entrypoint and `yaspl_wasm_artifact` (`compiler.wasm`) |
+| [`web/index.html`](web/index.html), [`web/styles.css`](web/styles.css) | — | Browser playground HTML/CSS layout (relative asset URLs) |
+| [`web/examples.js`](web/examples.js) | — | 6 built-in YASPL playground example programs and default stdin |
+| [`web/app.js`](web/app.js) | — | Browser UI entrypoint driving `runtime.js` with streaming output and analysis views |
 | [`web/protocol.js`](web/protocol.js) | — | Matching JS `u32_le` `encodeRequest` / `decodeResponse` framing codec for browser/Node hosts |
 | [`web/wasi.js`](web/wasi.js) | — | Browser WASI preview1 sandbox with bounded stdout/stderr caps, streaming metadata, and FS errno stubs |
 | [`web/worker.js`](web/worker.js) | — | Web Worker message handler (`createWorkerHandler`) with throttled UTF-8 streaming |
 | [`web/runtime.js`](web/runtime.js) | — | Promise-based worker lifecycle wrapper (`createWorkerRuntime`) with timeout, cancel, and respawn |
 | [`rules.bzl`](rules.bzl) | — | `_stdlib_module_aspect` and `yaspl_wasm_stdlib_bundle` Starlark rule |
-| [`BUILD`](BUILD) | `:stdlib-bundle`, `:package_tests`, `:package_binaries` | Builds `stdlib.bin` / `compiler.wasm` and registers package tests/binaries |
+| [`BUILD`](BUILD) | `:stdlib-bundle`, `:static-site`, `:static-site-files`, `:package_tests`, `:package_binaries` | Builds `stdlib.bin`, `compiler.wasm`, flat 10-file `static-site.tar`, and registers package tests/binaries |
 | [`tests/protocol-test.yaspl`](tests/protocol-test.yaspl) | `:protocol-test` | Round-trip, bounds, DAG invariant, and error-path tests for `protocol.yaspl` |
 | [`tests/pack-stdlib-test.yaspl`](tests/pack-stdlib-test.yaspl) | `:pack-stdlib-test` | Manifest parsing, validation, tie-breaking toposort, and cycle-rejection tests |
 | [`tests/compiler-test.yaspl`](tests/compiler-test.yaspl) | `:compiler-test` | Unit tests for `module-summary`, `stdlib-loader`, and `compile-request->response` |
 | [`tests/compiler-wasm-test.mjs`](tests/compiler-wasm-test.mjs) | `:compiler-wasm-test` | End-to-end `node:wasi` integration test driving `compiler.wasm` + `stdlib.bin` via `web/protocol.js` |
 | [`tests/wasi-and-worker-test.mjs`](tests/wasi-and-worker-test.mjs) | `:wasi-and-worker-test` | Browser WASI sandbox and Web Worker lifecycle/cancellation tests over `node:worker_threads` |
+| [`tests/static-site-and-examples-test.mjs`](tests/static-site-and-examples-test.mjs) | `:static-site-and-examples-test` | Verifies flat 10-file `static-site.tar`, relative URLs, and compiles/runs all 6 built-in examples |
 
 ---
 
@@ -157,6 +161,6 @@ bazel test //tools/live-runtime/...
 # Run Wasm-compatible live-runtime unit tests under wasm32_wasi
 bazel test --platforms=//constraints/platforms:wasm32_wasi //tools/live-runtime/...
 
-# Build the precompiled wasm32_wasi stdlib bundle (stdlib.bin) and compiler.wasm
-bazel build //tools/live-runtime:stdlib-bundle //tools/live-runtime:compiler-wasm
+# Build the precompiled stdlib bundle, compiler.wasm, and flat static-site tarball
+bazel build //tools/live-runtime:stdlib-bundle //tools/live-runtime:compiler-wasm //tools/live-runtime:static-site
 ```
