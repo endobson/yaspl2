@@ -135,12 +135,16 @@ The four elements of each entry are:
 | [`compiler.yaspl`](compiler.yaspl) | `:compiler_lib` | In-memory UTF-8/parse/typecheck/IR/Wasm-codegen/link pipeline (`compile-request->response`) |
 | [`compiler-main.yaspl`](compiler-main.yaspl) | `:compiler`, `:compiler-wasm` | WASI stdin→stdout framing entrypoint and `yaspl_wasm_artifact` (`compiler.wasm`) |
 | [`web/protocol.js`](web/protocol.js) | — | Matching JS `u32_le` `encodeRequest` / `decodeResponse` framing codec for browser/Node hosts |
+| [`web/wasi.js`](web/wasi.js) | — | Browser WASI preview1 sandbox with bounded stdout/stderr caps, streaming metadata, and FS errno stubs |
+| [`web/worker.js`](web/worker.js) | — | Web Worker message handler (`createWorkerHandler`) with throttled UTF-8 streaming |
+| [`web/runtime.js`](web/runtime.js) | — | Promise-based worker lifecycle wrapper (`createWorkerRuntime`) with timeout, cancel, and respawn |
 | [`rules.bzl`](rules.bzl) | — | `_stdlib_module_aspect` and `yaspl_wasm_stdlib_bundle` Starlark rule |
 | [`BUILD`](BUILD) | `:stdlib-bundle`, `:package_tests`, `:package_binaries` | Builds `stdlib.bin` / `compiler.wasm` and registers package tests/binaries |
 | [`tests/protocol-test.yaspl`](tests/protocol-test.yaspl) | `:protocol-test` | Round-trip, bounds, DAG invariant, and error-path tests for `protocol.yaspl` |
 | [`tests/pack-stdlib-test.yaspl`](tests/pack-stdlib-test.yaspl) | `:pack-stdlib-test` | Manifest parsing, validation, tie-breaking toposort, and cycle-rejection tests |
 | [`tests/compiler-test.yaspl`](tests/compiler-test.yaspl) | `:compiler-test` | Unit tests for `module-summary`, `stdlib-loader`, and `compile-request->response` |
 | [`tests/compiler-wasm-test.mjs`](tests/compiler-wasm-test.mjs) | `:compiler-wasm-test` | End-to-end `node:wasi` integration test driving `compiler.wasm` + `stdlib.bin` via `web/protocol.js` |
+| [`tests/wasi-and-worker-test.mjs`](tests/wasi-and-worker-test.mjs) | `:wasi-and-worker-test` | Browser WASI sandbox and Web Worker lifecycle/cancellation tests over `node:worker_threads` |
 
 ---
 
