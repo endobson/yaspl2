@@ -462,7 +462,10 @@ node_test(
     name = "prim-wasm-execution-test",
     size = "small",
     data = [
+        ":prim-language-compiler",
+        ":prim-language-library-compiler",
         ":prim-to-wasm-test",
+        "//libraries:linker",
         "//libraries/yaspl:wasi-runner.mjs",
     ],
     script = "prim-wasm-execution-test.mjs",
