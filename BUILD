@@ -29,6 +29,7 @@ ALL_PACKAGES = [
     "//tools",
     "//tools/doc-server",
     "//tools/gcs-server",
+    "//tools/live-runtime",
     "//tools/objdump",
     "//tools/shell",
     "//tools/web-calculator",
