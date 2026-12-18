@@ -14,6 +14,9 @@ package(
 
 exports_files([
     "web/protocol.js",
+    "web/runtime.js",
+    "web/wasi.js",
+    "web/worker.js",
 ])
 
 yaspl_library(
@@ -258,6 +261,22 @@ node_test(
         "web/protocol.js",
     ],
     script = "tests/compiler-wasm-test.mjs",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    testonly = False,
+)
+
+node_test(
+    name = "wasi-and-worker-test",
+    size = "small",
+    data = [
+        ":compiler-wasm",
+        ":stdlib-bundle",
+        "web/protocol.js",
+        "web/runtime.js",
+        "web/wasi.js",
+        "web/worker.js",
+    ],
+    script = "tests/wasi-and-worker-test.mjs",
     target_compatible_with = ["@platforms//cpu:x86_64"],
     testonly = False,
 )
