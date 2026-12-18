@@ -35,6 +35,7 @@
   (either)
   (formats web-assembly)
   (formats web-assembly-object)
+  (io)
   (list)
   (maybe)
   (module-name)
@@ -1353,20 +1354,162 @@
            (lifted-module->wasm-object huge-size-mod)
            #"Mutable data constant size out of Wasm32 range"))))))
 
-(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
-  (yunit/main stderr
+(define (make-exit-main-stub-object [target-closure-sym : Bytes]) : WasmObject
+  (match-define start-type (function-type (empty) (empty)))
+  (match-define proc-exit-type (function-type (varargs list (i32)) (empty)))
+  (match-define call0-type (expected-closure-type 0))
+  (match-define (tuple2 body relocs)
+    (encode-function-body/relocs
+      (varargs list (i64))
+      (varargs list
+        (reloc-const-i64-memory-addr-inst 2 0)
+        (local-set-inst 0)
+        (local-get-inst 0)
+        (local-get-inst 0)
+        (wrap-i64-i32-inst)
+        (load-i64-inst 3 8)
+        (wrap-i64-i32-inst)
+        (reloc-call-indirect-inst 2 0)
+        (wrap-i64-i32-inst)
+        (reloc-call-inst 0 0)
+        (unreachable-inst))))
+  (match-define start-flags
+    (bitwise-ior (wasm-sym-exported) (wasm-sym-no-strip)))
+  (wasm-object
+    (varargs list start-type proc-exit-type call0-type)
     (varargs list
-      (test-case #"empty module lowers, roundtrips, and has empty types/symbols" check-empty-module)
-      (test-case #"all 3 constants, custom alignment, empty bytes, and size=0" check-constants-and-alignments)
-      (test-case #"code relocations and symbol deduplication" check-code-relocs-and-symbol-dedup)
-      (test-case #"signed and unsigned narrow/wide packed memory ops" check-memory-widths-signed-and-unsigned)
-      (test-case #"packed structs and stride/zero-size array indexing" check-packed-structs-and-arrays)
-      (test-case #"all 17 binops (unsigned U64) and not-op" check-all-17-binops-and-not)
-      (test-case #"int literals and high-bit i64 SLEB128 normalization" check-int-literals-and-high-bit-i64)
-      (test-case #"direct cast-expr and deduplicated imported global-var-expr" check-direct-cast-expr-and-imported-global)
-      (test-case #"control flow statements, 64-bit truthiness, and fallthrough unreachable" check-control-flow-and-truthiness)
-      (test-case #"nested calls, closure ABI temps, and max-arity from higher-arity call" check-nested-calls-and-max-arity)
-      (test-case #"byte-exact serialize/deserialize roundtrip on rich module" check-serialize-deserialize-roundtrip-full)
-      (test-case #"link-wasm-objects with descriptor/main stubs and tail-call feature" check-link-wasm-objects-with-stubs)
-      (test-case #"foo/foo_closure and bar/bar_closure collision freedom" check-closure-name-collision-free)
-      (test-case #"frontend, p2align, duplicate symbol, and mutable-data size error paths" check-error-paths))))
+      (import #"env" #"__linear_memory" (memory-import (limits-min 0)))
+      (import #"env" #"__indirect_function_table" (table-import (funcref-reftype) (limits-min 0)))
+      (import #"wasi_snapshot_preview1" #"proc_exit" (function-import 1)))
+    (varargs list (wasm-object-function 0 body relocs))
+    (empty)
+    (empty)
+    (varargs list
+      (wasm-func-symbol (wasm-sym-undefined) 0 #"proc_exit")
+      (wasm-func-symbol start-flags 1 #"_start")
+      (wasm-data-symbol (wasm-sym-undefined) target-closure-sym (nothing)))
+    (varargs list (wasm-target-feature (feature-used) #"tail-call"))))
+
+(define (compile-and-link-exec-core [src : Bytes]) : (Either Bytes Bytes)
+  (case (compile-core->wasm-object src)
+    [(left err) (left err)]
+    [(right obj)
+     (link-wasm-objects
+       (varargs list
+         obj
+         (make-descriptor-stub-object)
+         (make-exit-main-stub-object #"yexecmod_entry_H_closure")))]))
+
+(define (highbit-literals-source) : Bytes
+  (bytes-append
+    (varargs list
+      #"#:module (execmod)\n#:import_module (prim)\n#:export_value entry\n"
+      #"#:define_function U64 entry() {\n"
+      #"  U64 hi_hex := #x8000000000000000;\n"
+      #"  U64 all1_hex := #xFFFFFFFFFFFFFFFF;\n"
+      #"  U64 dead_hex := #xDEADBEEFCAFEBABE;\n"
+      #"  U64 hi_dec := 9223372036854775808;\n"
+      #"  U64 max_dec := 18446744073709551615;\n"
+      #"  U64 max_s64 := #x7FFFFFFFFFFFFFFF;\n"
+      #"  if (hi_hex != (1 << 63)) { return 1; }\n"
+      #"  if (hi_hex != hi_dec) { return 2; }\n"
+      #"  if (all1_hex != (0 - 1)) { return 3; }\n"
+      #"  if (all1_hex != max_dec) { return 4; }\n"
+      #"  if ((dead_hex >> 32) != #xDEADBEEF) { return 5; }\n"
+      #"  if ((dead_hex & #xFFFFFFFF) != #xCAFEBABE) { return 6; }\n"
+      #"  if (!(hi_hex > max_s64)) { return 7; }\n"
+      #"  if (!(all1_hex > hi_hex)) { return 8; }\n"
+      #"  if (!(max_s64 < hi_dec)) { return 9; }\n"
+      #"  if ((all1_hex / 2) != max_s64) { return 10; }\n"
+      #"  if ((all1_hex % 10) != 5) { return 11; }\n"
+      #"  if ((hi_dec / 2) != #x4000000000000000) { return 12; }\n"
+      #"  if ((hi_dec % 3) != 2) { return 13; }\n"
+      #"  if ((hi_hex >> 1) != #x4000000000000000) { return 14; }\n"
+      #"  return 0;\n}\n")))
+
+(define (many-locals-source) : Bytes
+  (bytes-append
+    (varargs list
+      #"#:module (execmod)\n#:import_module (prim)\n#:export_value entry\n"
+      #"#:define_function U64 sum150(U64 seed) {\n"
+      #"  U64 l0 := seed + 0; U64 l1 := seed + 1; U64 l2 := seed + 2; U64 l3 := seed + 3; U64 l4 := seed + 4;\n"
+      #"  U64 l5 := seed + 5; U64 l6 := seed + 6; U64 l7 := seed + 7; U64 l8 := seed + 8; U64 l9 := seed + 9;\n"
+      #"  U64 l10 := seed + 10; U64 l11 := seed + 11; U64 l12 := seed + 12; U64 l13 := seed + 13; U64 l14 := seed + 14;\n"
+      #"  U64 l15 := seed + 15; U64 l16 := seed + 16; U64 l17 := seed + 17; U64 l18 := seed + 18; U64 l19 := seed + 19;\n"
+      #"  U64 l20 := seed + 20; U64 l21 := seed + 21; U64 l22 := seed + 22; U64 l23 := seed + 23; U64 l24 := seed + 24;\n"
+      #"  U64 l25 := seed + 25; U64 l26 := seed + 26; U64 l27 := seed + 27; U64 l28 := seed + 28; U64 l29 := seed + 29;\n"
+      #"  U64 l30 := seed + 30; U64 l31 := seed + 31; U64 l32 := seed + 32; U64 l33 := seed + 33; U64 l34 := seed + 34;\n"
+      #"  U64 l35 := seed + 35; U64 l36 := seed + 36; U64 l37 := seed + 37; U64 l38 := seed + 38; U64 l39 := seed + 39;\n"
+      #"  U64 l40 := seed + 40; U64 l41 := seed + 41; U64 l42 := seed + 42; U64 l43 := seed + 43; U64 l44 := seed + 44;\n"
+      #"  U64 l45 := seed + 45; U64 l46 := seed + 46; U64 l47 := seed + 47; U64 l48 := seed + 48; U64 l49 := seed + 49;\n"
+      #"  U64 l50 := seed + 50; U64 l51 := seed + 51; U64 l52 := seed + 52; U64 l53 := seed + 53; U64 l54 := seed + 54;\n"
+      #"  U64 l55 := seed + 55; U64 l56 := seed + 56; U64 l57 := seed + 57; U64 l58 := seed + 58; U64 l59 := seed + 59;\n"
+      #"  U64 l60 := seed + 60; U64 l61 := seed + 61; U64 l62 := seed + 62; U64 l63 := seed + 63; U64 l64 := seed + 64;\n"
+      #"  U64 l65 := seed + 65; U64 l66 := seed + 66; U64 l67 := seed + 67; U64 l68 := seed + 68; U64 l69 := seed + 69;\n"
+      #"  U64 l70 := seed + 70; U64 l71 := seed + 71; U64 l72 := seed + 72; U64 l73 := seed + 73; U64 l74 := seed + 74;\n"
+      #"  U64 l75 := seed + 75; U64 l76 := seed + 76; U64 l77 := seed + 77; U64 l78 := seed + 78; U64 l79 := seed + 79;\n"
+      #"  U64 l80 := seed + 80; U64 l81 := seed + 81; U64 l82 := seed + 82; U64 l83 := seed + 83; U64 l84 := seed + 84;\n"
+      #"  U64 l85 := seed + 85; U64 l86 := seed + 86; U64 l87 := seed + 87; U64 l88 := seed + 88; U64 l89 := seed + 89;\n"
+      #"  U64 l90 := seed + 90; U64 l91 := seed + 91; U64 l92 := seed + 92; U64 l93 := seed + 93; U64 l94 := seed + 94;\n"
+      #"  U64 l95 := seed + 95; U64 l96 := seed + 96; U64 l97 := seed + 97; U64 l98 := seed + 98; U64 l99 := seed + 99;\n"
+      #"  U64 l100 := seed + 100; U64 l101 := seed + 101; U64 l102 := seed + 102; U64 l103 := seed + 103; U64 l104 := seed + 104;\n"
+      #"  U64 l105 := seed + 105; U64 l106 := seed + 106; U64 l107 := seed + 107; U64 l108 := seed + 108; U64 l109 := seed + 109;\n"
+      #"  U64 l110 := seed + 110; U64 l111 := seed + 111; U64 l112 := seed + 112; U64 l113 := seed + 113; U64 l114 := seed + 114;\n"
+      #"  U64 l115 := seed + 115; U64 l116 := seed + 116; U64 l117 := seed + 117; U64 l118 := seed + 118; U64 l119 := seed + 119;\n"
+      #"  U64 l120 := seed + 120; U64 l121 := seed + 121; U64 l122 := seed + 122; U64 l123 := seed + 123; U64 l124 := seed + 124;\n"
+      #"  U64 l125 := seed + 125; U64 l126 := seed + 126; U64 l127 := seed + 127; U64 l128 := seed + 128; U64 l129 := seed + 129;\n"
+      #"  U64 l130 := seed + 130; U64 l131 := seed + 131; U64 l132 := seed + 132; U64 l133 := seed + 133; U64 l134 := seed + 134;\n"
+      #"  U64 l135 := seed + 135; U64 l136 := seed + 136; U64 l137 := seed + 137; U64 l138 := seed + 138; U64 l139 := seed + 139;\n"
+      #"  U64 l140 := seed + 140; U64 l141 := seed + 141; U64 l142 := seed + 142; U64 l143 := seed + 143; U64 l144 := seed + 144;\n"
+      #"  U64 l145 := seed + 145; U64 l146 := seed + 146; U64 l147 := seed + 147; U64 l148 := seed + 148; U64 l149 := seed + 149;\n"
+      #"  return (((l0 + l127) + (l128 + l149)) + (l63 + l64));\n}\n"
+      #"#:define_function U64 entry() {\n"
+      #"  if ((sum150(10)) == 591) { return 0; }\n  return 1;\n}\n")))
+
+(define (emit-wasm-case [name : Bytes]) : (Either Bytes Bytes)
+  (cond
+    [(bytes=? name #"highbit_literals")
+     (compile-and-link-exec-core (highbit-literals-source))]
+    [(bytes=? name #"many_locals")
+     (compile-and-link-exec-core (many-locals-source))]
+    [(bytes=? name #"trap_div0")
+     (compile-and-link-exec-core
+       #"#:module (execmod) #:import_module (prim) #:export_value entry #:define_function U64 entry() { U64 z := 0; return 10 / z; }")]
+    [(bytes=? name #"trap_rem0")
+     (compile-and-link-exec-core
+       #"#:module (execmod) #:import_module (prim) #:export_value entry #:define_function U64 entry() { U64 z := 0; return 10 % z; }")]
+    [(bytes=? name #"trap_fallthrough")
+     (compile-and-link-exec-core
+       #"#:module (execmod) #:import_module (prim) #:export_value entry #:define_function U64 entry() { U64 x := 0; if (x == 1) { return 99; } }")]
+    [else
+     (left (bytes-append (varargs list #"Unknown test case: " name)))]))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (case (args->list args)
+    [(cons _ (cons case-name (empty)))
+     (case (emit-wasm-case case-name)
+       [(left err)
+        (begin
+          (write-line err stderr)
+          1)]
+       [(right wasm-bytes)
+        (begin
+          (write-all-bytes wasm-bytes stdout)
+          0)])]
+    [_
+     (yunit/main stderr
+       (varargs list
+         (test-case #"empty module lowers, roundtrips, and has empty types/symbols" check-empty-module)
+         (test-case #"all 3 constants, custom alignment, empty bytes, and size=0" check-constants-and-alignments)
+         (test-case #"code relocations and symbol deduplication" check-code-relocs-and-symbol-dedup)
+         (test-case #"signed and unsigned narrow/wide packed memory ops" check-memory-widths-signed-and-unsigned)
+         (test-case #"packed structs and stride/zero-size array indexing" check-packed-structs-and-arrays)
+         (test-case #"all 17 binops (unsigned U64) and not-op" check-all-17-binops-and-not)
+         (test-case #"int literals and high-bit i64 SLEB128 normalization" check-int-literals-and-high-bit-i64)
+         (test-case #"direct cast-expr and deduplicated imported global-var-expr" check-direct-cast-expr-and-imported-global)
+         (test-case #"control flow statements, 64-bit truthiness, and fallthrough unreachable" check-control-flow-and-truthiness)
+         (test-case #"nested calls, closure ABI temps, and max-arity from higher-arity call" check-nested-calls-and-max-arity)
+         (test-case #"byte-exact serialize/deserialize roundtrip on rich module" check-serialize-deserialize-roundtrip-full)
+         (test-case #"link-wasm-objects with descriptor/main stubs and tail-call feature" check-link-wasm-objects-with-stubs)
+         (test-case #"foo/foo_closure and bar/bar_closure collision freedom" check-closure-name-collision-free)
+         (test-case #"frontend, p2align, duplicate symbol, and mutable-data size error paths" check-error-paths)))]))

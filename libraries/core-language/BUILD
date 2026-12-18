@@ -1,5 +1,6 @@
 load(
     "//libraries:yaspl.bzl",
+    "node_test",
     "yaspl_binary",
     "yaspl_bootstrap_binary",
     "yaspl_bootstrap_library",
@@ -156,6 +157,7 @@ yaspl_test(
         ":sized-types",
         ":source-to-register",
         ":struct-info",
+        "//libraries:io",
         "//libraries:module-name",
         "//libraries:module-signature",
         "//libraries:prim-implementation",
@@ -179,6 +181,18 @@ yaspl_test(
         "//libraries/yaspl:var",
         "//libraries/yaspl:wasm-linker",
     ],
+)
+
+node_test(
+    name = "wasm-execution-test",
+    size = "small",
+    data = [
+        ":lower-to-wasm-test",
+        "//libraries/yaspl:wasi-runner.mjs",
+    ],
+    script = "wasm-execution-test.mjs",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    testonly = 0,
 )
 
 yaspl_bootstrap_library(
