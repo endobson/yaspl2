@@ -9,7 +9,20 @@
 }
 (export
   (#:types Doc)
-  (#:values pretty-print doc-text doc-flush doc-append doc-choice))
+  (#:values pretty-print pretty-print/width pretty-print/best
+            doc-text doc-flush doc-append doc-choice))
+
+;; Pareto-frontier pretty printer for column-aligned `Doc` trees.
+;;
+;; Callers construct layout alternatives with `(doc-choice a b)` in either order;
+;; `(doc-text text)` assumes single-line bytes containing no embedded newlines.
+;; `pretty-print` and `pretty-print/width` search the Pareto frontier of layouts
+;; fitting within the width limit and return the shortest one (or `(nothing)` if
+;; none fits). `pretty-print/best` performs the same search with local overflow
+;; fallback: whenever no candidate for a subtree fits within `max-width`, it keeps
+;; the single narrowest-overflow candidate at that subtree so unrelated siblings can
+;; still stay flat while preventing exponential blowup.
+
 (types
   (define-type Doc
     (doc-choice [a : Doc] [b : Doc])
@@ -20,6 +33,10 @@
     (content-text [text : Bytes])
     (content-flush [c : Content])
     (content-append [left : Content] [right : Content]))
+  ;; Summary metrics for a candidate rendered `Content`: `height` is the number
+  ;; of newlines, `max-width` is the longest line length relative to the start
+  ;; column, and `last-line-offset` is the final line length relative to the
+  ;; start column.
   (define-type Layout
     (layout
       [height : Int]
@@ -27,36 +44,98 @@
       [last-line-offset : Int]
       [content : Content])))
 
+;; Pretty-prints `doc` within 80 columns, returning `(nothing)` if no layout fits.
 (define (pretty-print [doc : Doc]) : (Maybe (JoinList Bytes))
-  (case (sort (doc->layouts doc)
-              (lambda ([l : Layout] [r : Layout])
-                    (case (tuple2 l r)
-                      [(tuple2 (layout hl _ _ _) (layout hr _ _ _))
-                       (< hl hr)])))
-    [(empty) (nothing)]
-    [(cons (layout _ _ _ content) _) (just (render-content content))]))
+  (pretty-print/width doc 80))
 
-(define (doc->layouts [doc : Doc]) : (List Layout)
-  (pareto-frontier
-    (filter layout-valid?
-      (case doc
-        [(doc-text text)
-         (varargs list (layout 0 (bytes-length text) (bytes-length text) (content-text text)))]
-        [(doc-flush doc)
-         (map layout-flush (doc->layouts doc))]
-        [(doc-choice a b)
-         (append (doc->layouts a) (doc->layouts b))]
-        [(doc-append l r)
-         (match-define l-layouts (doc->layouts l))
-         (match-define r-layouts (doc->layouts r))
-         (append*
-           (map
-             (lambda ([l-layout : Layout])
+;; Pretty-prints `doc` within `max-width` columns using a Pareto-frontier search
+;; minimizing height, returning `(nothing)` if no layout fits within `max-width`.
+(define (pretty-print/width [doc : Doc] [max-width : Int]) : (Maybe (JoinList Bytes))
+  (case (doc->layouts doc max-width #f)
+    [(empty) (nothing)]
+    [(cons first rest)
+     (case (best-layout layout-valid-better? first rest)
+       [(layout _ _ _ content) (just (render-content content))])]))
+
+;; Pretty-prints `doc` within `max-width` columns, keeping the shortest valid layout
+;; when one exists and otherwise falling back locally at overflowing subtrees to the
+;; narrowest available layout.
+(define (pretty-print/best [doc : Doc] [max-width : Int]) : (JoinList Bytes)
+  (case (doc->layouts doc max-width #t)
+    [(empty) (empty-jl)]
+    [(cons first rest)
+     (case (best-layout layout-valid-better? first rest)
+       [(layout _ _ _ content) (render-content content)])]))
+
+;; Selects the best `Layout` from a non-empty list using strict predicate `better?`.
+(define (best-layout [better? : (Layout Layout -> Boolean)] [best : Layout] [rest : (List Layout)])
+  : Layout
+  (case rest
+    [(empty) best]
+    [(cons cand rest)
+     (best-layout better? (if (better? cand best) cand best) rest)]))
+
+;; Preference order for layouts that fit within `max-width`: shortest height first,
+;; breaking ties by narrower `max-width` and then smaller `last-line-offset`.
+(define (layout-valid-better? [a : Layout] [b : Layout]) : Boolean
+  (match-define (layout ha wa la _) a)
+  (match-define (layout hb wb lb _) b)
+  (cond
+    [(not (= ha hb)) (< ha hb)]
+    [(not (= wa wb)) (< wa wb)]
+    [else (< la lb)]))
+
+;; Preference order for overflowing subtrees: narrowest `max-width` first,
+;; breaking ties by shorter height and then smaller `last-line-offset`.
+(define (layout-overflow-better? [a : Layout] [b : Layout]) : Boolean
+  (match-define (layout ha wa la _) a)
+  (match-define (layout hb wb lb _) b)
+  (cond
+    [(not (= wa wb)) (< wa wb)]
+    [(not (= ha hb)) (< ha hb)]
+    [else (< la lb)]))
+
+;; Computes the Pareto frontier of `Layout` candidates for `doc` within `max-width`.
+;; When `allow-overflow?` is `#t` and no candidate fits, keeps the single best
+;; overflowing candidate under `layout-overflow-better?`.
+(define (doc->layouts [doc : Doc] [max-width : Int] [allow-overflow? : Boolean]) : (List Layout)
+  (match-define candidates : (List Layout)
+    (case doc
+      [(doc-text text)
+       (varargs list (layout 0 (bytes-length text) (bytes-length text) (content-text text)))]
+      [(doc-flush doc)
+       (map layout-flush (doc->layouts doc max-width allow-overflow?))]
+      [(doc-choice a b)
+       (append (doc->layouts a max-width allow-overflow?)
+               (doc->layouts b max-width allow-overflow?))]
+      [(doc-append l r)
+       (case (doc->layouts l max-width allow-overflow?)
+         [(empty) (empty)]
+         [l-layouts
+          (case (doc->layouts r max-width allow-overflow?)
+            [(empty) (empty)]
+            [r-layouts
+             (append*
                (map
-                 (lambda ([r-layout : Layout])
-                   (layout-append l-layout r-layout))
-                 r-layouts))
-             l-layouts))]))))
+                 (lambda ([l-layout : Layout])
+                   (map
+                     (lambda ([r-layout : Layout])
+                       (layout-append l-layout r-layout))
+                     r-layouts))
+                 l-layouts))])])]))
+  (match-define valid
+    (filter
+      (lambda ([l : Layout]) (layout-valid? l max-width))
+      candidates))
+  (case valid
+    [(cons _ _) (pareto-frontier valid)]
+    [(empty)
+     (if allow-overflow?
+         (case candidates
+           [(empty) (empty)]
+           [(cons first rest)
+            (varargs list (best-layout layout-overflow-better? first rest))])
+         (empty))]))
 
 
 (define (layout-flush [l : Layout]) : Layout
@@ -107,8 +186,7 @@
           [(tuple2 (lifted-int indent) text-r)
            (tuple2 (lifted-int indent) (append-jl text-l text-r))])])]))
 
-(define (layout-valid? [l : Layout]) : Boolean
-  (match-define num-columns 80)
+(define (layout-valid? [l : Layout] [num-columns : Int]) : Boolean
   (case l
     [(layout _ max-width _ _)
      (<= max-width num-columns)]))

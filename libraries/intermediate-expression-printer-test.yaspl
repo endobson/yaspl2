@@ -1,0 +1,631 @@
+#:module (intermediate-expression-printer-test)
+#:import {
+  (byte-escapes)
+  (bytes)
+  (data lifted-primitives)
+  (dict)
+  (either)
+  (intermediate-expression)
+  (intermediate-expression-printer)
+  (intermediate-language)
+  (join-list)
+  (list)
+  (maybe)
+  (module-name)
+  (pretty-printer)
+  (prim)
+  (prim-types)
+  (top-level-name)
+  (variant-info)
+  (yaspl math-operations)
+  (yaspl var)
+  (yunit)
+}
+(export
+  (#:values main))
+
+;; Unit tests for `(intermediate-expression-printer)` covering all 26
+;; `Expression` constructors, all 4 `ConstantDefinition` constructors,
+;; `FunctionDefinition`, `print-intermediate-module`, multi-line wrapping,
+;; >80-column overflow fallback, width-aware let/case choices, exhaustive
+;; byte literal escaping, and deeply nested expressions.
+
+(types)
+
+(define (jl->bytes [jl : (JoinList Bytes)]) : Bytes
+  (bytes-append (jl->list jl)))
+
+(define (render-doc [d : Doc] [width : Int]) : Bytes
+  (jl->bytes (pretty-print/best d width)))
+
+(define (check-no-nyi [output : Bytes]) : (Maybe FailedAssertion)
+  (cond
+    [(or (bytes-contains? output #"NYI")
+         (or (bytes-contains? output #"nyi")
+             (bytes-contains? output #"Unrenderable")))
+     (just (failure (bytes-append (varargs list #"Unexpected NYI/Unrenderable in output:\n" output))))]
+    [else (nothing)]))
+
+(define (expr-test [name : Bytes] [e : Expression] [expected : Bytes]) : TestCase
+  (expr-width-test name e 80 expected))
+
+(define (expr-width-test [name : Bytes] [e : Expression] [width : Int] [expected : Bytes])
+  : TestCase
+  (test-case name
+    (lambda ()
+      (match-define output (render-doc (print-intermediate-expression e) width))
+      (case (check-no-nyi output)
+        [(just f) (just f)]
+        [(nothing)
+         (if (bytes=? output expected)
+             (nothing)
+             (just (failure
+                     (bytes-append
+                       (varargs list #"Output mismatch:\n" output #"\nExpected:\n" expected)))))]))))
+
+(define (const-test [name : Bytes] [c : ConstantDefinition] [expected : Bytes]) : TestCase
+  (test-case name
+    (lambda ()
+      (match-define output (render-doc (print-intermediate-constant c) 80))
+      (case (check-no-nyi output)
+        [(just f) (just f)]
+        [(nothing)
+         (if (bytes=? output expected)
+             (nothing)
+             (just (failure
+                     (bytes-append
+                       (varargs list #"Constant mismatch:\n" output #"\nExpected:\n" expected)))))]))))
+
+(define (fn-test [name : Bytes] [f : FunctionDefinition] [expected : Bytes]) : TestCase
+  (test-case name
+    (lambda ()
+      (match-define output (render-doc (print-intermediate-function f) 80))
+      (case (check-no-nyi output)
+        [(just f) (just f)]
+        [(nothing)
+         (if (bytes=? output expected)
+             (nothing)
+             (just (failure
+                     (bytes-append
+                       (varargs list #"Function mismatch:\n" output #"\nExpected:\n" expected)))))]))))
+
+(define (mod-test [name : Bytes] [m : Module] [expected : Bytes]) : TestCase
+  (test-case name
+    (lambda ()
+      (match-define output (print-intermediate-module m))
+      (case (check-no-nyi output)
+        [(just f) (just f)]
+        [(nothing)
+         (if (bytes=? output expected)
+             (nothing)
+             (just (failure
+                     (bytes-append
+                       (varargs list #"Module mismatch:\n" output #"\nExpected:\n" expected)))))]))))
+
+(define (sample-mod) : ModName
+  (mod-name (varargs list #"demo" #"mod")))
+
+(define (tln [local : Bytes]) : TopLevelName
+  (top-level-name (sample-mod) local))
+
+(define (v [name : Bytes] [n : Int]) : Var
+  (var name (var-number n)))
+
+;; Builds a bytes buffer containing printable ASCII, quotes, backslashes, CR/LF,
+;; and binary/control bytes (#x00, #x09, #x7F, #xFF) to test literal escaping.
+(define (special-bytes) : Bytes
+  (match-define b (make-bytes 11))
+  (begin
+    (bytes-set! b 0 (u8 #x41))  ;; A
+    (bytes-set! b 1 (u8 #x22))  ;; "
+    (bytes-set! b 2 (u8 #x5C))  ;; \
+    (bytes-set! b 3 (u8 #x0A))  ;; \n
+    (bytes-set! b 4 (u8 #x0D))  ;; \r
+    (bytes-set! b 5 (u8 #x00))  ;; \x00
+    (bytes-set! b 6 (u8 #x09))  ;; \x09
+    (bytes-set! b 7 (u8 #x7F))  ;; \x7F
+    (bytes-set! b 8 (u8 #xFF))  ;; \xFF
+    (bytes-set! b 9 (u8 #x7E))  ;; ~
+    (bytes-set! b 10 (u8 #x20)) ;; space
+    b))
+
+(define (all-256-bytes) : Bytes
+  (match-define b (make-bytes 256))
+  (fill-all-bytes! b 0))
+
+(define (fill-all-bytes! [b : Bytes] [i : Int]) : Bytes
+  (if (= i 256)
+      b
+      (begin
+        (bytes-set! b i (u8 i))
+        (fill-all-bytes! b (+ i 1)))))
+
+(define (all-printable-ascii? [bs : Bytes] [i : Int]) : Boolean
+  (if (= i (bytes-length bs))
+      #t
+      (let ([c (u8->s64 (bytes-ref bs i))])
+        (if (and (>= c #x20) (<= c #x7E))
+            (all-printable-ascii? bs (+ i 1))
+            #f))))
+
+;; Builds a deeply nested chain of `depth` alternating `let`, `if`, and calls to
+;; ensure Pareto-frontier layout completes quickly without combinatorial blowup.
+(define (build-deep-expr [depth : Int] [inner : Expression]) : Expression
+  (if (<= depth 0)
+      inner
+      (let ([step-var (v #"step" depth)])
+        (let-expr step-var
+          (if-expr
+            (prim-comparison-bin-op (less-than-op) (int-literal depth) (int-literal 100))
+            (call-function-expr #f (tln #"work") (varargs list (int-literal depth) (int-literal 1)))
+            (int-literal 0))
+          (build-deep-expr (- depth 1)
+            (prim-numeric-bin-op (add-op) (local-var-expr step-var) inner))))))
+
+(define (empty-exports) : Exports
+  (exports (empty) (empty) (empty) (empty)))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (match-define vx (v #"x" 0))
+  (match-define vy (v #"y" 1))
+  (match-define vz (v #"z" 2))
+  (match-define vj (v #"j" 3))
+  (match-define vinfo-cons
+    (variant-construction-info
+      (u8 2)
+      (tln #"pair_desc")
+      (varargs list (lifted-int 0) (lifted-int 1))))
+  (match-define vinfo-dest0
+    (variant-destruction-info
+      (u8 0)
+      (varargs list (lifted-u8 (u8 0)) (lifted-u8 (u8 1)))
+      (empty)))
+  (match-define vinfo-dest1
+    (variant-destruction-info
+      (u8 1)
+      (varargs list (lifted-u8 (u8 0)) (lifted-u8 (u8 1)))
+      (varargs list (lifted-int 0) (lifted-int 1))))
+  (yunit/main stderr
+    (varargs list
+      ;; 1. int-literal
+      (expr-test #"int-literal positive" (int-literal 42) #"42")
+      (expr-test #"int-literal negative" (int-literal (- 0 7)) #"-7")
+      ;; 2. boolean-literal
+      (expr-test #"boolean-literal true" (boolean-literal #t) #"#t")
+      (expr-test #"boolean-literal false" (boolean-literal #f) #"#f")
+      ;; 3. local-var-expr
+      (expr-test #"local-var-expr" (local-var-expr vx) #"x_0")
+      ;; 4. global-var-expr
+      (expr-test #"global-var-expr" (global-var-expr (tln #"helper")) #"(demo mod):helper")
+      ;; 5. if-expr (flat, wrapped, and nested block branch)
+      (expr-test #"if-expr flat"
+        (if-expr (boolean-literal #t) (int-literal 1) (int-literal 2))
+        #"(if #t 1 2)")
+      (expr-width-test #"if-expr wrapped at narrow width"
+        (if-expr (local-var-expr vx) (local-var-expr vy) (local-var-expr vz))
+        10
+        #"(if x_0\n  y_1\n  z_2)")
+      (expr-test #"if-expr with let branch forces multi-line"
+        (if-expr
+          (local-var-expr vx)
+          (let-expr vy (int-literal 1) (local-var-expr vy))
+          (int-literal 0))
+        #"(if x_0\n  (let ([y_1 1])\n    y_1)\n  0)")
+      ;; 6. begin-expr
+      (expr-test #"begin-expr multi"
+        (begin-expr
+          (varargs list
+            (call-function-expr #f (tln #"step1") (empty))
+            (call-function-expr #f (tln #"step2") (varargs list (local-var-expr vx))))
+          (int-literal 0))
+        #"(begin\n  (call (demo mod):step1)\n  (call (demo mod):step2 x_0)\n  0)")
+      (expr-test #"begin-expr single"
+        (begin-expr (empty) (int-literal 9))
+        #"(begin\n  9)")
+      ;; 7. create-closure-expr
+      (expr-test #"create-closure-expr empty"
+        (create-closure-expr (tln #"fn") (empty))
+        #"(create-closure (demo mod):fn)")
+      (expr-test #"create-closure-expr with args"
+        (create-closure-expr (tln #"fn") (varargs list (local-var-expr vx) (local-var-expr vy)))
+        #"(create-closure (demo mod):fn x_0 y_1)")
+      ;; 8. call-closure-expr
+      (expr-test #"call-closure-expr zero args"
+        (call-closure-expr #f (local-var-expr vx) (empty))
+        #"(call-closure x_0)")
+      (expr-test #"call-closure-expr zero args tail"
+        (call-closure-expr #t (local-var-expr vx) (empty))
+        #"(tail-call-closure x_0)")
+      (expr-test #"call-closure-expr non-tail"
+        (call-closure-expr #f (local-var-expr vx) (varargs list (local-var-expr vy)))
+        #"(call-closure x_0 y_1)")
+      (expr-test #"call-closure-expr tail"
+        (call-closure-expr #t (local-var-expr vx) (varargs list (local-var-expr vy) (local-var-expr vz)))
+        #"(tail-call-closure x_0 y_1 z_2)")
+      ;; 9. call-function-expr
+      (expr-test #"call-function-expr non-tail"
+        (call-function-expr #f (tln #"add") (varargs list (int-literal 1) (int-literal 2)))
+        #"(call (demo mod):add 1 2)")
+      (expr-test #"call-function-expr tail"
+        (call-function-expr #t (tln #"loop") (varargs list (local-var-expr vx)))
+        #"(tail-call (demo mod):loop x_0)")
+      (expr-width-test #"call-function-expr multi-line wrap"
+        (call-function-expr #f (tln #"compute")
+          (varargs list (local-var-expr vx) (local-var-expr vy) (local-var-expr vz)))
+        25
+        #"(call (demo mod):compute\n  x_0\n  y_1\n  z_2)")
+      ;; 10. halt-expr
+      (expr-test #"halt-expr" (halt-expr) #"(halt)")
+      ;; 11. let-expr
+      (expr-test #"let-expr short"
+        (let-expr vx (int-literal 1)
+          (let-expr vy (int-literal 2)
+            (prim-numeric-bin-op (add-op) (local-var-expr vx) (local-var-expr vy))))
+        #"(let ([x_0 1])\n  (let ([y_1 2])\n    (+ x_0 y_1)))")
+      (expr-test #"let-expr nested block rhs"
+        (let-expr vx (let-expr vy (int-literal 5) (local-var-expr vy))
+          (local-var-expr vx))
+        #"(let ([x_0\n    (let ([y_1 5])\n      y_1)])\n  x_0)")
+      (expr-test #"let-expr ~70-col header stays inline at width 80"
+        (let-expr (v #"long_binding_var" 0)
+          (call-function-expr #f (tln #"fn_123456789012")
+            (varargs list (local-var-expr vx) (local-var-expr vy)))
+          (local-var-expr (v #"long_binding_var" 0)))
+        #"(let ([long_binding_var_0 (call (demo mod):fn_123456789012 x_0 y_1)])\n  long_binding_var_0)")
+      (expr-width-test #"let-expr ~70-col header wraps header at width 50 keeping call flat"
+        (let-expr (v #"long_binding_var" 0)
+          (call-function-expr #f (tln #"fn_123456789012")
+            (varargs list (local-var-expr vx) (local-var-expr vy)))
+          (local-var-expr (v #"long_binding_var" 0)))
+        50
+        #"(let ([long_binding_var_0\n    (call (demo mod):fn_123456789012 x_0 y_1)])\n  long_binding_var_0)")
+      (expr-width-test #"let-expr ~70-col header wraps header and call at width 40"
+        (let-expr (v #"long_binding_var" 0)
+          (call-function-expr #f (tln #"fn_123456789012")
+            (varargs list (local-var-expr vx) (local-var-expr vy)))
+          (local-var-expr (v #"long_binding_var" 0)))
+        40
+        #"(let ([long_binding_var_0\n    (call (demo mod):fn_123456789012\n      x_0\n      y_1)])\n  long_binding_var_0)")
+      ;; 12. int-case-expr
+      (expr-test #"int-case-expr"
+        (int-case-expr
+          (local-var-expr vx)
+          (int-case-clause 10 (int-literal 1))
+          (default-case-clause (int-literal 0)))
+        #"(int-case x_0\n  [10 1]\n  [_ 0])")
+      (expr-test #"int-case-expr ~70-col clause stays inline at width 80"
+        (int-case-expr
+          (local-var-expr vx)
+          (int-case-clause 12345
+            (call-function-expr #f (tln #"compute_long_result_value_name")
+              (varargs list (local-var-expr vx) (local-var-expr vy) (local-var-expr vz))))
+          (default-case-clause (int-literal 0)))
+        #"(int-case x_0\n  [12345 (call (demo mod):compute_long_result_value_name x_0 y_1 z_2)]\n  [_ 0])")
+      (expr-width-test #"int-case-expr ~70-col clause wraps clause at width 66 keeping call flat"
+        (int-case-expr
+          (local-var-expr vx)
+          (int-case-clause 12345
+            (call-function-expr #f (tln #"compute_long_result_value_name")
+              (varargs list (local-var-expr vx) (local-var-expr vy) (local-var-expr vz))))
+          (default-case-clause (int-literal 0)))
+        66
+        #"(int-case x_0\n  [12345\n    (call (demo mod):compute_long_result_value_name x_0 y_1 z_2)]\n  [_ 0])")
+      (expr-width-test #"int-case-expr ~70-col clause wraps clause and call at width 40"
+        (int-case-expr
+          (local-var-expr vx)
+          (int-case-clause 12345
+            (call-function-expr #f (tln #"compute_long_result_value_name")
+              (varargs list (local-var-expr vx) (local-var-expr vy) (local-var-expr vz))))
+          (default-case-clause (int-literal 0)))
+        40
+        #"(int-case x_0\n  [12345\n    (call (demo mod):compute_long_result_value_name\n      x_0\n      y_1\n      z_2)]\n  [_ 0])")
+      ;; 13. bytes-case-expr
+      (expr-test #"bytes-case-expr"
+        (bytes-case-expr
+          (local-var-expr vx)
+          (bytes-case-clause (tln #"hello_bytes") (boolean-literal #t))
+          (default-case-clause (boolean-literal #f)))
+        #"(bytes-case x_0\n  [(demo mod):hello_bytes #t]\n  [_ #f])")
+      ;; 14. variant-case-expr
+      (expr-test #"variant-case-expr with default"
+        (variant-case-expr
+          (local-var-expr vx)
+          (varargs list
+            (variant-case-clause vinfo-dest0 (empty) (int-literal 0))
+            (variant-case-clause vinfo-dest1 (varargs list vy vz)
+              (prim-numeric-bin-op (add-op) (local-var-expr vy) (local-var-expr vz))))
+          (just (default-case-clause (halt-expr))))
+        #"(variant-case x_0\n  [(tag=0) 0]\n  [(tag=1 y_1 z_2) (+ y_1 z_2)]\n  [_ (halt)])")
+      (expr-test #"variant-case-expr without default"
+        (variant-case-expr
+          (local-var-expr vx)
+          (varargs list
+            (variant-case-clause vinfo-dest0 (empty)
+              (let-expr vy (int-literal 1) (local-var-expr vy))))
+          (nothing))
+        #"(variant-case x_0\n  [(tag=0)\n    (let ([y_1 1])\n      y_1)])")
+      (expr-test #"variant-case-expr empty clauses without default"
+        (variant-case-expr (local-var-expr vx) (empty) (nothing))
+        #"(variant-case x_0)")
+      ;; 15. join-expr
+      (expr-test #"join-expr" (join-expr vj) #"(join j_3)")
+      ;; 16. join-point-expr
+      (expr-test #"join-point-expr"
+        (join-point-expr vj
+          (int-literal 99)
+          (if-expr (local-var-expr vx) (join-expr vj) (int-literal 0)))
+        #"(join-point j_3\n  99\n  (if x_0 (join j_3) 0))")
+      ;; 17. bytes-length-expr
+      (expr-test #"bytes-length-expr"
+        (bytes-length-expr (local-var-expr vx))
+        #"(bytes-length x_0)")
+      ;; 18. bytes-ref-expr
+      (expr-test #"bytes-ref-expr"
+        (bytes-ref-expr (local-var-expr vx) (int-literal 3))
+        #"(bytes-ref x_0 3)")
+      ;; 19. bytes-set!-expr
+      (expr-test #"bytes-set!-expr"
+        (bytes-set!-expr (local-var-expr vx) (int-literal 0) (local-var-expr vy))
+        #"(bytes-set! x_0 0 y_1)")
+      ;; 20. prim-numeric-bin-op
+      (expr-test #"prim-numeric-bin-op add"
+        (prim-numeric-bin-op (add-op) (local-var-expr vx) (int-literal 1))
+        #"(+ x_0 1)")
+      (expr-test #"prim-numeric-bin-op shift-right"
+        (prim-numeric-bin-op (logical-shift-right-op) (local-var-expr vx) (int-literal 2))
+        #"(>>> x_0 2)")
+      (expr-test #"prim-numeric-bin-op remainder"
+        (prim-numeric-bin-op (remainder-op)
+          (prim-numeric-bin-op (mult-op) (local-var-expr vx) (local-var-expr vy))
+          (prim-numeric-bin-op (quotient-op)
+            (prim-numeric-bin-op (sub-op) (local-var-expr vz) (int-literal 1))
+            (prim-numeric-bin-op (bitwise-ior-op)
+              (prim-numeric-bin-op (bitwise-and-op) (local-var-expr vx) (int-literal 7))
+              (prim-numeric-bin-op (logical-shift-left-op) (int-literal 1) (int-literal 2)))))
+        #"(% (* x_0 y_1) (/ (- z_2 1) (| (& x_0 7) (<< 1 2))))")
+      ;; 21. prim-comparison-bin-op
+      (expr-test #"prim-comparison-bin-op"
+        (prim-comparison-bin-op (less-than-or-equal-op) (local-var-expr vx) (local-var-expr vy))
+        #"(<= x_0 y_1)")
+      (expr-test #"prim-comparison-bin-op not-equal"
+        (prim-comparison-bin-op (not-equal-op) (local-var-expr vx) (int-literal 0))
+        #"(!= x_0 0)")
+      (expr-test #"prim-comparison-bin-op all others"
+        (prim-logical-bin-op (and-op)
+          (prim-comparison-bin-op (equal-op) (local-var-expr vx) (int-literal 1))
+          (prim-logical-bin-op (ior-op)
+            (prim-comparison-bin-op (greater-than-or-equal-op) (local-var-expr vy) (int-literal 2))
+            (prim-comparison-bin-op (greater-than-op) (local-var-expr vz) (int-literal 3))))
+        #"(& (= x_0 1) (| (>= y_1 2) (> z_2 3)))")
+      ;; 22. prim-logical-bin-op
+      (expr-test #"prim-logical-bin-op and"
+        (prim-logical-bin-op (and-op) (boolean-literal #t) (boolean-literal #f))
+        #"(& #t #f)")
+      (expr-test #"prim-logical-bin-op ior"
+        (prim-logical-bin-op (ior-op) (local-var-expr vx) (local-var-expr vy))
+        #"(| x_0 y_1)")
+      ;; 23. prim-logical-unary-op
+      (expr-test #"prim-logical-unary-op not"
+        (prim-logical-unary-op (not-op) (local-var-expr vx))
+        #"(! x_0)")
+      ;; 24. make-variant-expr
+      (expr-test #"make-variant-expr with fields"
+        (make-variant-expr vinfo-cons (varargs list (local-var-expr vx) (local-var-expr vy)))
+        #"(make-variant (demo mod):pair_desc tag=2 x_0 y_1)")
+      (expr-test #"make-variant-expr zero fields"
+        (make-variant-expr vinfo-cons (empty))
+        #"(make-variant (demo mod):pair_desc tag=2)")
+      ;; 25. variant-field-ref-expr
+      (expr-test #"variant-field-ref-expr"
+        (variant-field-ref-expr (local-var-expr vx) 1 vinfo-dest1)
+        #"(variant-field-ref x_0 1 tag=1)")
+      ;; 26. no-op-cast-op
+      (expr-test #"no-op-cast-op"
+        (no-op-cast-op (int-type) (bytes-type) (local-var-expr vx))
+        #"(no-op-cast [Int -> Bytes] x_0)")
+      ;; All 4 ConstantDefinition variants
+      (const-test #"closure-constant"
+        (closure-constant (tln #"main_clos") (tln #"main"))
+        #"const closure (demo mod):main_clos -> (demo mod):main")
+      (const-test #"bytes-constant printable"
+        (bytes-constant (tln #"greeting") #"hello")
+        #"const bytes (demo mod):greeting (len=5) #\"hello\"")
+      (const-test #"bytes-constant empty"
+        (bytes-constant (tln #"empty") #"")
+        #"const bytes (demo mod):empty (len=0) #\"\"")
+      (const-test #"bytes-constant escapes binary and control bytes"
+        (bytes-constant (tln #"raw") (special-bytes))
+        #"const bytes (demo mod):raw (len=11) #\"A\\\"\\\\\\n\\r\\x00\\x09\\x7F\\xFF~ \"")
+      (const-test #"variant-descriptor-constant"
+        (variant-descriptor-constant (tln #"pair_desc") (tln #"pair_name") 2 1)
+        #"const variant-desc (demo mod):pair_desc (demo mod):pair_name (stars=2, i64s=1)")
+      (const-test #"trivial-variant-constant"
+        (trivial-variant-constant (tln #"nothing") (tln #"nothing_desc") (u8 0))
+        #"const trivial-variant (demo mod):nothing (demo mod):nothing_desc tag=0")
+      (const-test #"bytes-constant wraps when long"
+        (bytes-constant (tln #"long_message_constant")
+          #"this-string-is-long-enough-to-wrap-onto-the-next-indented-line")
+        #"const bytes (demo mod):long_message_constant (len=62)\n  #\"this-string-is-long-enough-to-wrap-onto-the-next-indented-line\"")
+      ;; FunctionDefinition (without free-vars, with free-vars, long header wrapping)
+      (fn-test #"function-definition without free-vars"
+        (function-definition
+          (tln #"id")
+          (fun1-type (int-type) (int-type))
+          (varargs list vx)
+          (empty)
+          (var-number 1)
+          (local-var-expr vx))
+        #"define (demo mod):id : (Int -> Int)\n  args: (x_0)\n  x_0")
+      (fn-test #"function-definition with free-vars"
+        (function-definition
+          (tln #"adder")
+          (fun1-type (int-type) (int-type))
+          (varargs list vx)
+          (varargs list vy)
+          (var-number 2)
+          (prim-numeric-bin-op (add-op) (local-var-expr vx) (local-var-expr vy)))
+        #"define (demo mod):adder : (Int -> Int)\n  args: (x_0)\n  free-vars: (y_1)\n  (+ x_0 y_1)")
+      (fn-test #"function-definition wraps long header cleanly"
+        (function-definition
+          (tln #"very-long-function-name-for-main-entry")
+          (fun4-type
+            (bytes-type)
+            (file-descriptor-type)
+            (file-descriptor-type)
+            (file-descriptor-type)
+            (int-type))
+          (varargs list vx vy)
+          (empty)
+          (var-number 2)
+          (int-literal 0))
+        #"define (demo mod):very-long-function-name-for-main-entry\n  : (Bytes FileDescriptor FileDescriptor FileDescriptor -> Int)\n  args: (x_0 y_1)\n  0")
+      ;; Full Module printing
+      (mod-test #"print-intermediate-module empty"
+        (module (sample-mod) (empty-imports) (empty-exports) (empty) (empty)
+          (make-dict top-level-name-cmp))
+        #"module (demo mod)\n")
+      (mod-test #"print-intermediate-module constants only"
+        (module (sample-mod) (empty-imports) (empty-exports) (empty)
+          (varargs list (bytes-constant (tln #"msg") #"ok"))
+          (make-dict top-level-name-cmp))
+        #"module (demo mod)\n\nconst bytes (demo mod):msg (len=2) #\"ok\"\n")
+      (mod-test #"print-intermediate-module functions only"
+        (module (sample-mod) (empty-imports) (empty-exports)
+          (varargs list
+            (function-definition
+              (tln #"zero")
+              (fun1-type (int-type) (int-type))
+              (varargs list vx)
+              (empty)
+              (var-number 1)
+              (int-literal 0)))
+          (empty)
+          (make-dict top-level-name-cmp))
+        #"module (demo mod)\n\ndefine (demo mod):zero : (Int -> Int)\n  args: (x_0)\n  0\n")
+      (mod-test #"print-intermediate-module with constants and functions"
+        (module
+          (sample-mod)
+          (empty-imports)
+          (empty-exports)
+          (varargs list
+            (function-definition
+              (tln #"inc")
+              (fun1-type (int-type) (int-type))
+              (varargs list vx)
+              (empty)
+              (var-number 1)
+              (let-expr vy (prim-numeric-bin-op (add-op) (local-var-expr vx) (int-literal 1))
+                (local-var-expr vy))))
+          (varargs list
+            (closure-constant (tln #"inc_clos") (tln #"inc"))
+            (bytes-constant (tln #"msg") #"hi"))
+          (make-dict top-level-name-cmp))
+        #"module (demo mod)\n\nconst closure (demo mod):inc_clos -> (demo mod):inc\nconst bytes (demo mod):msg (len=2) #\"hi\"\n\ndefine (demo mod):inc : (Int -> Int)\n  args: (x_0)\n  (let ([y_1 (+ x_0 1)])\n    y_1)\n")
+      ;; Exhaustive 256-byte literal escaping round-trip test
+      (test-case #"bytes-constant escapes all 256 byte values cleanly and round-trips via unescape-bytes"
+        (lambda ()
+          (match-define orig (all-256-bytes))
+          (match-define rendered
+            (render-doc
+              (print-intermediate-constant (bytes-constant (tln #"all_bytes") orig))
+              80))
+          (match-define prefix #"const bytes (demo mod):all_bytes (len=256)\n  #\"")
+          (cond
+            [(not (starts-with? rendered prefix))
+             (just (failure (bytes-append (varargs list #"Unexpected prefix:\n" rendered))))]
+            [(not (ends-with? rendered #"\""))
+             (just (failure (bytes-append (varargs list #"Missing closing quote:\n" rendered))))]
+            [else
+             (match-define inner
+               (subbytes rendered (bytes-length prefix) (- (bytes-length rendered) 1)))
+             (if (not (all-printable-ascii? inner 0))
+                 (just (failure #"Escaped literal contains non-printable byte"))
+                 (case (unescape-bytes inner)
+                   [(left err)
+                    (just (failure (bytes-append (varargs list #"unescape-bytes failed: " err))))]
+                   [(right roundtripped)
+                    (expect-equal/bytes roundtripped orig)]))])))
+      ;; >80-column unbreakable token via print-intermediate-module isolates overflow locally
+      (test-case #"print-intermediate-module handles >80-col unbreakable token without breaking siblings"
+        (lambda ()
+          (match-define long-sym
+            #"this-is-an-unbreakable-identifier-exceeding-eighty-columns-1234567890123456789012345")
+          (match-define imod
+            (module
+              (sample-mod)
+              (empty-imports)
+              (empty-exports)
+              (varargs list
+                (function-definition
+                  (tln #"wide")
+                  (fun1-type (int-type) (int-type))
+                  (varargs list vx)
+                  (empty)
+                  (var-number 1)
+                  (begin-expr
+                    (varargs list
+                      (call-function-expr #f (tln long-sym)
+                        (varargs list (local-var-expr vx) (int-literal 42))))
+                    (prim-numeric-bin-op (add-op) (local-var-expr vx) (int-literal 1)))))
+              (empty)
+              (make-dict top-level-name-cmp)))
+          (match-define output (print-intermediate-module imod))
+          (match-define expected
+            (bytes-append
+              (varargs list
+                #"module (demo mod)\n\n"
+                #"define (demo mod):wide : (Int -> Int)\n"
+                #"  args: (x_0)\n"
+                #"  (begin\n"
+                #"    (call (demo mod):" long-sym #"\n"
+                #"      x_0\n"
+                #"      42)\n"
+                #"    (+ x_0 1))\n")))
+          (case (check-no-nyi output)
+            [(just f) (just f)]
+            [(nothing) (expect-equal/bytes output expected)])))
+      ;; Deeply nested expressions (25-level and 50-level let/if/call) complete fast & cleanly
+      (test-case #"deeply nested 25-level let/if/call renders cleanly and fast"
+        (lambda ()
+          (match-define deep (build-deep-expr 25 (int-literal 0)))
+          (match-define output (render-doc (print-intermediate-expression deep) 80))
+          (case (check-no-nyi output)
+            [(just f) (just f)]
+            [(nothing)
+             (cond
+               [(not (bytes-contains? output #"step_25"))
+                (just (failure #"Missing outermost let variable step_25"))]
+               [(not (bytes-contains? output #"step_1"))
+                (just (failure #"Missing innermost let variable step_1"))]
+               [(not (bytes-contains? output #"(call (demo mod):work"))
+                (just (failure #"Missing nested call in output"))]
+               [else (nothing)])])))
+      (test-case #"deeply nested 50-level let/if/call renders cleanly and fast"
+        (lambda ()
+          (match-define deep (build-deep-expr 50 (int-literal 0)))
+          (match-define output (render-doc (print-intermediate-expression deep) 80))
+          (case (check-no-nyi output)
+            [(just f) (just f)]
+            [(nothing)
+             (cond
+               [(not (bytes-contains? output #"step_50"))
+                (just (failure #"Missing outermost let variable step_50"))]
+               [(not (bytes-contains? output #"step_1"))
+                (just (failure #"Missing innermost let variable step_1"))]
+               [(not (bytes-contains? output #"(call (demo mod):work"))
+                (just (failure #"Missing nested call in output"))]
+               [else (nothing)])])))
+      ;; Confirm pretty-print/width still rejects an >80-col unbreakable expression
+      (test-case #"pretty-print/width returns nothing on >80-col atom while pretty-print/best succeeds"
+        (lambda ()
+          (match-define wide-expr
+            (global-var-expr
+              (tln #"unbreakable-symbol-longer-than-eighty-columns-0123456789012345678901234567890123456789")))
+          (match-define doc (print-intermediate-expression wide-expr))
+          (case (pretty-print/width doc 80)
+            [(just _) (just (failure #"Expected pretty-print/width 80 to return nothing"))]
+            [(nothing)
+             (match-define rendered (jl->bytes (pretty-print/best doc 80)))
+             (if (bytes-contains? rendered #"unbreakable-symbol-longer-than-eighty-columns")
+                 (nothing)
+                 (just (failure #"pretty-print/best output missing wide symbol")))]))))))

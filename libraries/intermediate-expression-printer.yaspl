@@ -1,78 +1,468 @@
 #:module (intermediate-expression-printer)
 #:import {
+  (bytes)
   (intermediate-expression)
+  (intermediate-language)
+  (join-list)
   (list)
+  (maybe)
+  (module-name)
   (numbers)
   (pretty-printer)
   (prim)
+  (top-level-name)
+  (types)
+  (variant-info)
+  (yaspl math-operations)
   (yaspl var)
 }
 (export
-  (#:values print-intermediate-expression))
-(types)
+  (#:values print-intermediate-expression
+            print-intermediate-constant
+            print-intermediate-function
+            print-intermediate-module))
 
+;; Pretty printer for intermediate-language expressions, constants, functions,
+;; and modules built on top of `(pretty-printer)`.
+;;
+;; Single-line flat candidates (`ExprDoc` with `just bytes`) are collapsed into
+;; `(doc-text bytes)` leaves paired via `doc-choice` with 2-space indented
+;; multi-line layouts whenever flat width is within `max-flat-width`. Block forms
+;; (`begin`, `let` body, `*-case`, `join-point`) keep canonical 2-space block
+;; indentation while allowing `let` binding headers and `*-case` clauses to stay
+;; inline when they fit within `max-width`.
+
+(types
+  ;; Pairs an optional single-line `Bytes` rendering (present only for expressions
+  ;; free of forced line breaks and within `max-flat-width`) with the full `Doc`.
+  (define-type ExprDoc
+    (expr-doc [flat : (Maybe Bytes)] [doc : Doc])))
+
+;; Converts an intermediate-language `Expression` into a pretty-printable `Doc`.
 (define (print-intermediate-expression [e : Expression]) : Doc
   (expr->doc e))
 
+;; Builds a choice between `<header> <detail>` on one line and `<header>\n  <detail>`.
+(define (choice-header-detail [header : Bytes] [detail : Bytes]) : Doc
+  (doc-choice
+    (doc-text (bytes-append (varargs list header #" " detail)))
+    (doc-indent-block (doc-text header) (varargs list (doc-text detail)) (doc-text #""))))
+
+;; Converts an intermediate-language `ConstantDefinition` into a pretty-printable `Doc`.
+(define (print-intermediate-constant [c : ConstantDefinition]) : Doc
+  (case c
+    [(closure-constant name fun-name)
+     (choice-header-detail
+       (bytes-append (varargs list #"const closure " (format-top-level-name name)))
+       (bytes-append (varargs list #"-> " (format-top-level-name fun-name))))]
+    [(bytes-constant name val)
+     (choice-header-detail
+       (bytes-append
+         (varargs list
+           #"const bytes " (format-top-level-name name)
+           #" (len=" (integer->decimal-bytes (bytes-length val)) #")"))
+       (escape-bytes-literal val))]
+    [(variant-descriptor-constant name vname star-cnt i64-cnt)
+     (choice-header-detail
+       (bytes-append (varargs list #"const variant-desc " (format-top-level-name name)))
+       (bytes-append
+         (varargs list
+           (format-top-level-name vname)
+           #" (stars=" (integer->decimal-bytes star-cnt)
+           #", i64s=" (integer->decimal-bytes i64-cnt) #")")))]
+    [(trivial-variant-constant name desc-name tag)
+     (choice-header-detail
+       (bytes-append (varargs list #"const trivial-variant " (format-top-level-name name)))
+       (bytes-append
+         (varargs list
+           (format-top-level-name desc-name)
+           #" tag=" (integer->decimal-bytes (u8->s64 tag)))))]))
+
+;; Converts an intermediate-language `FunctionDefinition` into a pretty-printable `Doc`.
+(define (print-intermediate-function [f : FunctionDefinition]) : Doc
+  (match-define (function-definition name ftype args free-vars _ body) f)
+  (match-define header
+    (choice-header-detail
+      (bytes-append (varargs list #"define " (format-top-level-name name)))
+      (bytes-append (varargs list #": " (print-type ftype)))))
+  (match-define args-doc
+    (doc-text (bytes-append (varargs list #"args: (" (join-vars args) #")"))))
+  (match-define body-doc (expr->doc body))
+  (match-define items
+    (case free-vars
+      [(empty) (varargs list args-doc body-doc)]
+      [_
+       (varargs list
+         args-doc
+         (doc-text (bytes-append (varargs list #"free-vars: (" (join-vars free-vars) #")")))
+         body-doc)]))
+  (doc-indent-block header items (doc-text #"")))
+
+;; Formats an entire intermediate-language `Module` (header, constants, and
+;; functions) as UTF-8 `Bytes`, rendering each definition at width 80 via
+;; `pretty-print/best` so long names or deep nesting never fail to render.
+(define (print-intermediate-module [imod : Module]) : Bytes
+  (match-define header-jl
+    (varargs append-jl*
+      (single-jl #"module ")
+      (single-jl (mod-name->bytes (module-name imod)))
+      (single-jl #"\n")))
+  (match-define consts-jl : (JoinList Bytes)
+    (case (module-constants imod)
+      [(empty) (empty-jl)]
+      [consts
+       (varargs append-jl*
+         (single-jl #"\n")
+         (join-jls
+           (map
+             (lambda ([c : ConstantDefinition]) : (JoinList Bytes)
+               (pretty-print/best (print-intermediate-constant c) 80))
+             consts)
+           #"\n")
+         (single-jl #"\n"))]))
+  (match-define defs-jl : (JoinList Bytes)
+    (case (module-definitions imod)
+      [(empty) (empty-jl)]
+      [defs
+       (varargs append-jl*
+         (single-jl #"\n")
+         (join-jls
+           (map
+             (lambda ([f : FunctionDefinition]) : (JoinList Bytes)
+               (pretty-print/best (print-intermediate-function f) 80))
+             defs)
+           #"\n\n")
+         (single-jl #"\n"))]))
+  (bytes-append (jl->list (varargs append-jl* header-jl consts-jl defs-jl))))
+
 (define (expr->doc [e : Expression]) : Doc
+  (expr-doc-doc (expr->edoc e)))
+
+;; Upper bound on cached flat-layout width so deeply nested pure expressions do
+;; not construct large single-line buffers that can never fit on one line.
+(define (max-flat-width) : Int
+  256)
+
+(define (atom-edoc [text : Bytes]) : ExprDoc
+  (match-define d (doc-text text))
+  (if (<= (bytes-length text) (max-flat-width))
+      (expr-doc (just text) d)
+      (expr-doc (nothing) d)))
+
+(define (block-edoc [d : Doc]) : ExprDoc
+  (expr-doc (nothing) d))
+
+(define (expr->edoc [e : Expression]) : ExprDoc
   (case e
     [(int-literal n)
-     (doc-text (integer->decimal-bytes n))]
+     (atom-edoc (integer->decimal-bytes n))]
     [(boolean-literal b)
-     (doc-text (if b #"#t" #"#f"))]
-    [(local-var-expr n) (doc-text (var->bytes n))]
-    [(global-var-expr _) (doc-text #"global-var nyi")]
+     (atom-edoc (if b #"#t" #"#f"))]
+    [(local-var-expr n)
+     (atom-edoc (var->bytes n))]
+    [(global-var-expr v)
+     (atom-edoc (format-top-level-name v))]
     [(if-expr c t f)
-     (doc-append
-       (doc-text #"(if ")
-       (doc-append
-         (doc-flush (expr->doc c))
-         (doc-append
-           (doc-flush (expr->doc t))
-           (doc-append (expr->doc f) (doc-text #")")))))]
-    [(begin-expr _ _) (doc-text #"begin NYI")]
-    [(create-closure-expr _ _) (doc-text #"create-closure NYI")]
-    ;; TODO add multi line call
-    [(call-closure-expr _ op args)
-     (doc-append
-       (doc-append
-         (doc-text #"(")
-         (doc-hsep (cons (expr->doc op) (map expr->doc args))))
-       (doc-text #")"))]
-    [(call-function-expr _ _ _)
-     (doc-text #"call-function NYI")]
-    [(let-expr _ _ _) (doc-text #"let-expr NYI")]
-    [(halt-expr) (doc-text #"(halt)")]
-    [(int-case-expr _ _ _) (doc-text #"int-case-expr NYI")]
-    [(bytes-case-expr _ _ _) (doc-text #"bytes-case-expr NYI")]
-    [(variant-case-expr _ _ _) (doc-text #"variant-case-expr NYI")]
-    [(join-expr _) (doc-text #"join NYI")]
-    [(join-point-expr _ _ _) (doc-text #"join-point NYI")]
-    [(bytes-length-expr _) (doc-text #"bytes-length NYI")]
-    [(bytes-ref-expr _ _) (doc-text #"bytes-ref NYI")]
-    [(bytes-set!-expr _ _ _) (doc-text #"bytes-set! NYI")]
-    [(prim-numeric-bin-op _ _ _) (doc-text #"prim-numeric NYI")]
-    [(prim-comparison-bin-op _ _ _) (doc-text #"prim-comparison NYI")]
-    [(prim-logical-bin-op _ _ _) (doc-text #"prim-logical NYI")]
-    [(prim-logical-unary-op _ _) (doc-text #"prim-logical NYI")]
-    [(make-variant-expr _ _) (doc-text #"make-variant NYI")]
-    [(variant-field-ref-expr _ _ _) (doc-text #"variant-field-ref-expr NYI")]
-    [(no-op-cast-op _ _ _) (doc-text #"no-op-cast NYI")]))
+     (match-define ec (expr->edoc c))
+     (match-define et (expr->edoc t))
+     (match-define ef (expr->edoc f))
+     (match-define broken
+       (doc-indent-block
+         (doc-append (doc-text #"(if ") (expr-doc-doc ec))
+         (varargs list (expr-doc-doc et) (expr-doc-doc ef))
+         (doc-text #")")))
+     (case (expr-doc-flat ec)
+       [(nothing) (block-edoc broken)]
+       [(just cf)
+        (case (expr-doc-flat et)
+          [(nothing) (block-edoc broken)]
+          [(just tf)
+           (case (expr-doc-flat ef)
+             [(nothing) (block-edoc broken)]
+             [(just ff)
+              (match-define total-w
+                (+ 7 (+ (bytes-length cf) (+ (bytes-length tf) (bytes-length ff)))))
+              (if (<= total-w (max-flat-width))
+                  (let ([flat-bytes
+                          (bytes-append (varargs list #"(if " cf #" " tf #" " ff #")"))])
+                    (expr-doc (just flat-bytes) (doc-choice (doc-text flat-bytes) broken)))
+                  (block-edoc broken))])])])]
+    [(begin-expr exprs last-expr)
+     (block-edoc
+       (doc-indent-block
+         (doc-text #"(begin")
+         (map expr->doc (append exprs (varargs list last-expr)))
+         (doc-text #")")))]
+    [(create-closure-expr fun-name args)
+     (make-form-edoc
+       (bytes-append (varargs list #"create-closure " (format-top-level-name fun-name)))
+       (map expr->edoc args))]
+    [(call-closure-expr tail? op args)
+     (make-form-edoc
+       (if tail? #"tail-call-closure" #"call-closure")
+       (cons (expr->edoc op) (map expr->edoc args)))]
+    [(call-function-expr tail? fun-name args)
+     (make-form-edoc
+       (bytes-append
+         (varargs list
+           (if tail? #"tail-call " #"call ")
+           (format-top-level-name fun-name)))
+       (map expr->edoc args))]
+    [(let-expr name rhs body)
+     (match-define prefix (bytes-append (varargs list #"(let ([" (var->bytes name))))
+     (match-define rhs-edoc (expr->edoc rhs))
+     (match-define broken-header (let-broken-header prefix rhs-edoc))
+     (match-define header
+       (case (expr-doc-flat rhs-edoc)
+         [(just rhs-flat)
+          (match-define inline-bytes
+            (bytes-append (varargs list prefix #" " rhs-flat #"])")))
+          (if (<= (bytes-length inline-bytes) (max-flat-width))
+              (doc-choice (doc-text inline-bytes) broken-header)
+              broken-header)]
+         [(nothing) broken-header]))
+     (block-edoc
+       (doc-indent-block header (varargs list (expr->doc body)) (doc-text #")")))]
+    [(halt-expr)
+     (atom-edoc #"(halt)")]
+    [(int-case-expr expr (int-case-clause val body) (default-case-clause def))
+     (block-edoc
+       (doc-indent-block
+         (doc-append (doc-text #"(int-case ") (expr->doc expr))
+         (varargs list
+           (clause-doc (integer->decimal-bytes val) (expr->edoc body))
+           (clause-doc #"_" (expr->edoc def)))
+         (doc-text #")")))]
+    [(bytes-case-expr expr (bytes-case-clause name body) (default-case-clause def))
+     (block-edoc
+       (doc-indent-block
+         (doc-append (doc-text #"(bytes-case ") (expr->doc expr))
+         (varargs list
+           (clause-doc (format-top-level-name name) (expr->edoc body))
+           (clause-doc #"_" (expr->edoc def)))
+         (doc-text #")")))]
+    [(variant-case-expr expr clauses def)
+     (match-define clause-docs (map variant-clause->doc clauses))
+     (match-define all-clauses
+       (case def
+         [(nothing) clause-docs]
+         [(just (default-case-clause def-body))
+          (append clause-docs (varargs list (clause-doc #"_" (expr->edoc def-body))))]))
+     (block-edoc
+       (doc-indent-block
+         (doc-append (doc-text #"(variant-case ") (expr->doc expr))
+         all-clauses
+         (doc-text #")")))]
+    [(join-expr join-var)
+     (atom-edoc (bytes-append (varargs list #"(join " (var->bytes join-var) #")")))]
+    [(join-point-expr join-var jexpr body)
+     (block-edoc
+       (doc-indent-block
+         (doc-text (bytes-append (varargs list #"(join-point " (var->bytes join-var))))
+         (varargs list (expr->doc jexpr) (expr->doc body))
+         (doc-text #")")))]
+    [(bytes-length-expr b)
+     (make-form-edoc #"bytes-length" (varargs list (expr->edoc b)))]
+    [(bytes-ref-expr b off)
+     (make-form-edoc #"bytes-ref" (varargs list (expr->edoc b) (expr->edoc off)))]
+    [(bytes-set!-expr b off val)
+     (make-form-edoc #"bytes-set!" (varargs list (expr->edoc b) (expr->edoc off) (expr->edoc val)))]
+    [(prim-numeric-bin-op op l r)
+     (make-form-edoc (numeric-bin-op->bytes op) (varargs list (expr->edoc l) (expr->edoc r)))]
+    [(prim-comparison-bin-op op l r)
+     (make-form-edoc (comparison-bin-op->bytes op) (varargs list (expr->edoc l) (expr->edoc r)))]
+    [(prim-logical-bin-op op l r)
+     (make-form-edoc (logical-bin-op->bytes op) (varargs list (expr->edoc l) (expr->edoc r)))]
+    [(prim-logical-unary-op op expr)
+     (make-form-edoc (logical-unary-op->bytes op) (varargs list (expr->edoc expr)))]
+    [(make-variant-expr (variant-construction-info tag desc _) fields)
+     (make-form-edoc
+       (bytes-append
+         (varargs list
+           #"make-variant "
+           (format-top-level-name desc)
+           #" tag="
+           (integer->decimal-bytes (u8->s64 tag))))
+       (map expr->edoc fields))]
+    [(variant-field-ref-expr expr index (variant-destruction-info tag _ _))
+     (make-form-edoc
+       #"variant-field-ref"
+       (varargs list
+         (expr->edoc expr)
+         (atom-edoc (integer->decimal-bytes index))
+         (atom-edoc (bytes-append (varargs list #"tag=" (integer->decimal-bytes (u8->s64 tag)))))))]
+    [(no-op-cast-op src-type dest-type v)
+     (make-form-edoc
+       (bytes-append
+         (varargs list
+           #"no-op-cast [" (print-type src-type) #" -> " (print-type dest-type) #"]"))
+       (varargs list (expr->edoc v)))]))
 
-(define (doc-hsep [docs : (List Doc)]) : Doc
+(define (let-broken-header [prefix : Bytes] [rhs : ExprDoc]) : Doc
+  (doc-append
+    (doc-flush (doc-text prefix))
+    (doc-append
+      (doc-text #"    ")
+      (doc-append (expr-doc-doc rhs) (doc-text #"])")))))
+
+(define (variant-clause->doc [c : VariantCaseClause]) : Doc
+  (match-define (variant-case-clause (variant-destruction-info tag _ _) fields body) c)
+  (match-define tag-bytes (bytes-append (varargs list #"tag=" (integer->decimal-bytes (u8->s64 tag)))))
+  (match-define pat-bytes
+    (case fields
+      [(empty)
+       (bytes-append (varargs list #"(" tag-bytes #")"))]
+      [_
+       (bytes-append (varargs list #"(" tag-bytes #" " (join-vars fields) #")"))]))
+  (clause-doc pat-bytes (expr->edoc body)))
+
+(define (clause-doc [pattern-text : Bytes] [body : ExprDoc]) : Doc
+  (match-define broken
+    (doc-indent-block
+      (doc-text (bytes-append (varargs list #"[" pattern-text)))
+      (varargs list (expr-doc-doc body))
+      (doc-text #"]")))
+  (case (expr-doc-flat body)
+    [(just flat-body)
+     (match-define inline-bytes
+       (bytes-append (varargs list #"[" pattern-text #" " flat-body #"]")))
+     (if (<= (bytes-length inline-bytes) (max-flat-width))
+         (doc-choice (doc-text inline-bytes) broken)
+         broken)]
+    [(nothing) broken]))
+
+;; Formats a parenthesized form `(<prefix> <arg1> ...)` with a `doc-choice`
+;; between single-line flat and 2-space indented broken layouts whenever all
+;; arguments can be flattened within `max-flat-width`.
+(define (make-form-edoc [prefix : Bytes] [args : (List ExprDoc)]) : ExprDoc
+  (case args
+    [(empty)
+     (atom-edoc (bytes-append (varargs list #"(" prefix #")")))]
+    [_
+     (match-define broken
+       (doc-indent-block
+         (doc-text (bytes-append (varargs list #"(" prefix)))
+         (map expr-doc-doc args)
+         (doc-text #")")))
+     (case (extract-justs (map expr-doc-flat args))
+       [(nothing) (block-edoc broken)]
+       [(just flat-args)
+        (match-define total-w
+          (+ (+ 2 (bytes-length prefix))
+             (sum (lambda ([b : Bytes]) (+ 1 (bytes-length b))) flat-args)))
+        (if (<= total-w (max-flat-width))
+            (let ([flat-bytes
+                    (bytes-append
+                      (cons #"("
+                        (cons prefix
+                          (cons #" "
+                            (append (interleave flat-args #" ") (varargs list #")"))))))])
+              (expr-doc (just flat-bytes) (doc-choice (doc-text flat-bytes) broken)))
+            (block-edoc broken))])]))
+
+(define (format-top-level-name [t : TopLevelName]) : Bytes
+  (match-define (top-level-name m l) t)
+  (bytes-append (varargs list (mod-name->bytes m) #":" l)))
+
+(define (join-vars [vars : (List Var)]) : Bytes
+  (bytes-append (interleave (map var->bytes vars) #" ")))
+
+;; Concatenates `parts` with `sep` using a left-associative tail-recursive
+;; accumulator so `jl->list` traverses long module output in O(1) stack space.
+(define (join-jls [parts : (List (JoinList Bytes))] [sep : Bytes]) : (JoinList Bytes)
+  (case parts
+    [(empty) (empty-jl)]
+    [(cons p rest) (join-jls* rest (single-jl sep) p)]))
+
+(define (join-jls* [parts : (List (JoinList Bytes))] [sep-jl : (JoinList Bytes)] [acc : (JoinList Bytes)])
+  : (JoinList Bytes)
+  (case parts
+    [(empty) acc]
+    [(cons p rest)
+     (join-jls* rest sep-jl (append-jl acc (append-jl sep-jl p)))]))
+
+(define (doc-vsep [docs : (List Doc)]) : Doc
   (case docs
     [(empty) (doc-text #"")]
     [(cons doc (empty)) doc]
     [(cons doc docs)
      (doc-append
-       (doc-append doc (doc-text #" "))
-       (doc-hsep docs))]))
+       (doc-flush doc)
+       (doc-vsep docs))]))
 
-;(define (doc-vsep [docs : (List Doc)]) : Doc
-;  (case docs
-;    [(empty) (doc-text #"")]
-;    [(cons doc (empty)) doc]
-;    [(cons doc docs)
-;     (doc-append
-;       (doc-flush doc)
-;       (doc-vsep docs))]))
+(define (doc-indent-block [header : Doc] [items : (List Doc)] [suffix : Doc]) : Doc
+  (case items
+    [(empty) (doc-append header suffix)]
+    [_
+     (doc-append
+       (doc-flush header)
+       (doc-append
+         (doc-text #"  ")
+         (doc-append (doc-vsep items) suffix)))]))
+
+;; Formats `bs` as a YASPL `#"..."` byte literal, keeping printable ASCII
+;; verbatim and escaping `"`, `\`, `\n`, `\r`, and control/non-ASCII bytes as
+;; `\xHH` so binary constants are always safe and readable.
+(define (escape-bytes-literal [bs : Bytes]) : Bytes
+  (match-define len (bytes-length bs))
+  (match-define inner-len (escaped-bytes-length bs 0 len 0))
+  (match-define out (make-bytes (+ inner-len 3)))
+  (begin
+    (bytes-set! out 0 (u8 #x23)) ;; '#'
+    (bytes-set! out 1 (u8 #x22)) ;; '"'
+    (write-escaped-bytes! bs 0 len out 2)
+    (bytes-set! out (+ inner-len 2) (u8 #x22)) ;; '"'
+    out))
+
+(define (escaped-bytes-length [bs : Bytes] [i : Int] [len : Int] [acc : Int]) : Int
+  (if (= i len)
+      acc
+      (let ([b (u8->s64 (bytes-ref bs i))])
+        (cond
+          [(or (= b #x22) (or (= b #x5C) (or (= b #x0A) (= b #x0D))))
+           (escaped-bytes-length bs (+ i 1) len (+ acc 2))]
+          [(and (>= b #x20) (<= b #x7E))
+           (escaped-bytes-length bs (+ i 1) len (+ acc 1))]
+          [else
+           (escaped-bytes-length bs (+ i 1) len (+ acc 4))]))))
+
+(define (nibble->hex-u8 [v : Int]) : U8
+  (u8 (if (< v 10) (+ v #x30) (+ v #x37))))
+
+(define (write-escaped-bytes! [bs : Bytes] [i : Int] [len : Int] [out : Bytes] [out-i : Int])
+  : Void
+  (if (= i len)
+      (void)
+      (let ([b (u8->s64 (bytes-ref bs i))])
+        (cond
+          [(= b #x22) ;; '"'
+           (begin
+             (bytes-set! out out-i (u8 #x5C))
+             (bytes-set! out (+ out-i 1) (u8 #x22))
+             (write-escaped-bytes! bs (+ i 1) len out (+ out-i 2)))]
+          [(= b #x5C) ;; '\'
+           (begin
+             (bytes-set! out out-i (u8 #x5C))
+             (bytes-set! out (+ out-i 1) (u8 #x5C))
+             (write-escaped-bytes! bs (+ i 1) len out (+ out-i 2)))]
+          [(= b #x0A) ;; '\n'
+           (begin
+             (bytes-set! out out-i (u8 #x5C))
+             (bytes-set! out (+ out-i 1) (u8 #x6E))
+             (write-escaped-bytes! bs (+ i 1) len out (+ out-i 2)))]
+          [(= b #x0D) ;; '\r'
+           (begin
+             (bytes-set! out out-i (u8 #x5C))
+             (bytes-set! out (+ out-i 1) (u8 #x72))
+             (write-escaped-bytes! bs (+ i 1) len out (+ out-i 2)))]
+          [(and (>= b #x20) (<= b #x7E)) ;; printable ASCII
+           (begin
+             (bytes-set! out out-i (u8 b))
+             (write-escaped-bytes! bs (+ i 1) len out (+ out-i 1)))]
+          [else
+           (begin
+             (bytes-set! out out-i (u8 #x5C)) ;; '\'
+             (bytes-set! out (+ out-i 1) (u8 #x78)) ;; 'x'
+             (bytes-set! out (+ out-i 2) (nibble->hex-u8 (quotient b 16)))
+             (bytes-set! out (+ out-i 3) (nibble->hex-u8 (remainder b 16)))
+             (write-escaped-bytes! bs (+ i 1) len out (+ out-i 4)))]))))
