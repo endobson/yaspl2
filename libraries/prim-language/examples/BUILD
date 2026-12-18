@@ -4,6 +4,18 @@ package(
     default_visibility = ["//visibility:public"],
 )
 
+prim_binary(
+    name = "arith-scoping",
+    srcs = ["arith-scoping.prim"],
+)
+
+binary_test(
+    name = "arith-scoping_test",
+    testonly = 0,
+    binary = ":arith-scoping",
+    exit_code = 0,
+)
+
 prim_library(
     name = "call1_lib",
     srcs = ["call1.prim"],
