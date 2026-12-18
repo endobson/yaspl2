@@ -1,0 +1,247 @@
+#:module (prim-to-register-test)
+#:import {
+  (block-number)
+  (bytes)
+  (data indexed-set)
+  (data lifted-primitives)
+  (data source-location)
+  (either)
+  (list)
+  (maybe)
+  (prim)
+  {(prim-language)
+    {#:types
+      [FunctionDefinition p:FunctionDefinition]
+    }
+    {#:patterns
+      [module p:module]
+    }
+  }
+  (prim-language-compiler)
+  (prim-language-parser)
+  (prim-language-type-checker)
+  (prim-to-register)
+  {(register-language)
+    {#:types
+      BasicBlock
+      Instruction
+      JumpTarget
+    }
+    {#:values
+      calling-convention-entry-block
+    }
+    {#:patterns
+      basic-block
+      cond-jump
+      [function-definition r:function-definition]
+      [int-literal r:int-literal]
+      jump
+      jump-target
+    }
+  }
+  (sexp-parser)
+  (system-abi)
+  (tuples)
+  (yunit)
+}
+(export
+  (#:values main))
+(types)
+
+(define (parse-and-check-single-fn [src : Bytes]) : (Either Bytes p:FunctionDefinition)
+  (case (parse-single-sexp (sourced-bytes (unnamed-source) src))
+    [(left (sexp-error msg _)) (left msg)]
+    [(right sexp)
+     (case (parse-module sexp)
+       [(left (parse-error msg _)) (left msg)]
+       [(right m)
+        (case (type-check m)
+          [(just err) (left err)]
+          [(nothing)
+           (case m
+             [(p:module _ _ (cons f (empty))) (right f)]
+             [_ (left #"Expected module with a single function")])])])]))
+
+(define (check-compiles [src : Bytes]) : (Maybe FailedAssertion)
+  (case (compile-prim-program (sourced-bytes (unnamed-source) src) (linux-abi))
+    [(left err) (just (failure (bytes-append (varargs list #"compile-prim-program failed: " err))))]
+    [(right _) (nothing)]))
+
+(define (lookup-block [blocks : (IndexedSet BasicBlock BlockNumber)] [bn : BlockNumber])
+  : (Either FailedAssertion BasicBlock)
+  (case (indexed-set-ref blocks bn)
+    [(nothing) (left (failure #"Missing basic block"))]
+    [(just block) (right block)]))
+
+(define (expect-jump-arity
+          [block : BasicBlock]
+          [expected-arity : Int])
+  : (Either FailedAssertion JumpTarget)
+  (match-define (basic-block _ _ _ term) block)
+  (case term
+    [(jump target)
+     (match-define (jump-target _ args) target)
+     (case (expect-equal/int (length args) expected-arity)
+       [(just err) (left err)]
+       [(nothing) (right target)])]
+    [_ (left (failure #"Expected jump terminal"))]))
+
+(define (expect-header-arity
+          [blocks : (IndexedSet BasicBlock BlockNumber)]
+          [header-bn : BlockNumber]
+          [expected-arity : Int])
+  : (Either FailedAssertion BasicBlock)
+  (case (lookup-block blocks header-bn)
+    [(left err) (left err)]
+    [(right header-block)
+     (match-define (basic-block _ header-args _ _) header-block)
+     (case (expect-equal/int (length header-args) expected-arity)
+       [(just err) (left err)]
+       [(nothing) (right header-block)])]))
+
+(define (test-while-mixed-loop-local-and-outer) : (Maybe FailedAssertion)
+  (match-define src
+    (bytes-append
+      (varargs list
+        #"(module while_mixed (types) (define (main [n : int64]) : int64 "
+        #"(def acc 0) (def i 0) "
+        #"(while (< i n) (def step (+ i 1)) (set! step (+ step 1)) "
+        #"(set! acc (+ acc step)) (set! i (+ i 1))) (return acc)))")))
+  (case (parse-and-check-single-fn src)
+    [(left err) (just (failure err))]
+    [(right fn)
+     (match-define (tuple2 _ (r:function-definition conv blocks _ _))
+       (convert-function fn (linux-abi)))
+     (case (lookup-block blocks (calling-convention-entry-block conv))
+       [(left err) (just err)]
+       [(right entry-block)
+        (case (expect-jump-arity entry-block 2)
+          [(left err) (just err)]
+          [(right (jump-target header-bn _))
+           (case (expect-header-arity blocks header-bn 2)
+             [(left err) (just err)]
+             [(right (basic-block _ _ _ header-term))
+              (case header-term
+                [(cond-jump _ _ (jump-target body-bn _))
+                 (case (lookup-block blocks body-bn)
+                   [(left err) (just err)]
+                   [(right body-block)
+                    (case (expect-jump-arity body-block 2)
+                      [(left err) (just err)]
+                      [(right _) (check-compiles src)])])]
+                [_ (just (failure #"Expected cond-jump in while header"))])])])])]))
+
+(define (test-while-loop-local-only) : (Maybe FailedAssertion)
+  (match-define src
+    (bytes-append
+      (varargs list
+        #"(module while_local_only (types) "
+        #"(define (main [cond : boolean] [p : (pointer int64)]) : int64 "
+        #"(while cond (def tmp 1) "
+        #"(if (= (ptr-ref p) 0) (then (set! tmp 2)) (else (set! tmp 3))) "
+        #"(ptr-set! p tmp)) (return 0)))")))
+  (case (parse-and-check-single-fn src)
+    [(left err) (just (failure err))]
+    [(right fn)
+     (match-define (tuple2 _ (r:function-definition conv blocks _ _))
+       (convert-function fn (linux-abi)))
+     (case (lookup-block blocks (calling-convention-entry-block conv))
+       [(left err) (just err)]
+       [(right entry-block)
+        (case (expect-jump-arity entry-block 0)
+          [(left err) (just err)]
+          [(right (jump-target header-bn _))
+           (case (expect-header-arity blocks header-bn 0)
+             [(left err) (just err)]
+             [(right _) (check-compiles src)])])])]))
+
+(define (test-while-nested-scoping) : (Maybe FailedAssertion)
+  (match-define src
+    (bytes-append
+      (varargs list
+        #"(module while_nested (types) (define (main [n : int64]) : int64 "
+        #"(def total 0) (def i 0) "
+        #"(while (< i n) (def j 0) "
+        #"(while (< j i) (def delta 1) (set! delta (+ delta j)) "
+        #"(set! total (+ total delta)) (set! j (+ j 1))) "
+        #"(set! i (+ i 1))) (return total)))")))
+  (case (parse-and-check-single-fn src)
+    [(left err) (just (failure err))]
+    [(right fn)
+     (match-define (tuple2 _ (r:function-definition conv blocks _ _))
+       (convert-function fn (linux-abi)))
+     (case (lookup-block blocks (calling-convention-entry-block conv))
+       [(left err) (just err)]
+       [(right entry-block)
+        (case (expect-jump-arity entry-block 2)
+          [(left err) (just err)]
+          [(right (jump-target outer-header-bn _))
+           (case (expect-header-arity blocks outer-header-bn 2)
+             [(left err) (just err)]
+             [(right (basic-block _ _ _ outer-header-term))
+              (case outer-header-term
+                [(cond-jump _ _ (jump-target outer-body-bn _))
+                 (case (lookup-block blocks outer-body-bn)
+                   [(left err) (just err)]
+                   [(right outer-body-block)
+                    (case (expect-jump-arity outer-body-block 2)
+                      [(left err) (just err)]
+                      [(right (jump-target inner-header-bn _))
+                       (case (expect-header-arity blocks inner-header-bn 2)
+                         [(left err) (just err)]
+                         [(right _) (check-compiles src)])])])]
+                [_ (just (failure #"Expected cond-jump in outer while header"))])])])])]))
+
+(define (extract-int-literals [insts : (List Instruction)]) : (List LiftedInt)
+  (filter-map
+    (lambda ([inst : Instruction]) : (Maybe LiftedInt)
+      (case inst
+        [(r:int-literal _ v) (just (lifted-int v))]
+        [_ (nothing)]))
+    insts))
+
+(define (test-array-index-stride [type-src : Bytes] [expected-stride : Int]) : (Maybe FailedAssertion)
+  (match-define src
+    (bytes-append
+      (varargs list
+        #"(module idx (types) (define (f [p : (pointer (array "
+        type-src
+        #"))] [i : int64]) : (pointer "
+        type-src
+        #") (return (array-index "
+        type-src
+        #" p i))))")))
+  (case (parse-and-check-single-fn src)
+    [(left err) (just (failure err))]
+    [(right fn)
+     (match-define (tuple2 _ (r:function-definition conv blocks _ _))
+       (convert-function fn (linux-abi)))
+     (case (lookup-block blocks (calling-convention-entry-block conv))
+       [(left err) (just err)]
+       [(right (basic-block _ _ insts _))
+        (case (extract-int-literals insts)
+          [(cons (lifted-int actual-stride) (empty))
+           (case (expect-equal/int actual-stride expected-stride)
+             [(just err) (just err)]
+             [(nothing) (check-compiles src)])]
+          [_ (just (failure #"Expected single int-literal stride instruction in entry block"))])])]))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (yunit/main stderr
+    (varargs list
+      (test-case #"while filters loop-local mutated vars and keeps outer ones"
+        test-while-mixed-loop-local-and-outer)
+      (test-case #"while with only loop-local mutations has empty header args"
+        test-while-loop-local-only)
+      (test-case #"nested while loops pass only enclosing mutated vars"
+        test-while-nested-scoping)
+      (test-case #"array-index stride for boolean is 8"
+        (lambda () (test-array-index-stride #"boolean" 8)))
+      (test-case #"array-index stride for int8 is 1"
+        (lambda () (test-array-index-stride #"int8" 1)))
+      (test-case #"array-index stride for int64 is 8"
+        (lambda () (test-array-index-stride #"int64" 8)))
+      (test-case #"array-index stride for pointer is 8"
+        (lambda () (test-array-index-stride #"(pointer int8)" 8)))
+      (test-case #"array-index stride for undetermined-pointer is 8"
+        (lambda () (test-array-index-stride #"undetermined-pointer" 8))))))

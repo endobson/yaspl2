@@ -302,6 +302,22 @@ yaspl_bootstrap_library(
     ],
 )
 
+yaspl_test(
+    name = "prim-language-type-checker-test",
+    srcs = ["prim-language-type-checker-test.yaspl"],
+    deps = [
+        ":prim-language-parser",
+        ":prim-language-type-checker",
+        "//libraries:sexp-parser",
+        "//libraries:yunit",
+        "//libraries/data:bytes",
+        "//libraries/data:either",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:source-location",
+    ],
+)
+
 yaspl_library(
     name = "print-assigned-register-language",
     srcs = ["print-assigned-register-language.yaspl"],
@@ -364,6 +380,31 @@ yaspl_bootstrap_library(
         "//libraries/data:tuples",
         "//libraries/yaspl:math-operations",
         "//libraries/yaspl:var",
+    ],
+)
+
+yaspl_test(
+    name = "prim-to-register-test",
+    srcs = ["prim-to-register-test.yaspl"],
+    deps = [
+        ":block-number",
+        ":prim-language",
+        ":prim-language-compiler_lib",
+        ":prim-language-parser",
+        ":prim-language-type-checker",
+        ":prim-to-register",
+        ":register-language",
+        "//libraries:sexp-parser",
+        "//libraries:system-abi",
+        "//libraries:yunit",
+        "//libraries/data:bytes",
+        "//libraries/data:either",
+        "//libraries/data:indexed-set",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:source-location",
+        "//libraries/data:tuples",
     ],
 )
 
