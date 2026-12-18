@@ -1,3 +1,4 @@
+load("@rules_pkg//pkg:pkg.bzl", "pkg_tar")
 load(
     "//libraries:yaspl.bzl",
     "node_test",
@@ -12,12 +13,18 @@ package(
     default_visibility = ["//visibility:public"],
 )
 
-exports_files([
+WEB_FILES = [
+    "web/app.js",
+    "web/examples.js",
+    "web/index.html",
     "web/protocol.js",
     "web/runtime.js",
+    "web/styles.css",
     "web/wasi.js",
     "web/worker.js",
-])
+]
+
+exports_files(WEB_FILES)
 
 yaspl_library(
     name = "protocol",
@@ -277,6 +284,43 @@ node_test(
         "web/worker.js",
     ],
     script = "tests/wasi-and-worker-test.mjs",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    testonly = False,
+)
+
+pkg_tar(
+    name = "static-site-web-tar",
+    srcs = WEB_FILES,
+    strip_prefix = "web",
+)
+
+pkg_tar(
+    name = "static-site",
+    srcs = [
+        ":compiler-wasm",
+        ":stdlib-bundle",
+    ],
+    strip_prefix = ".",
+    deps = [":static-site-web-tar"],
+)
+
+filegroup(
+    name = "static-site-files",
+    srcs = WEB_FILES + [
+        ":compiler-wasm",
+        ":stdlib-bundle",
+    ],
+)
+
+node_test(
+    name = "static-site-and-examples-test",
+    size = "small",
+    data = [
+        ":compiler-wasm",
+        ":static-site",
+        ":stdlib-bundle",
+    ] + WEB_FILES,
+    script = "tests/static-site-and-examples-test.mjs",
     target_compatible_with = ["@platforms//cpu:x86_64"],
     testonly = False,
 )
