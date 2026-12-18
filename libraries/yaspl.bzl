@@ -7,7 +7,7 @@ def _runfiles_path(workspace, f):
     return f.short_path[3:]
   return "{}/{}".format(workspace, f.short_path)
 
-def _write_node_launcher(ctx, node_file, script_file, extra_runfile_args=[]):
+def write_node_launcher(ctx, node_file, script_file, extra_runfile_args=[]):
   extra_args = "".join([
     ' "${{RUNFILES}}/{}"'.format(_runfiles_path("${WORKSPACE}", f))
     for f in extra_runfile_args
@@ -163,7 +163,7 @@ def _bin_impl(ctx):
   )
 
   if is_wasm:
-    _write_node_launcher(ctx, toolchain.node, toolchain.wasm_runner, [linked_output])
+    write_node_launcher(ctx, toolchain.node, toolchain.wasm_runner, [linked_output])
 
     return [
       DefaultInfo(
@@ -400,7 +400,7 @@ def yaspl_binary(name, srcs=[], deps=[], target_compatible_with=[]):
 
 def _node_test_impl(ctx):
   node_info = ctx.toolchains["@rules_nodejs//nodejs:toolchain_type"].nodeinfo
-  _write_node_launcher(ctx, node_info.node, ctx.file.script)
+  write_node_launcher(ctx, node_info.node, ctx.file.script)
 
   runfiles = ctx.runfiles(
     files = [ctx.file.script] + list(node_info.tool_files),

@@ -2,6 +2,7 @@
 #:import {
   (bytes)
   (either)
+  (formats web-assembly-object)
   (io)
   (list)
   (machine-code-writer)
@@ -39,27 +40,44 @@
        [(just abi)
         (right (args file-name out-file-name abi))])]))
 
+(define (compile-x86-64
+          [file-name : Bytes]
+          [out-file-name : Bytes]
+          [abi : SystemAbi]
+          [start-fragments : (List TextFragment)]) : (Maybe Bytes)
+  (case (compile-prim-program (sourced-bytes-from-file file-name) abi)
+    [(left v) (just v)]
+    [(right text-fragments)
+     (begin
+       (write-library-object-file
+         (assembly-fragments (append start-fragments text-fragments) (empty) (empty))
+         abi
+         out-file-name)
+       (nothing))]))
+
 (define (run [args : Bytes]) : (Maybe Bytes)
   (case (parse-args (args->list args))
     [(left v) (just v)]
     [(right (args file-name out-file-name abi))
-     (case (compile-prim-program (sourced-bytes-from-file file-name) abi)
-       [(left v) (just v)]
-       [(right text-fragments)
-        (match-define text-fragments
-          (append
-            (case abi
-              [(osx-abi) (osx-start-function-fragments)]
-              [(linux-abi) (linux-start-function-fragments)]
-              [(yasplos-abi) (ann (List TextFragment) (panic #"Not supported"))]
-              [(wasm-abi) (ann (List TextFragment) (panic #"Not supported"))])
-            text-fragments))
-        (begin
-          (write-library-object-file
-            (assembly-fragments text-fragments (empty) (empty))
-            abi
-            out-file-name)
-          (nothing))])]))
+     (case abi
+       [(osx-abi)
+        (compile-x86-64 file-name out-file-name abi (osx-start-function-fragments))]
+       [(linux-abi)
+        (compile-x86-64 file-name out-file-name abi (linux-start-function-fragments))]
+       [(yasplos-abi)
+        (just #"yasplos-abi is not supported")]
+       [(wasm-abi)
+        (case (compile-prim-binary->wasm-object (sourced-bytes-from-file file-name))
+          [(left v) (just v)]
+          [(right wasm-obj)
+           (case (serialize-wasm-object wasm-obj)
+             [(left err) (just err)]
+             [(right wasm-obj-bytes)
+              (begin
+                (call-with-output-file/void out-file-name
+                  (lambda ([p : OutputPort])
+                    (write-all-bytes wasm-obj-bytes p)))
+                (nothing))])])])]))
 
 (define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]): Int
   (case (run args)
