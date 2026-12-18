@@ -383,6 +383,18 @@ yaspl_library(
     ],
 )
 
+yaspl_test(
+    name = "ip-test",
+    size = "small",
+    srcs = ["ip-test.yaspl"],
+    deps = [
+        ":ip",
+        ":yunit",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+    ],
+)
+
 yaspl_bootstrap_library(
     name = "graphviz",
     srcs = ["graphviz.yaspl"],
