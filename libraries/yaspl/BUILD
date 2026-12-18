@@ -64,6 +64,7 @@ toolchain(
 
 yaspl_wasm_toolchain(
     name = "wasm_yaspl_toolchain_impl",
+    runtime_objects = "//libraries/yaspl/runtime:wasm-runtime",
 )
 
 toolchain(
@@ -127,12 +128,11 @@ yaspl_bootstrap_library(
         ":mangle-names",
         ":math-operations",
         ":var",
-        ":wasm-runtime",
+        ":wasm-abi",
         "//libraries:intermediate-expression",
         "//libraries:intermediate-language",
         "//libraries:module-name",
         "//libraries:panic",
-        "//libraries:prim-implementation",
         "//libraries:prim-names",
         "//libraries:top-level-name",
         "//libraries:variant-info",
@@ -156,10 +156,13 @@ yaspl_test(
         ":intermediate-to-wasm",
         ":math-operations",
         ":var",
+        ":wasm-main-stub",
+        ":wasm-runtime",
         "//libraries:intermediate-expression",
         "//libraries:intermediate-language",
         "//libraries:io",
         "//libraries:module-name",
+        "//libraries:prim-implementation",
         "//libraries:prim-names",
         "//libraries:prim-types",
         "//libraries:top-level-name",
@@ -304,17 +307,72 @@ yaspl_bootstrap_library(
 )
 
 yaspl_bootstrap_library(
-    name = "wasm-runtime",
-    srcs = ["wasm-runtime.yaspl"],
+    name = "wasm-abi",
+    srcs = ["wasm-abi.yaspl"],
     deps = [
-        "//libraries:intermediate-language",
-        "//libraries:prim-names",
-        "//libraries:top-level-name",
-        "//libraries/data:bytes",
         "//libraries/data:list",
         "//libraries/data:tuples",
         "//libraries/formats:web-assembly",
         "//libraries/formats:web-assembly-object",
+    ],
+)
+
+yaspl_bootstrap_library(
+    name = "wasm-main-stub",
+    srcs = ["wasm-main-stub.yaspl"],
+    deps = [
+        ":mangle-names",
+        ":wasm-abi",
+        "//libraries:prim-names",
+        "//libraries:top-level-name",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/formats:web-assembly",
+        "//libraries/formats:web-assembly-object",
+    ],
+)
+
+yaspl_library(
+    name = "wasm-runtime",
+    srcs = ["wasm-runtime.yaspl"],
+    deps = [
+        ":mangle-names",
+        ":wasm-abi",
+        "//libraries:prim-names",
+        "//libraries:top-level-name",
+        "//libraries/data:bytes",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/formats:web-assembly",
+        "//libraries/formats:web-assembly-object",
+    ],
+)
+
+yaspl_test(
+    name = "wasm-runtime-test",
+    size = "small",
+    srcs = ["wasm-runtime-test.yaspl"],
+    deps = [
+        ":mangle-names",
+        ":wasm-main-stub",
+        ":wasm-runtime",
+        "//libraries:module-name",
+        "//libraries:prim-implementation",
+        "//libraries:prim-names",
+        "//libraries:top-level-name",
+        "//libraries:types",
+        "//libraries:yunit",
+        "//libraries/data:bytes",
+        "//libraries/data:dict",
+        "//libraries/data:either",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:numbers",
+        "//libraries/data:set",
+        "//libraries/formats:web-assembly",
+        "//libraries/formats:web-assembly-object",
+        "//libraries/formats:web-assembly-object-writer",
     ],
 )
 
