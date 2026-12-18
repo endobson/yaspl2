@@ -1,8 +1,9 @@
-#:module (yaspl wasm-linker-test)
+#:module (formats wasm-linker-test)
 #:import {
   (bytes)
   (data lifted-primitives)
   (either)
+  (formats wasm-linker)
   (formats web-assembly)
   (formats web-assembly-object)
   (formats web-assembly-object-writer)
@@ -10,7 +11,6 @@
   (maybe)
   (prim)
   (tuples)
-  (yaspl wasm-linker)
   (yunit)
 }
 (export
@@ -217,19 +217,19 @@
                          ;; Exports include memory + _start (2 exports)
                          (lambda ()
                            (expect-equal/int (u8->s64 (bytes-ref exp-sec 0)) 2))
-                         ;; Active data prefix checks: count=1, i32.const 1024
+                         ;; Active data prefix checks: count=1, i32.const 1024, payload starts at byte 7 (len=22)
                          (lambda ()
                            (expect-equal/int (u8->s64 (bytes-ref data-sec 0)) 1))
                          (expect-signed-leb128-at data-sec 3 1024)
-                         ;; Data[8..14] == "abcdef"
+                         ;; Data[7..15] == 1042 (msg at 1040 + addend 2)
                          (lambda ()
-                           (expect-equal/bytes (subbytes data-sec 8 14) #"abcdef"))
-                         ;; Data[8+256 .. 8+264] == 1026 (msg + addend 2)
+                           (expect-equal/int (u64->s64 (bytes-ref/u64-le data-sec 7)) 1042))
+                         ;; Data[15..23] == 1 (table slot 1 for callee!)
                          (lambda ()
-                           (expect-equal/int (u64->s64 (bytes-ref/u64-le data-sec (+ 8 256))) 1026))
-                         ;; Data[8+264 .. 8+272] == 1 (table slot 1 for callee!)
+                           (expect-equal/int (u64->s64 (bytes-ref/u64-le data-sec 15)) 1))
+                         ;; Data[23..29] == "abcdef"
                          (lambda ()
-                           (expect-equal/int (u64->s64 (bytes-ref/u64-le data-sec (+ 8 264))) 1)))))])])])])])]))
+                           (expect-equal/bytes (subbytes data-sec 23 29) #"abcdef")))))])])])])])]))
 
 (define (test-heap-base-and-globals) : (Maybe FailedAssertion)
   ;; Object defines:
@@ -1289,6 +1289,218 @@
           [(nothing) (just (failure #"Missing Memory section"))]
           [(just mem-sec) (expect-equal/bytes mem-sec #"\x01\x01\x03\x04")])])]))
 
+(define (test-gap-splitting-and-large-p2align) : (Maybe FailedAssertion)
+  (match-define t0 (function-type (empty) (empty)))
+  (match-define obj
+    (wasm-object
+      (varargs list t0)
+      (varargs list (linear-mem-import))
+      (varargs list (make-fn 0 (empty) (varargs list (nop-inst))))
+      (empty)
+      (varargs list
+        (wasm-object-data-segment #".rodata.a" 8 0 #"AAAA" (empty))
+        (wasm-object-data-segment #".rodata.b" 8 0 #"BBBB" (empty))
+        (wasm-object-data-segment #".rodata.huge" 20 0 #"Z" (empty)))
+      (varargs list
+        (wasm-data-symbol (wasm-sym-no-strip) #"seg_a" (just (wasm-data-symbol-def 0 0 4)))
+        (wasm-data-symbol (wasm-sym-no-strip) #"seg_b" (just (wasm-data-symbol-def 1 0 4)))
+        (wasm-data-symbol (wasm-sym-no-strip) #"seg_huge" (just (wasm-data-symbol-def 2 0 1)))
+        (wasm-func-symbol (wasm-sym-exported) 0 #"_start"))
+      (empty)))
+  (case (link-wasm-objects (varargs list obj))
+    [(left err) (just (failure err))]
+    [(right wasm-bytes)
+     (case (parse-wasm-sections wasm-bytes)
+       [(left err) (just (failure err))]
+       [(right secs)
+        (case (find-wasm-section secs 11)
+          [(nothing) (just (failure #"Missing Data section"))]
+          [(just data-sec)
+           ((and-check
+              (varargs list
+                ;; 3 active segments (not coalesced across >16B alignment gaps)
+                (lambda () (expect-equal/int (u8->s64 (bytes-ref data-sec 0)) 3))
+                (lambda () (expect-equal/boolean (< (bytes-length data-sec) 60) #t))
+                (lambda () (expect-equal/boolean (< (bytes-length wasm-bytes) 512) #t))
+                (lambda () (expect-equal/boolean (bytes-contains? data-sec #"Z") #t))
+                (lambda () (expect-equal/boolean (bytes-contains? data-sec #"AAAA") #t))
+                (lambda () (expect-equal/boolean (bytes-contains? data-sec #"BBBB") #t)))))])])]))
+
+(define (test-bss-segment-omission-and-mixed) : (Maybe FailedAssertion)
+  (match-define t0 (function-type (empty) (empty)))
+  (match-define f-start
+    (make-fn 0 (empty)
+      (varargs list
+        (reloc-const-i64-memory-addr-inst 0 0)
+        (drop-inst)
+        (reloc-const-i64-memory-addr-inst 1 0)
+        (drop-inst)
+        (reloc-const-i64-memory-addr-inst 2 0)
+        (drop-inst))))
+  (match-define obj
+    (wasm-object
+      (varargs list t0)
+      (varargs list (linear-mem-import))
+      (varargs list f-start)
+      (empty)
+      (varargs list
+        (wasm-object-data-segment #".rodata.init" 0 0 #"INIT" (empty))
+        (wasm-object-data-segment #".bss.big" 3 0 (make-bytes 1024) (empty)))
+      (varargs list
+        (wasm-data-symbol (wasm-sym-binding-global) #"init_sym" (just (wasm-data-symbol-def 0 0 4)))
+        (wasm-data-symbol (wasm-sym-binding-global) #"big_sym" (just (wasm-data-symbol-def 1 0 1024)))
+        (wasm-data-symbol (wasm-sym-undefined) #"__heap_base" (nothing))
+        (wasm-func-symbol (wasm-sym-exported) 0 #"_start"))
+      (empty)))
+  (case (link-wasm-objects (varargs list obj))
+    [(left err) (just (failure err))]
+    [(right wasm-bytes)
+     (case (parse-wasm-sections wasm-bytes)
+       [(left err) (just (failure err))]
+       [(right secs)
+        (match-define data-sec
+          (case (find-wasm-section secs 11)
+            [(just p) p]
+            [(nothing) #""]))
+        (match-define code-sec
+          (case (find-wasm-section secs 10)
+            [(just p) p]
+            [(nothing) #""]))
+        ((and-check
+           (varargs list
+             (lambda () (expect-equal/boolean (< (bytes-length data-sec) 30) #t))
+             (lambda () (expect-equal/boolean (bytes-contains? data-sec #"INIT") #t))
+             ;; init_sym at 1024, big_sym at align8(1028) = 1032, __heap_base at 2056
+             (expect-signed-leb128-at code-sec 4 1024)
+             (expect-signed-leb128-at code-sec 16 1032)
+             (expect-signed-leb128-at code-sec 28 2056))))])]))
+
+(define (test-bss-only-omits-data-section) : (Maybe FailedAssertion)
+  (match-define t0 (function-type (empty) (empty)))
+  (match-define f-start
+    (make-fn 0 (empty)
+      (varargs list
+        (reloc-const-i64-memory-addr-inst 0 0)
+        (drop-inst)
+        (reloc-const-i64-memory-addr-inst 1 0)
+        (drop-inst))))
+  (match-define obj
+    (wasm-object
+      (varargs list t0)
+      (varargs list (linear-mem-import))
+      (varargs list f-start)
+      (empty)
+      (varargs list
+        (wasm-object-data-segment #".bss.only" 3 0 (make-bytes 70000) (empty)))
+      (varargs list
+        (wasm-data-symbol (wasm-sym-binding-global) #"bss_only" (just (wasm-data-symbol-def 0 0 70000)))
+        (wasm-data-symbol (wasm-sym-undefined) #"__heap_base" (nothing))
+        (wasm-func-symbol (wasm-sym-exported) 0 #"_start"))
+      (empty)))
+  (case (link-wasm-objects (varargs list obj))
+    [(left err) (just (failure err))]
+    [(right wasm-bytes)
+     (case (parse-wasm-sections wasm-bytes)
+       [(left err) (just (failure err))]
+       [(right secs)
+        (match-define code-sec
+          (case (find-wasm-section secs 10)
+            [(just p) p]
+            [(nothing) #""]))
+        (match-define mem-sec
+          (case (find-wasm-section secs 5)
+            [(just p) p]
+            [(nothing) #""]))
+        ((and-check
+           (varargs list
+             (lambda ()
+               (case (find-wasm-section secs 11)
+                 [(nothing) (nothing)]
+                 [(just _) (just (failure #"Expected Data section to be omitted for BSS-only module"))]))
+             (lambda () (expect-equal/boolean (< (bytes-length wasm-bytes) 512) #t))
+             ;; 1024 + 70000 = 71024 -> 2 64KiB pages
+             (lambda () (expect-equal/bytes mem-sec #"\x01\x00\x02"))
+             (expect-signed-leb128-at code-sec 4 1024)
+             (expect-signed-leb128-at code-sec 16 71024))))])]))
+
+(define (test-empty-table-section-omitted) : (Maybe FailedAssertion)
+  (match-define t0 (function-type (empty) (empty)))
+  (match-define obj
+    (wasm-object
+      (varargs list t0)
+      (varargs list (linear-mem-import))
+      (varargs list (make-fn 0 (empty) (varargs list (nop-inst))))
+      (empty)
+      (empty)
+      (varargs list (wasm-func-symbol (wasm-sym-exported) 0 #"_start"))
+      (empty)))
+  (case (link-wasm-objects (varargs list obj))
+    [(left err) (just (failure err))]
+    [(right wasm-bytes)
+     (case (parse-wasm-sections wasm-bytes)
+       [(left err) (just (failure err))]
+       [(right secs)
+        ((and-check
+           (varargs list
+             (lambda ()
+               (case (find-wasm-section secs 4)
+                 [(nothing) (nothing)]
+                 [(just _) (just (failure #"Expected Table section to be omitted when unused"))]))
+             (lambda ()
+               (case (find-wasm-section secs 9)
+                 [(nothing) (nothing)]
+                 [(just _) (just (failure #"Expected Element section to be omitted when unused"))])))))])]))
+
+(define (test-error-diagnostic-context) : (Maybe FailedAssertion)
+  (match-define t0 (function-type (empty) (empty)))
+  (match-define obj-bad-flag
+    (wasm-object
+      (varargs list t0)
+      (empty)
+      (varargs list (make-fn 0 (empty) (varargs list (nop-inst))))
+      (empty)
+      (empty)
+      (varargs list (wasm-func-symbol #x100 0 #"tls_fn"))
+      (empty)))
+  (match-define obj-ok
+    (wasm-object
+      (varargs list t0)
+      (empty)
+      (varargs list (make-fn 0 (empty) (varargs list (nop-inst))))
+      (empty)
+      (empty)
+      (varargs list (wasm-func-symbol (wasm-sym-binding-local) 0 #"helper"))
+      (empty)))
+  (match-define obj-undef-1
+    (wasm-object
+      (varargs list t0)
+      (varargs list (make-env-func-import 0 #"missing_ctx_fn"))
+      (varargs list (make-fn 0 (empty) (varargs list (reloc-call-inst 0 0))))
+      (empty)
+      (empty)
+      (varargs list
+        (wasm-func-symbol (wasm-sym-undefined) 0 #"missing_ctx_fn")
+        (wasm-func-symbol (wasm-sym-exported) 1 #"_start"))
+      (empty)))
+  ((and-check
+     (varargs list
+       (lambda ()
+         (case (link-wasm-objects (varargs list obj-bad-flag))
+           [(right _) (just (failure #"Expected bad symbol flag error"))]
+           [(left err)
+            ((and-check
+               (varargs list
+                 (lambda () (expect-equal/boolean (bytes-contains? err #"object #0") #t))
+                 (lambda () (expect-equal/boolean (bytes-contains? err #"tls_fn") #t)))))]))
+       (lambda ()
+         (case (link-wasm-objects (varargs list obj-ok obj-undef-1))
+           [(right _) (just (failure #"Expected undefined symbol error"))]
+           [(left err)
+            ((and-check
+               (varargs list
+                 (lambda () (expect-equal/boolean (bytes-contains? err #"object #1") #t))
+                 (lambda () (expect-equal/boolean (bytes-contains? err #"missing_ctx_fn") #t)))))]))))))
+
 (define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
   (yunit/main stderr
     (append
@@ -1310,5 +1522,15 @@
         (test-case #"memory limits without max omit max bound"
           test-memory-limits-no-max)
         (test-case #"memory limits tighten to minimum declared max"
-          test-memory-limits-tighten-max))
+          test-memory-limits-tighten-max)
+        (test-case #"gap splitting and large p2align omit zero bloat"
+          test-gap-splitting-and-large-p2align)
+        (test-case #"mixed initialized and .bss segment omission"
+          test-bss-segment-omission-and-mixed)
+        (test-case #"BSS-only binary omits Data section"
+          test-bss-only-omits-data-section)
+        (test-case #"empty Table section omitted when unused"
+          test-empty-table-section-omitted)
+        (test-case #"error diagnostics include object and symbol context"
+          test-error-diagnostic-context))
       (test-linker-errors))))
