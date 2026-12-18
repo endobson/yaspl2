@@ -1,43 +1,340 @@
 #:module (core-language core-parser-test)
 #:import {
+  (bytes)
   (core-language core-parser)
   (core-language lexer)
   (core-language lr-parser)
   (core-language source-to-register)
   (data source-location)
+  (dict)
   (either)
   (list)
   (maybe)
+  (module-name)
+  (module-signature)
   (prim)
   (prim-implementation)
+  (set)
+  (top-level-name)
+  (yaspl top-level-objects)
   (yunit)
 }
 (export
   (#:values main))
 (types)
 
-(define (compile-mod-string [input : Bytes]) : (Maybe Bytes)
-  (case (make-module-parser)
+(define (compile-mod-string/sigs
+          [parser : (Parser CoreNonTerm CoreTerm Form)]
+          [input : Bytes]
+          [extra-sigs : (List ModuleSignature)])
+  : (Either Bytes CompiledModule)
+  (case (run-parser parser (make-core-lexer (sourced-bytes (unnamed-source) input)))
+    [(left v) (left v)]
+    [(right (form/module mod))
+     (compile-module mod (cons (prim-signature) extra-sigs))]
+    [(right _)
+     (left #"Bad module form")]))
+
+(define (compile-mod-string
+          [parser : (Parser CoreNonTerm CoreTerm Form)]
+          [input : Bytes])
+  : (Maybe Bytes)
+  (case (compile-mod-string/sigs parser input (empty))
     [(left v) (just v)]
-    [(right parser)
-     (case (run-parser parser (make-core-lexer (sourced-bytes (unnamed-source) input)))
-       [(left v) (just v)]
-       [(right (form/module mod))
-        (case (compile-module mod (cons (prim-signature) (empty)))
-          [(left v) (just v)]
-          [(right _) (nothing)])]
-       [(right _)
-        (just #"Bad module form")])]))
+    [(right _) (nothing)]))
 
-(define (test-case1) : (Maybe FailedAssertion)
-  ((expect-equal (eq/maybe (eq/bytes)))
-   (compile-mod-string
-     #"#:module (foo) #:import_module (prim) #:define_function U64 f() {} #:define_function U64 f() {}")
-   (just #"Duplicate function name")))
+(define (expect-compile-error
+          [parser : (Parser CoreNonTerm CoreTerm Form)]
+          [input : Bytes]
+          [expected-err : Bytes])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    ((expect-equal (eq/maybe (eq/bytes)))
+     (compile-mod-string parser input)
+     (just expected-err))))
 
+(define (expect-compile-error/sigs
+          [parser : (Parser CoreNonTerm CoreTerm Form)]
+          [input : Bytes]
+          [extra-sigs : (List ModuleSignature)]
+          [expected-err : Bytes])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (compile-mod-string/sigs parser input extra-sigs)
+      [(left err) (expect-equal/bytes err expected-err)]
+      [(right _) (just (failure #"Expected compilation error"))])))
+
+(define (expect-compile-ok
+          [parser : (Parser CoreNonTerm CoreTerm Form)]
+          [input : Bytes])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (compile-mod-string/sigs parser input (empty))
+      [(left err) (just (failure err))]
+      [(right _) (nothing)])))
+
+(define (tlo-name [obj : TopLevelObject]) : Bytes
+  (case obj
+    [(register-function-tlo name _) name]
+    [(bytes-tlo name _) name]
+    [(variant-descriptor-tlo name _ _ _) name]
+    [(trivial-variant-tlo name _ _) name]
+    [(trivial-closure-tlo name _) name]
+    [(mutable-buffer-tlo name _ _) name]))
+
+(define (expect-set-contains [syms : (Set Bytes)] [name : Bytes]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (if (set-member? syms name)
+        (nothing)
+        (just (failure (bytes-append (varargs list #"Missing expected symbol: " name)))))))
+
+(define (resolve-imports-tests [parser : (Parser CoreNonTerm CoreTerm Form)]) : (List TestCase)
+  (match-define peer1-val-src
+    (bytes-append
+      (varargs list
+        #"#:module (peer1_val)\n"
+        #"#:import_module (prim)\n"
+        #"#:export_value shared_fn\n"
+        #"#:define_function U64 shared_fn() { return 1; }\n")))
+  (match-define peer2-val-src
+    (bytes-append
+      (varargs list
+        #"#:module (peer2_val)\n"
+        #"#:import_module (prim)\n"
+        #"#:export_value shared_fn\n"
+        #"#:define_function U64 shared_fn() { return 2; }\n")))
+  (match-define peer1-type-src
+    (bytes-append
+      (varargs list
+        #"#:module (peer1_ty)\n"
+        #"#:import_module (prim)\n"
+        #"#:export_type SharedT\n"
+        #"#:define_struct SharedT { U64 x; }\n")))
+  (match-define peer2-type-src
+    (bytes-append
+      (varargs list
+        #"#:module (peer2_ty)\n"
+        #"#:import_module (prim)\n"
+        #"#:export_type SharedT\n"
+        #"#:define_struct SharedT { U64 y; }\n")))
+  (varargs list
+    (test-case #"duplicate declare_external"
+      (expect-compile-error parser
+        #"#:module (m) #:import_module (prim) #:declare_external ext_a U64 #:declare_external ext_a U64"
+        #"Duplicate imported value: ext_a"))
+    (test-case #"external clashes with imported value"
+      (expect-compile-error parser
+        #"#:module (m) #:import_module (prim) #:declare_external void U64"
+        #"Duplicate imported value: void"))
+    (test-case #"two peer modules exporting same value"
+      (lambda ()
+        (case (compile-mod-string/sigs parser peer1-val-src (empty))
+          [(left err) (just (failure err))]
+          [(right (compiled-module _ sig1))
+           (case (compile-mod-string/sigs parser peer2-val-src (empty))
+             [(left err) (just (failure err))]
+             [(right (compiled-module _ sig2))
+              ((expect-compile-error/sigs parser
+                 #"#:module (u) #:import_module (prim) #:import_module (peer1_val) #:import_module (peer2_val)"
+                 (varargs list sig1 sig2)
+                 #"Duplicate imported value: shared_fn"))])])))
+    (test-case #"importing same peer module twice"
+      (lambda ()
+        (case (compile-mod-string/sigs parser peer1-val-src (empty))
+          [(left err) (just (failure err))]
+          [(right (compiled-module _ sig1))
+           ((expect-compile-error/sigs parser
+              #"#:module (u) #:import_module (prim) #:import_module (peer1_val) #:import_module (peer1_val)"
+              (varargs list sig1)
+              #"Duplicate imported value: shared_fn"))])))
+    (test-case #"two peer modules exporting same type"
+      (lambda ()
+        (case (compile-mod-string/sigs parser peer1-type-src (empty))
+          [(left err) (just (failure err))]
+          [(right (compiled-module _ sig1))
+           (case (compile-mod-string/sigs parser peer2-type-src (empty))
+             [(left err) (just (failure err))]
+             [(right (compiled-module _ sig2))
+              ((expect-compile-error/sigs parser
+                 #"#:module (u) #:import_module (prim) #:import_module (peer1_ty) #:import_module (peer2_ty)"
+                 (varargs list sig1 sig2)
+                 #"Duplicate imported type: SharedT"))])])))))
+
+(define (resolve-types-tests [parser : (Parser CoreNonTerm CoreTerm Form)]) : (List TestCase)
+  (match-define orig-src
+    (bytes-append
+      (varargs list
+        #"#:module (orig)\n"
+        #"#:import_module (prim)\n"
+        #"#:export_type OrigS\n"
+        #"#:define_struct OrigS { U64 x; }\n")))
+  (match-define use-aliased-src
+    (bytes-append
+      (varargs list
+        #"#:module (user_mod)\n"
+        #"#:import_module (prim)\n"
+        #"#:import_module (orig)\n"
+        #"#:import_module (alias_mod)\n"
+        #"#:define_function U64 read_both(OrigS* p1, AliasS* p2) { return (p1->x) + (p2->x); }\n")))
+  (varargs list
+    (test-case #"duplicate local struct definition"
+      (expect-compile-error parser
+        #"#:module (m) #:import_module (prim) #:define_struct S { U64 a; } #:define_struct S { U64 b; }"
+        #"Duplicate struct definition: S"))
+    (test-case #"local struct conflicts with imported type"
+      (expect-compile-error parser
+        #"#:module (m) #:import_module (prim) #:define_struct U64 { U64 a; }"
+        #"Struct name conflicts with imported type: U64"))
+    (test-case #"aliased struct re-export compiles cleanly"
+      (lambda ()
+        (case (compile-mod-string/sigs parser orig-src (empty))
+          [(left err) (just (failure err))]
+          [(right (compiled-module _ orig-mod-sig))
+           (case (dict-ref (module-signature-type-bindings orig-mod-sig) #"OrigS")
+             [(nothing) (just (failure #"Missing OrigS type signature"))]
+             [(just orig-type-sig)
+              (match-define alias-mod-sig
+                (module-signature
+                  (mod-name (varargs list #"alias_mod"))
+                  (make-dict bytes-cmp)
+                  (make-dict bytes-cmp)
+                  (dict-add (make-dict bytes-cmp) #"AliasS" orig-type-sig)
+                  (make-dict bytes-cmp)
+                  (make-dict top-level-name-cmp)))
+              (case (compile-mod-string/sigs parser use-aliased-src (varargs list orig-mod-sig alias-mod-sig))
+                [(left err) (just (failure err))]
+                [(right _) (nothing)])])])))))
+
+(define (process-structs-tests [parser : (Parser CoreNonTerm CoreTerm Form)]) : (List TestCase)
+  (varargs list
+    (test-case #"duplicate global definition"
+      (expect-compile-error parser
+        #"#:module (m) #:import_module (prim) #:define_global U64 g #:define_global U64 g"
+        #"Duplicate global definition: g"))
+    (test-case #"fixed-array negative/wrapped length"
+      (expect-compile-error parser
+        #"#:module (m) #:import_module (prim) #:define_global U8[#xFFFFFFFFFFFFFFFF] g"
+        #"Invalid fixed-array length or size overflow"))
+    (test-case #"fixed-array multiplication overflow at exact boundary"
+      (expect-compile-error parser
+        #"#:module (m) #:import_module (prim) #:define_global U64[#x1000000000000000] g"
+        #"Invalid fixed-array length or size overflow"))
+    (test-case #"fixed-array exact valid maximum"
+      (expect-compile-ok parser
+        #"#:module (m) #:import_module (prim) #:define_global U64[#x0FFFFFFFFFFFFFFF] g"))
+    (test-case #"fixed-array overflow inside struct field"
+      (expect-compile-error parser
+        #"#:module (m) #:import_module (prim) #:define_struct Bad { U64[#x1000000000000000] a; }"
+        #"Invalid fixed-array length or size overflow"))
+    (test-case #"struct cumulative size overflow"
+      (expect-compile-error parser
+        (bytes-append
+          (varargs list
+            #"#:module (m) #:import_module (prim)\n"
+            #"#:define_struct Half { U8[#x4000000000000000] a; }\n"
+            #"#:define_struct TooBig { Half x; Half y; }\n"))
+        #"Struct size overflow"))
+    (test-case #"struct cumulative size exact maximum"
+      (expect-compile-ok parser
+        (bytes-append
+          (varargs list
+            #"#:module (m) #:import_module (prim)\n"
+            #"#:define_struct Half { U8[#x4000000000000000] a; }\n"
+            #"#:define_struct ExactMax { Half x; U8[#x3FFFFFFFFFFFFFFF] y; }\n"))))
+    (test-case #"zero-size struct fixed array"
+      (expect-compile-ok parser
+        #"#:module (m) #:import_module (prim) #:define_struct Empty {} #:define_global Empty[100] g"))
+    (test-case #"zero-size struct with invalid length"
+      (expect-compile-error parser
+        #"#:module (m) #:import_module (prim) #:define_struct Empty {} #:define_global Empty[#x8000000000000000] g"
+        #"Invalid fixed-array length or size overflow"))))
+
+(define (type-check-tests [parser : (Parser CoreNonTerm CoreTerm Form)]) : (List TestCase)
+  (varargs list
+    (test-case #"duplicate function names"
+      (expect-compile-error parser
+        #"#:module (foo) #:import_module (prim) #:define_function U64 f() {} #:define_function U64 f() {}"
+        #"Duplicate function name"))
+    (test-case #"function and global with same name"
+      (expect-compile-error parser
+        #"#:module (m) #:import_module (prim) #:define_global U64 f #:define_function U64 f() { return 0; }"
+        #"Duplicate top-level binding name: f"))
+    (test-case #"local function clashes with external"
+      (expect-compile-error parser
+        #"#:module (m) #:import_module (prim) #:declare_external ext_f U64 #:define_function U64 ext_f() { return 0; }"
+        #"Duplicate top-level binding name: ext_f"))
+    (test-case #"local global clashes with external"
+      (expect-compile-error parser
+        #"#:module (m) #:import_module (prim) #:declare_external ext_g U64 #:define_global U64 ext_g"
+        #"Duplicate top-level binding name: ext_g"))
+    (test-case #"duplicate parameter names"
+      (expect-compile-error parser
+        #"#:module (m) #:import_module (prim) #:define_function U64 f(U64 x, U64 x) { return x; }"
+        #"Duplicate parameter name: x"))
+    (test-case #"parameter shadows top-level global"
+      (expect-compile-ok parser
+        #"#:module (m) #:import_module (prim) #:define_global U64 x #:define_function U64 f(U64 x) { return x; }"))
+    (test-case #"duplicate export_value"
+      (expect-compile-error parser
+        #"#:module (m) #:import_module (prim) #:export_value f #:export_value f #:define_function U64 f() { return 0; }"
+        #"Duplicate exported value: f"))
+    (test-case #"export_value missing definition"
+      (expect-compile-error parser
+        #"#:module (m) #:import_module (prim) #:export_value missing"
+        #"Nothing to export for: missing"))
+    (test-case #"export_value targeting global instead of function"
+      (expect-compile-error parser
+        #"#:module (m) #:import_module (prim) #:export_value g #:define_global U64 g"
+        #"Nothing to export for: g"))
+    (test-case #"duplicate export_type"
+      (expect-compile-error parser
+        #"#:module (m) #:import_module (prim) #:export_type S #:export_type S #:define_struct S { U64 a; }"
+        #"Duplicate exported type: S"))))
+
+(define (resolve-vars-tests [parser : (Parser CoreNonTerm CoreTerm Form)]) : (List TestCase)
+  (match-define col-src
+    (bytes-append
+      (varargs list
+        #"#:module (colmod)\n"
+        #"#:import_module (prim)\n"
+        #"#:export_value foo\n"
+        #"#:export_value foo_closure\n"
+        #"#:export_value bar\n"
+        #"#:define_global U64 bar_closure\n"
+        #"#:define_function U64 foo() { return 11; }\n"
+        #"#:define_function U64 foo_closure() { return 22; }\n"
+        #"#:define_function U64 bar() { *bar_closure <- 33; return *bar_closure; }\n")))
+  (varargs list
+    (test-case #"closure suffix avoids foo/foo_closure and bar/bar_closure collisions"
+      (lambda ()
+        (case (compile-mod-string/sigs parser col-src (empty))
+          [(left err) (just (failure err))]
+          [(right (compiled-module code _))
+           (match-define sym-set
+             (set-add-all (make-set bytes-cmp) (map tlo-name code)))
+           ((and-check
+              (varargs list
+                (lambda () (expect-equal/int (set-count sym-set) (length code)))
+                (expect-set-contains sym-set #"ycolmod_foo")
+                (expect-set-contains sym-set #"ycolmod_foo_H_closure")
+                (expect-set-contains sym-set #"ycolmod_foo_U_closure")
+                (expect-set-contains sym-set #"ycolmod_foo_U_closure_H_closure")
+                (expect-set-contains sym-set #"ycolmod_bar")
+                (expect-set-contains sym-set #"ycolmod_bar_H_closure")
+                (expect-set-contains sym-set #"ycolmod_bar_U_closure"))))])))))
 
 (define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
-  (yunit/main stderr
-    (varargs list
-      (test-case #"Duplicate function names" test-case1)
-      )))
+  (case (make-module-parser)
+    [(left err)
+     (yunit/main stderr
+       (varargs list
+         (test-case #"make-module-parser" (lambda () (just (failure err))))))]
+    [(right parser)
+     (yunit/main stderr
+       (append*
+         (varargs list
+           (resolve-imports-tests parser)
+           (resolve-types-tests parser)
+           (process-structs-tests parser)
+           (type-check-tests parser)
+           (resolve-vars-tests parser))))]))
