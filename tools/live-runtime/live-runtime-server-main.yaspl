@@ -1,0 +1,169 @@
+#:module (tools live-runtime live-runtime-server-main)
+#:import {
+  (bytes)
+  (data lifted-primitives)
+  (http-server)
+  (io)
+  (ip)
+  (list)
+  (maybe)
+  (numbers)
+  (prim)
+  (protocols http http-response)
+  (protocols http http-responses)
+  (tcp)
+}
+(export
+  (#:values main))
+(types
+  (define-type StaticAssets
+    (static-assets
+      [index-html : Bytes]
+      [styles-css : Bytes]
+      [protocol-js : Bytes]
+      [wasi-js : Bytes]
+      [worker-js : Bytes]
+      [runtime-js : Bytes]
+      [examples-js : Bytes]
+      [app-js : Bytes]
+      [compiler-wasm : Bytes]
+      [stdlib-bin : Bytes])))
+
+(define (join-path [dir : Bytes] [name : Bytes]) : Bytes
+  (let ([len (bytes-length dir)])
+    (if (= len 0)
+        name
+        (if (= (u8->s64 (bytes-ref dir (- len 1))) 47)
+            (bytes-append (varargs list dir name))
+            (bytes-append (varargs list dir #"/" name))))))
+
+(define (load-file [dir : Bytes] [name : Bytes]) : Bytes
+  (call-with-input-file (join-path dir name)
+    (lambda ([in : InputPort])
+      (read-all-bytes in))))
+
+(define (load-static-assets [static-dir : Bytes]) : StaticAssets
+  (static-assets
+    (load-file static-dir #"index.html")
+    (load-file static-dir #"styles.css")
+    (load-file static-dir #"protocol.js")
+    (load-file static-dir #"wasi.js")
+    (load-file static-dir #"worker.js")
+    (load-file static-dir #"runtime.js")
+    (load-file static-dir #"examples.js")
+    (load-file static-dir #"app.js")
+    (load-file static-dir #"compiler.wasm")
+    (load-file static-dir #"stdlib.bin")))
+
+(define (strip-query-string/loop [path : Bytes] [i : Int] [len : Int]) : Bytes
+  (if (= i len)
+      path
+      (if (= (u8->s64 (bytes-ref path i)) 63)
+          (subbytes path 0 i)
+          (strip-query-string/loop path (+ i 1) len))))
+
+(define (strip-query-string [path : Bytes]) : Bytes
+  (strip-query-string/loop path 0 (bytes-length path)))
+
+(define (html-response [body : Bytes]) : HttpResponse
+  (http-response/headers
+    200
+    #"OK"
+    (varargs list
+      (http-response-header #"Content-Type" #"text/html; charset=utf-8")
+      (http-response-header #"Cache-Control" #"no-cache"))
+    body))
+
+(define (asset-response [content-type : Bytes] [body : Bytes]) : HttpResponse
+  (http-response/headers
+    200
+    #"OK"
+    (varargs list
+      (http-response-header #"Content-Type" content-type)
+      (http-response-header #"Cache-Control" #"public, max-age=3600"))
+    body))
+
+(define (make-request-handler [assets : StaticAssets]) : (HttpRequest -> HttpResponse)
+  (case assets
+    [(static-assets
+       index-html
+       styles-css
+       protocol-js
+       wasi-js
+       worker-js
+       runtime-js
+       examples-js
+       app-js
+       compiler-wasm
+       stdlib-bin)
+     (lambda ([request : HttpRequest])
+       (case request
+         [(http-request raw-path _headers)
+          (let ([path (strip-query-string raw-path)])
+            (cond
+              [(or (bytes=? path #"/") (bytes=? path #"/index.html"))
+               (html-response index-html)]
+              [(bytes=? path #"/styles.css")
+               (asset-response #"text/css; charset=utf-8" styles-css)]
+              [(bytes=? path #"/protocol.js")
+               (asset-response #"application/javascript; charset=utf-8" protocol-js)]
+              [(bytes=? path #"/wasi.js")
+               (asset-response #"application/javascript; charset=utf-8" wasi-js)]
+              [(bytes=? path #"/worker.js")
+               (asset-response #"application/javascript; charset=utf-8" worker-js)]
+              [(bytes=? path #"/runtime.js")
+               (asset-response #"application/javascript; charset=utf-8" runtime-js)]
+              [(bytes=? path #"/examples.js")
+               (asset-response #"application/javascript; charset=utf-8" examples-js)]
+              [(bytes=? path #"/app.js")
+               (asset-response #"application/javascript; charset=utf-8" app-js)]
+              [(bytes=? path #"/compiler.wasm")
+               (asset-response #"application/wasm" compiler-wasm)]
+              [(bytes=? path #"/stdlib.bin")
+               (asset-response #"application/octet-stream" stdlib-bin)]
+              [else
+               (not-found)]))]))]))
+
+(define (parse-port [port-bytes : Bytes]) : (Maybe LiftedInt)
+  (let ([len (bytes-length port-bytes)])
+    (if (and (> len 0) (<= len 10))
+        (case (decimal-bytes->integer port-bytes)
+          [(nothing) (nothing)]
+          [(just (lifted-int port))
+           (if (and (<= 0 port) (<= port 65535))
+               (just (lifted-int port))
+               (nothing))])
+        (nothing))))
+
+(define (start-server
+          [ip-addr-bytes : Bytes]
+          [port-bytes : Bytes]
+          [static-dir : Bytes]
+          [stderr : OutputPort]) : Int
+  (case (bytes->ipv4-address ip-addr-bytes)
+    [(nothing)
+     (begin
+       (write-line #"Unparsable ip address" stderr)
+       1)]
+    [(just ip-addr)
+     (case (parse-port port-bytes)
+       [(nothing)
+        (begin
+          (write-line #"Unparsable port number" stderr)
+          1)]
+       [(just (lifted-int port))
+        (let ([assets (load-static-assets static-dir)])
+          (begin
+            (run-http-server (tcp-address ip-addr port)
+                             (make-request-handler assets))
+            (write-line #"Http server stopped running." stderr)
+            1))])]))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (case (args->list args)
+    [(cons _ (cons ip-addr (cons port (cons static-dir (empty)))))
+     (start-server ip-addr port static-dir stderr)]
+    [_
+     (begin
+       (write-line #"Usage: live-runtime-server <ip-addr> <port> <static-dir>" stderr)
+       1)]))

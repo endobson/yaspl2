@@ -300,6 +300,22 @@ yaspl_bootstrap_library(
     ],
 )
 
+yaspl_test(
+    name = "parser-test",
+    size = "small",
+    srcs = ["parser-test.yaspl"],
+    deps = [
+        ":parser",
+        "//libraries:module-name",
+        "//libraries:yunit",
+        "//libraries/data:bytes",
+        "//libraries/data:either",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/yaspl/languages:source-language",
+    ],
+)
+
 yaspl_bootstrap_library(
     name = "top-level-object-optimizer",
     srcs = ["top-level-object-optimizer.yaspl"],
