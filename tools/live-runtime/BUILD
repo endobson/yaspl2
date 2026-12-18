@@ -1,3 +1,4 @@
+load("@rules_oci//oci:defs.bzl", "oci_image", "oci_load", "oci_push")
 load("@rules_pkg//pkg:pkg.bzl", "pkg_tar")
 load(
     "//libraries:yaspl.bzl",
@@ -325,6 +326,95 @@ node_test(
     testonly = False,
 )
 
+yaspl_binary(
+    name = "live-runtime-server",
+    srcs = ["live-runtime-server-main.yaspl"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    deps = [
+        "//libraries:http-server",
+        "//libraries:io",
+        "//libraries:ip",
+        "//libraries:tcp",
+        "//libraries/data:bytes",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:numbers",
+        "//libraries/protocols/http:http-response",
+        "//libraries/protocols/http:http-responses",
+    ],
+)
+
+node_test(
+    name = "server-test",
+    size = "small",
+    data = [
+        ":compiler-wasm",
+        ":live-runtime-server",
+        ":static-site",
+        ":stdlib-bundle",
+    ] + WEB_FILES,
+    script = "tests/server-test.mjs",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    testonly = False,
+)
+
+pkg_tar(
+    name = "live-runtime-static-web-layer",
+    package_dir = "/static",
+    srcs = WEB_FILES,
+    strip_prefix = "web",
+)
+
+pkg_tar(
+    name = "live-runtime-static-artifacts-layer",
+    package_dir = "/static",
+    srcs = [
+        ":compiler-wasm",
+        ":stdlib-bundle",
+    ],
+    strip_prefix = ".",
+)
+
+pkg_tar(
+    name = "live-runtime-server-layer",
+    srcs = [":live-runtime-server"],
+    strip_prefix = ".",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+)
+
+oci_image(
+    name = "live-runtime-image",
+    architecture = "amd64",
+    entrypoint = [
+        "/live-runtime-server",
+        "0.0.0.0",
+        "8080",
+        "/static",
+    ],
+    os = "linux",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    tars = [
+        ":live-runtime-static-web-layer",
+        ":live-runtime-static-artifacts-layer",
+        ":live-runtime-server-layer",
+    ],
+)
+
+oci_push(
+    name = "live-runtime-push",
+    image = ":live-runtime-image",
+    repository = "gcr.io/crucial-bloom-404/live-runtime",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+)
+
+oci_load(
+    name = "live-runtime-load",
+    image = ":live-runtime-image",
+    repo_tags = ["live-runtime:latest"],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+)
+
 test_suite(
     name = "package_tests",
     testonly = 0,
@@ -335,5 +425,8 @@ filegroup(
     srcs = [
         ":compiler",
         ":pack-stdlib",
-    ],
+    ] + select({
+        "@platforms//cpu:x86_64": [":live-runtime-server"],
+        "//conditions:default": [],
+    }),
 )
