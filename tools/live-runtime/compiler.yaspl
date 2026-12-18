@@ -1,0 +1,154 @@
+#:module (live-runtime compiler)
+#:import {
+  (bytes)
+  (compiler)
+  (data utf8)
+  (either)
+  (formats wasm-linker)
+  (formats web-assembly-object)
+  (intermediate-expression-printer)
+  {(intermediate-language)
+    {#:types
+      [Module i:Module]
+      [ValueExport i:ValueExport]
+    }
+    {#:values
+      [exports-values i:exports-values]
+      [module-exports i:module-exports]
+    }
+    {#:patterns
+      [value-export i:value-export]
+    }
+  }
+  (list)
+  (live-runtime module-summary)
+  (live-runtime protocol)
+  (live-runtime stdlib-loader)
+  (maybe)
+  (module-name)
+  (prim)
+  (prim-implementation)
+  (prim-types)
+  (tuples)
+  (types)
+  (yaspl frontend errors)
+  (yaspl intermediate-to-wasm)
+  {(yaspl languages source-language)
+    {#:types
+      Module
+    }
+    {#:values
+      module-exports
+      module-imports
+      module-name*
+    }
+  }
+  (yaspl parser)
+  (yaspl wasm-main-stub)
+  (yaspl wasm-runtime)
+}
+(export
+  (#:values compile-request->response))
+
+;; In-memory YASPL -> WASI `.wasm` compilation pipeline for `compiler.wasm`.
+;;
+;; Composes UTF-8 validation, in-memory parsing, lazy `YSB1` stdlib closure
+;; loading, intermediate compilation/IR formatting, closure-based `main` stub
+;; emission, and static Wasm linking into structured `CompileResponse` results.
+
+(types)
+
+(define (expected-main-type) : Type
+  (fun4-type (bytes-type) (file-descriptor-type) (file-descriptor-type) (file-descriptor-type) (int-type)))
+
+(define (find-exported-value [exports : (List i:ValueExport)] [target : Bytes])
+  : (Maybe i:ValueExport)
+  (case exports
+    [(empty) (nothing)]
+    [(cons exp rest)
+     (case exp
+       [(i:value-export name _ _)
+        (if (bytes=? name target)
+            (just exp)
+            (find-exported-value rest target))])]))
+
+(define (parse-user-source [user-src : Bytes]) : (Either Bytes Module)
+  (if (not (valid-utf8? user-src))
+      (left #"Errors parsing module:\n\nInvalid UTF-8 byte sequence in source\n")
+      (case (parse-module-bytes #"user.yaspl" user-src)
+        [(left err) (left (parser-error->bytes err))]
+        [(right m) (right m)])))
+
+(define (link-user-module
+          [user-imod : i:Module]
+          [stdlib-objs : (List WasmObject)]
+          [mod-name : Bytes]
+          [s-imps : Bytes]
+          [i-exps : Bytes]
+          [ir-text : Bytes]) : CompileResponse
+  (case (find-exported-value (i:exports-values (i:module-exports user-imod)) #"main")
+    [(nothing)
+     (compile-response
+       #f mod-name s-imps i-exps ir-text
+       (bytes-append (varargs list #"Main function not found in module: " mod-name))
+       #"")]
+    [(just (i:value-export _ main-tl-name main-type))
+     (if (not (type=? main-type (expected-main-type)))
+         (compile-response
+           #f mod-name s-imps i-exps ir-text
+           (bytes-append
+             (varargs list
+               #"Invalid main signature in module "
+               mod-name
+               #": expected (Bytes InputPort OutputPort OutputPort -> Int), got "
+               (print-type main-type)))
+           #"")
+         (case (compile-module->wasm-object user-imod)
+           [(left err)
+            (compile-response #f mod-name s-imps i-exps ir-text err #"")]
+           [(right user-obj)
+            (case (compile-module->wasm-object (prim-intermediate-module))
+              [(left err)
+               (compile-response #f mod-name s-imps i-exps ir-text err #"")]
+              [(right prim-obj)
+               (let ([rt-obj (compile-wasm-runtime->wasm-object)])
+                 (let ([stub-obj (compile-wasm-main-stub main-tl-name)])
+                   (case (link-wasm-objects
+                           (append stdlib-objs (varargs list rt-obj prim-obj user-obj stub-obj)))
+                     [(left link-err)
+                      (compile-response
+                        #f mod-name s-imps i-exps ir-text
+                        (bytes-append (varargs list #"Linker error: " link-err))
+                        #"")]
+                     [(right wasm-bytes)
+                      (compile-response #t mod-name s-imps i-exps ir-text #"" wasm-bytes)])))])]))]))
+
+(define (compile-parsed-module [stdlib-raw : Bytes] [user-mod : Module]) : CompileResponse
+  (match-define mod-name (mod-name->bytes (module-name* user-mod)))
+  (match-define s-imps (format-source-imports (module-imports user-mod)))
+  (match-define s-exps (format-source-exports (module-exports user-mod)))
+  (if (bytes=? mod-name #"(prim)")
+      (compile-response #f mod-name s-imps s-exps #"" #"Error: module name (prim) is reserved" #"")
+      (case (load-stdlib-closure stdlib-raw user-mod)
+        [(left stdlib-err)
+         (compile-response #f mod-name s-imps s-exps #"" stdlib-err #"")]
+        [(right (tuple2 stdlib-sigs stdlib-objs))
+         (case (compile-single-module->intermediate user-mod stdlib-sigs)
+           [(left comp-err)
+            (compile-response
+              #f mod-name s-imps s-exps #""
+              (module-compilation-error->bytes comp-err)
+              #"")]
+           [(right user-imod)
+            (let ([i-exps (format-intermediate-exports (i:module-exports user-imod))])
+              (let ([ir-text (print-intermediate-module user-imod)])
+                (link-user-module user-imod stdlib-objs mod-name s-imps i-exps ir-text)))])])))
+
+;; Executes a single `CompileRequest` and returns a structured `CompileResponse`.
+(define (compile-request->response [req : CompileRequest]) : CompileResponse
+  (match-define (compile-request stdlib-raw user-src) req)
+  (case (parse-user-source user-src)
+    [(left parse-err)
+     (compile-response #f #"" #"" #"" #"" parse-err #"")]
+    [(right user-mod)
+     (compile-parsed-module stdlib-raw user-mod)]))
