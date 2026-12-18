@@ -15,7 +15,8 @@
 }
 (export
   (#:types HttpRequest HttpRequestHeader)
-  (#:values run-http-server run-http-server/state http-request http-request-header)
+  (#:values format-http-response run-http-server run-http-server/state
+            http-request http-request-header)
   (#:patterns http-request http-request-header))
 (types
   (define-type HttpRequest
@@ -65,19 +66,38 @@
      (just (http-request-header header-name header-value))]
     [(just _) (panic #"Bad header regexp return")]))
 
+;; Formats response headers into CRLF-terminated lines using a tail-recursive
+;; left-leaning accumulator so `jl->list` flattens in O(1) stack space.
+(define (format-headers-jl [headers : (List HttpResponseHeader)]) : (JoinList Bytes)
+  (format-headers-jl* headers (empty-jl)))
+
+(define (format-headers-jl*
+          [headers : (List HttpResponseHeader)]
+          [acc : (JoinList Bytes)]) : (JoinList Bytes)
+  (case headers
+    [(empty) acc]
+    [(cons (http-response-header name value) rest)
+     (format-headers-jl*
+       rest
+       (append-jl acc (varargs join-list name #": " value #"\r\n")))]))
+
 ;; Assemble the serialized HTTP/1.1 response using a JoinList so all header
 ;; lines and the body are flattened into a single buffer before sending.
+;; Always appends `Connection: close` because `http-server` closes each
+;; client socket immediately after writing the response.
 (define (format-http-response [response : HttpResponse]) : Bytes
   (case response
-    [(http-response status-code status-text content-type body)
+    [(http-response/headers status-code status-text headers body)
      (bytes-append
        (jl->list
-         (varargs join-list
-           #"HTTP/1.1 " (integer->decimal-bytes status-code) #" " status-text #"\r\n"
-           #"Content-Type: " content-type #"\r\n"
-           #"Connection: close\r\n"
-           #"\r\n"
-           body)))]))
+         (varargs append-jl*
+           (varargs join-list
+             #"HTTP/1.1 " (integer->decimal-bytes status-code) #" " status-text #"\r\n")
+           (format-headers-jl headers)
+           (varargs join-list
+             #"Connection: close\r\n"
+             #"\r\n"
+             body))))]))
 
 ;; Best-effort write of the HTTP response; send errors (such as a peer closing
 ;; early) are ignored because the socket is closed immediately afterward.

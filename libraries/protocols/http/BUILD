@@ -7,7 +7,9 @@ package(
 yaspl_library(
     name = "http-response",
     srcs = ["http-response.yaspl"],
-    deps = [],
+    deps = [
+        "//libraries/data:list",
+    ],
 )
 
 yaspl_library(
