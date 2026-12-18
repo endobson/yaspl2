@@ -533,7 +533,7 @@ yaspl_bootstrap_library(
         "//libraries/formats:mach-o-writer",
         "//libraries/formats:pe",
         "//libraries/formats:pe-writer",
-        "//libraries/yaspl:wasm-linker",
+        "//libraries/formats:wasm-linker",
     ],
 )
 
