@@ -174,6 +174,7 @@ yaspl_test(
         "//libraries/data:maybe",
         "//libraries/formats:web-assembly",
         "//libraries/formats:web-assembly-object",
+        "//libraries/formats:web-assembly-object-writer",
     ],
 )
 
@@ -336,6 +337,7 @@ yaspl_test(
         "//libraries/data:tuples",
         "//libraries/formats:web-assembly",
         "//libraries/formats:web-assembly-object",
+        "//libraries/formats:web-assembly-object-writer",
     ],
 )
 
