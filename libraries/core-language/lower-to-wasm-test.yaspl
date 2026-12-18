@@ -1,0 +1,1540 @@
+#:module (core-language lower-to-wasm-test)
+#:import {
+  (bytes)
+  (core-language conversions lifted-to-module-signature)
+  (core-language conversions lower-to-wasm)
+  (core-language core-parser)
+  {(core-language languages lifted-values-language)
+    {#:types
+      ConstantDefinition
+      FunctionDefinition
+      [Module lv:Module]
+    }
+    {#:values
+      array-index-expr
+      bin-op-expr
+      cast-expr
+      closure-constant
+      deref-expr
+      function-definition
+      global-var-expr
+      int-expr
+      local-var-expr
+      [module lv:module]
+      mutable-data-constant
+      parameter
+      pointer-assignment-statement
+      return-statement
+      struct-field-expr
+    }
+  }
+  (core-language lexer)
+  (core-language lr-parser)
+  (core-language sized-types)
+  (core-language source-to-register)
+  (core-language struct-info)
+  (data source-location)
+  (dict)
+  (either)
+  (formats web-assembly)
+  (formats web-assembly-object)
+  (io)
+  (list)
+  (maybe)
+  (module-name)
+  (module-signature)
+  (prim)
+  (prim-implementation)
+  (prim-names)
+  (prim-types)
+  (top-level-name)
+  (tuples)
+  (yaspl math-operations)
+  (yaspl var)
+  (yaspl wasm-linker)
+  (yunit)
+}
+(export
+  (#:values main))
+
+;; Unit tests and Node.js Wasm execution emitter for `(core-language conversions lower-to-wasm)`.
+;;
+;; Portable across native x86-64 and `wasm32_wasi`: inspects emitted `WasmObject`
+;; structures, instruction bytecode/opcodes, relocations, symbol tables, byte-exact
+;; `serialize-wasm-object`/`deserialize-wasm-object` round-trips, and linking via
+;; `link-wasm-objects` with minimal stub objects. When passed a single test case
+;; argument on CLI, emits linked executable `.wasm` bytes to stdout for
+;; `core-wasm-execution-test.mjs`.
+(types)
+
+;; ---------------------------------------------------------------------------
+;; Test helpers
+;; ---------------------------------------------------------------------------
+
+(define (parse-and-lift [input : Bytes]) : (Either Bytes lv:Module)
+  (case (make-module-parser)
+    [(left v) (left v)]
+    [(right parser)
+     (match-define lexer (make-core-lexer (sourced-bytes (unnamed-source) input)))
+     (case (lex-all lexer)
+       [(left v) (left v)]
+       [(right _)
+        (case (run-parser parser lexer)
+          [(left v) (left v)]
+          [(right (form/module mod))
+           (compile-module->lifted mod (varargs list (prim-signature)))]
+          [(right _)
+           (left #"Bad module form")])])]))
+
+(define (compile-core->wasm-object [input : Bytes]) : (Either Bytes WasmObject)
+  (case (parse-and-lift input)
+    [(left err) (left err)]
+    [(right lifted) (lifted-module->wasm-object lifted)]))
+
+(define (roundtrip-wasm-object [obj : WasmObject]) : (Either Bytes WasmObject)
+  (case (serialize-wasm-object obj)
+    [(left err) (left err)]
+    [(right bs) (deserialize-wasm-object bs)]))
+
+(define (lower-and-roundtrip [mod : lv:Module]) : (Either Bytes WasmObject)
+  (case (lifted-module->wasm-object mod)
+    [(left err) (left err)]
+    [(right obj) (roundtrip-wasm-object obj)]))
+
+(define (expect-left-wasm [res : (Either Bytes WasmObject)] [substr : Bytes])
+  : (Maybe FailedAssertion)
+  (case res
+    [(right _)
+     (just (failure (bytes-append (varargs list #"Expected error containing: " substr))))]
+    [(left err)
+     (if (bytes-contains? err substr)
+         (nothing)
+         (just (failure
+                 (bytes-append
+                   (varargs list #"Unexpected error: " err #" expected substring: " substr)))))]))
+
+(define (find-env-import [imps : (List Import)] [target : Bytes]) : (Maybe Import)
+  (findf
+    (lambda ([imp : Import]) : Boolean
+      (case imp
+        [(import mod name _)
+         (and (bytes=? mod #"env") (bytes=? name target))]))
+    imps))
+
+(define (has-env-import? [imps : (List Import)] [target : Bytes]) : Boolean
+  (case (find-env-import imps target)
+    [(just _) #t]
+    [(nothing) #f]))
+
+(define (wasm-symbol-name [sym : WasmSymbol]) : Bytes
+  (case sym
+    [(wasm-func-symbol _ _ name) name]
+    [(wasm-data-symbol _ name _) name]
+    [(wasm-global-symbol _ _ name) name]))
+
+(define (count-symbols-named [syms : (List WasmSymbol)] [target : Bytes]) : Int
+  (count (lambda ([sym : WasmSymbol]) : Boolean
+           (bytes=? (wasm-symbol-name sym) target))
+         syms))
+
+(define (find-symbol [syms : (List WasmSymbol)] [target : Bytes]) : (Maybe WasmSymbol)
+  (findf
+    (lambda ([sym : WasmSymbol]) : Boolean
+      (bytes=? (wasm-symbol-name sym) target))
+    syms))
+
+(define (find-data-segment [segs : (List WasmObjectDataSegment)] [target : Bytes])
+  : (Maybe WasmObjectDataSegment)
+  (findf
+    (lambda ([seg : WasmObjectDataSegment]) : Boolean
+      (bytes=? (wasm-object-data-segment-name seg) target))
+    segs))
+
+(define (find-func-by-name [obj : WasmObject] [target : Bytes]) : (Maybe WasmObjectFunction)
+  (case (find-symbol (wasm-object-symbols obj) target)
+    [(just (wasm-func-symbol flags fidx _))
+     (if (wasm-sym-undefined? flags)
+         (nothing)
+         (list-ref (wasm-object-functions obj) fidx))]
+    [_ (nothing)]))
+
+(define (reloc-type=? [a : WasmRelocType] [b : WasmRelocType]) : Boolean
+  (= (wasm-reloc-type->code a) (wasm-reloc-type->code b)))
+
+(define (has-sym-reloc?
+          [relocs : (List WasmRelocation)]
+          [syms : (List WasmSymbol)]
+          [rtype : WasmRelocType]
+          [target-sym : Bytes]
+          [expected-addend : Int]) : Boolean
+  (ormap
+    (lambda ([r : WasmRelocation]) : Boolean
+      (match-define (wasm-relocation rt _ idx addend) r)
+      (if (and (reloc-type=? rt rtype) (= addend expected-addend))
+          (case (list-ref syms idx)
+            [(just sym) (bytes=? (wasm-symbol-name sym) target-sym)]
+            [(nothing) #f])
+          #f))
+    relocs))
+
+(define (has-sym-reloc-at?
+          [relocs : (List WasmRelocation)]
+          [syms : (List WasmSymbol)]
+          [rtype : WasmRelocType]
+          [expected-offset : Int]
+          [target-sym : Bytes]
+          [expected-addend : Int]) : Boolean
+  (ormap
+    (lambda ([r : WasmRelocation]) : Boolean
+      (match-define (wasm-relocation rt offset idx addend) r)
+      (if (and (reloc-type=? rt rtype)
+               (and (= offset expected-offset) (= addend expected-addend)))
+          (case (list-ref syms idx)
+            [(just sym) (bytes=? (wasm-symbol-name sym) target-sym)]
+            [(nothing) #f])
+          #f))
+    relocs))
+
+(define (has-type-reloc? [relocs : (List WasmRelocation)] [expected-type-idx : Int]) : Boolean
+  (ormap
+    (lambda ([r : WasmRelocation]) : Boolean
+      (match-define (wasm-relocation rt _ idx addend) r)
+      (and (reloc-type=? rt (r-wasm-type-index-leb))
+           (and (= idx expected-type-idx) (= addend 0))))
+    relocs))
+
+(define (expect-defined-func-sym [syms : (List WasmSymbol)] [target : Bytes])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (find-symbol syms target)
+      [(nothing) (just (failure (bytes-append (varargs list #"Missing func symbol: " target))))]
+      [(just (wasm-func-symbol flags _ _))
+       (expect-equal/boolean (wasm-sym-undefined? flags) #f)]
+      [(just _) (just (failure (bytes-append (varargs list #"Expected func symbol: " target))))])))
+
+(define (expect-defined-data-sym
+          [syms : (List WasmSymbol)]
+          [target : Bytes]
+          [expected-size : Int]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (find-symbol syms target)
+      [(nothing) (just (failure (bytes-append (varargs list #"Missing data symbol: " target))))]
+      [(just (wasm-data-symbol flags _ mdef))
+       (case (expect-equal/boolean (wasm-sym-undefined? flags) #f)
+         [(just err) (just err)]
+         [(nothing)
+          (case mdef
+            [(nothing)
+             (just (failure (bytes-append (varargs list #"Missing data def: " target))))]
+            [(just (wasm-data-symbol-def _ off sz))
+             ((and-check
+                (varargs list
+                  (lambda () (expect-equal/int off 0))
+                  (lambda () (expect-equal/int sz expected-size)))))])])]
+      [(just _) (just (failure (bytes-append (varargs list #"Expected data symbol: " target))))])))
+
+(define (expect-undef-data-sym [syms : (List WasmSymbol)] [target : Bytes])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (find-symbol syms target)
+      [(nothing)
+       (just (failure (bytes-append (varargs list #"Missing undef data symbol: " target))))]
+      [(just (wasm-data-symbol flags _ mdef))
+       (case (expect-equal/boolean (wasm-sym-undefined? flags) #t)
+         [(just err) (just err)]
+         [(nothing)
+          (case mdef
+            [(nothing) (nothing)]
+            [(just _)
+             (just (failure (bytes-append (varargs list #"Unexpected def on undef: " target))))])])]
+      [(just _) (just (failure (bytes-append (varargs list #"Expected data symbol: " target))))])))
+
+(define (expect-func-body-contains
+          [obj : WasmObject]
+          [fn-name : Bytes]
+          [needle : Bytes]
+          [expected : Boolean]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (find-func-by-name obj fn-name)
+      [(nothing) (just (failure (bytes-append (varargs list #"Missing function: " fn-name))))]
+      [(just fn)
+       (expect-equal/boolean (bytes-contains? (wasm-object-function-body fn) needle) expected)])))
+
+(define (make-direct-module
+          [constants : (List ConstantDefinition)]
+          [functions : (List FunctionDefinition)]) : lv:Module
+  (lv:module
+    (mod-name (varargs list #"direct_mod"))
+    (make-dict bytes-cmp)
+    (make-dict bytes-cmp)
+    constants
+    functions))
+
+(define (expected-closure-type [arity : Int]) : Type
+  (function-type
+    (build-list (+ arity 1) (lambda ([_ : Int]) : ValueType (i64)))
+    (varargs list (i64))))
+
+;; Build a minimal stub object defining YASPL runtime descriptors and `ext_global`.
+(define (make-descriptor-stub-object) : WasmObject
+  (match-define triv-desc (trivial-closure-variant-descriptor-symbol))
+  (match-define bytes-desc (bytes-variant-descriptor-symbol))
+  (wasm-object
+    (empty)
+    (varargs list
+      (import #"env" #"__linear_memory" (memory-import (limits-min 0))))
+    (empty)
+    (empty)
+    (varargs list
+      (wasm-object-data-segment #".rodata.triv_desc" 8 0 (make-bytes 24) (empty))
+      (wasm-object-data-segment #".rodata.bytes_desc" 8 0 (make-bytes 24) (empty))
+      (wasm-object-data-segment #".bss.ext_global" 3 0 (make-bytes 8) (empty)))
+    (varargs list
+      (wasm-data-symbol (wasm-sym-binding-global) triv-desc (just (wasm-data-symbol-def 0 0 24)))
+      (wasm-data-symbol (wasm-sym-binding-global) bytes-desc (just (wasm-data-symbol-def 1 0 24)))
+      (wasm-data-symbol (wasm-sym-binding-global) #"ext_global" (just (wasm-data-symbol-def 2 0 8))))
+    (empty)))
+
+;; Build a minimal `_start` stub object with `(feature-used #"tail-call")` that
+;; invokes a 0-arg `.core` closure via `reloc-call-indirect-inst`.
+(define (make-main-stub-object [target-closure-sym : Bytes]) : WasmObject
+  (match-define start-type (function-type (empty) (empty)))
+  (match-define call0-type (expected-closure-type 0))
+  (match-define (tuple2 body relocs)
+    (encode-function-body/relocs
+      (varargs list (i64))
+      (varargs list
+        (reloc-const-i64-memory-addr-inst 1 0)
+        (local-set-inst 0)
+        (local-get-inst 0)
+        (local-get-inst 0)
+        (wrap-i64-i32-inst)
+        (load-i64-inst 3 8)
+        (wrap-i64-i32-inst)
+        (reloc-call-indirect-inst 1 0)
+        (drop-inst))))
+  (match-define start-flags
+    (bitwise-ior (wasm-sym-exported) (wasm-sym-no-strip)))
+  (wasm-object
+    (varargs list start-type call0-type)
+    (varargs list
+      (import #"env" #"__linear_memory" (memory-import (limits-min 0)))
+      (import #"env" #"__indirect_function_table" (table-import (funcref-reftype) (limits-min 0))))
+    (varargs list (wasm-object-function 0 body relocs))
+    (empty)
+    (empty)
+    (varargs list
+      (wasm-func-symbol start-flags 0 #"_start")
+      (wasm-data-symbol (wasm-sym-undefined) target-closure-sym (nothing)))
+    (varargs list (wasm-target-feature (feature-used) #"tail-call"))))
+
+;; Build a minimal stub object exporting `run : () -> (i64)` (with no WASI
+;; imports or `tail-call` feature) that invokes a 0-arg `.core` closure via
+;; `call_indirect` and returns its `i64` result directly to the Node host.
+(define (make-run-stub-object [target-closure-sym : Bytes]) : WasmObject
+  (match-define run-type (function-type (empty) (varargs list (i64))))
+  (match-define call0-type (expected-closure-type 0))
+  (match-define (tuple2 body relocs)
+    (encode-function-body/relocs
+      (varargs list (i64))
+      (varargs list
+        (reloc-const-i64-memory-addr-inst 1 0)
+        (local-set-inst 0)
+        (local-get-inst 0)
+        (local-get-inst 0)
+        (wrap-i64-i32-inst)
+        (load-i64-inst 3 8)
+        (wrap-i64-i32-inst)
+        (reloc-call-indirect-inst 1 0))))
+  (match-define run-flags
+    (bitwise-ior (wasm-sym-exported) (wasm-sym-no-strip)))
+  (wasm-object
+    (varargs list run-type call0-type)
+    (varargs list
+      (import #"env" #"__linear_memory" (memory-import (limits-min 0)))
+      (import #"env" #"__indirect_function_table" (table-import (funcref-reftype) (limits-min 0))))
+    (varargs list (wasm-object-function 0 body relocs))
+    (empty)
+    (empty)
+    (varargs list
+      (wasm-func-symbol run-flags 0 #"run")
+      (wasm-data-symbol (wasm-sym-undefined) target-closure-sym (nothing)))
+    (empty)))
+
+(define (compile-core-exec->wasm [src : Bytes] [entry-closure-sym : Bytes]) : (Either Bytes Bytes)
+  (case (compile-core->wasm-object src)
+    [(left err) (left err)]
+    [(right raw-obj)
+     (case (roundtrip-wasm-object raw-obj)
+       [(left err) (left err)]
+       [(right obj)
+        (link-wasm-objects
+          (varargs list obj (make-descriptor-stub-object) (make-run-stub-object entry-closure-sym)))])]))
+
+;; ---------------------------------------------------------------------------
+;; Test cases
+;; ---------------------------------------------------------------------------
+
+(define (check-empty-module) : (Maybe FailedAssertion)
+  (case (compile-core->wasm-object #"#:module (empty_mod)")
+    [(left err) (just (failure err))]
+    [(right raw-obj)
+     (case (roundtrip-wasm-object raw-obj)
+       [(left err) (just (failure err))]
+       [(right obj)
+        (match-define imps (wasm-object-imports obj))
+        ((and-check
+           (varargs list
+             (lambda () (expect-equal/int (length (wasm-object-types obj)) 0))
+             (lambda () (expect-equal/int (length imps) 2))
+             (lambda () (expect-equal/boolean (has-env-import? imps #"__linear_memory") #t))
+             (lambda ()
+               (expect-equal/boolean (has-env-import? imps #"__indirect_function_table") #t))
+             (lambda () (expect-equal/int (length (wasm-object-functions obj)) 0))
+             (lambda () (expect-equal/int (length (wasm-object-globals obj)) 0))
+             (lambda () (expect-equal/int (length (wasm-object-data-segments obj)) 0))
+             (lambda () (expect-equal/int (length (wasm-object-symbols obj)) 0))
+             (lambda () (expect-equal/int (length (wasm-object-target-features obj)) 0)))))])]))
+
+(define (check-constants-and-alignments) : (Maybe FailedAssertion)
+  (match-define src
+    (bytes-append
+      (varargs list
+        #"#:module (cmod)\n"
+        #"#:import_module (prim)\n"
+        #"#:export_value f\n"
+        #"#:define_struct Empty {}\n"
+        #"#:define_global U64 g_def\n"
+        #"#:define_global #:alignment_bits 12 U8[64] g_page\n"
+        #"#:define_global Empty g_zero\n"
+        #"#:define_function Bytes f() {\n"
+        #"  Bytes b1 := #\"hello\";\n"
+        #"  Bytes b2 := #\"\";\n"
+        #"  return b1;\n"
+        #"}\n")))
+  (case (compile-core->wasm-object src)
+    [(left err) (just (failure err))]
+    [(right raw-obj)
+     (case (roundtrip-wasm-object raw-obj)
+       [(left err) (just (failure err))]
+       [(right obj)
+        (match-define segs (wasm-object-data-segments obj))
+        (match-define syms (wasm-object-symbols obj))
+        ((and-check
+           (varargs list
+             (expect-defined-func-sym syms #"ycmod_f")
+             (expect-defined-data-sym syms #"ycmod_f_H_closure" 16)
+             (expect-defined-data-sym syms #"ycmod_g_U_def" 8)
+             (expect-defined-data-sym syms #"ycmod_g_U_page" 64)
+             (expect-defined-data-sym syms #"ycmod_g_U_zero" 0)
+             (expect-defined-data-sym syms #"ycmod_bytes_H_0" 21)
+             (expect-defined-data-sym syms #"ycmod_bytes_H_1" 16)
+             (expect-undef-data-sym syms (trivial-closure-variant-descriptor-symbol))
+             (expect-undef-data-sym syms (bytes-variant-descriptor-symbol))
+             ;; Verify closure-constant segment layout & relocations
+             (lambda ()
+               (case (find-data-segment segs #".rodata.ycmod_f_H_closure")
+                 [(nothing) (just (failure #"Missing closure segment"))]
+                 [(just seg)
+                  ((and-check
+                     (varargs list
+                       (lambda () (expect-equal/int (wasm-object-data-segment-p2align seg) 3))
+                       (lambda ()
+                         (expect-equal/bytes (wasm-object-data-segment-data seg) (make-bytes 16)))
+                       (lambda ()
+                         (expect-equal/boolean
+                           (has-sym-reloc-at?
+                             (wasm-object-data-segment-relocations seg)
+                             syms
+                             (r-wasm-memory-addr-i64)
+                             0
+                             (trivial-closure-variant-descriptor-symbol)
+                             0)
+                           #t))
+                       (lambda ()
+                         (expect-equal/boolean
+                           (has-sym-reloc-at?
+                             (wasm-object-data-segment-relocations seg)
+                             syms
+                             (r-wasm-table-index-i64)
+                             8
+                             #"ycmod_f"
+                             0)
+                           #t)))))]))
+             ;; Verify non-empty bytes-constant layout & relocation
+             (lambda ()
+               (case (find-data-segment segs #".rodata.ycmod_bytes_H_0")
+                 [(nothing) (just (failure #"Missing bytes-0 segment"))]
+                 [(just seg)
+                  (match-define expected-data
+                    (bytes-append (varargs list (make-bytes 8) (bytes/i64-le 5) #"hello")))
+                  ((and-check
+                     (varargs list
+                       (lambda () (expect-equal/int (wasm-object-data-segment-p2align seg) 3))
+                       (lambda ()
+                         (expect-equal/bytes (wasm-object-data-segment-data seg) expected-data))
+                       (lambda ()
+                         (expect-equal/boolean
+                           (has-sym-reloc-at?
+                             (wasm-object-data-segment-relocations seg)
+                             syms
+                             (r-wasm-memory-addr-i64)
+                             0
+                             (bytes-variant-descriptor-symbol)
+                             0)
+                           #t)))))]))
+             ;; Verify empty bytes-constant layout & relocation
+             (lambda ()
+               (case (find-data-segment segs #".rodata.ycmod_bytes_H_1")
+                 [(nothing) (just (failure #"Missing bytes-1 segment"))]
+                 [(just seg)
+                  ((and-check
+                     (varargs list
+                       (lambda () (expect-equal/int (wasm-object-data-segment-p2align seg) 3))
+                       (lambda ()
+                         (expect-equal/bytes (wasm-object-data-segment-data seg) (make-bytes 16)))
+                       (lambda ()
+                         (expect-equal/boolean
+                           (has-sym-reloc-at?
+                             (wasm-object-data-segment-relocations seg)
+                             syms
+                             (r-wasm-memory-addr-i64)
+                             0
+                             (bytes-variant-descriptor-symbol)
+                             0)
+                           #t)))))]))
+             ;; Verify custom-aligned mutable-data-constant (p2align = 12)
+             (lambda ()
+               (case (find-data-segment segs #".bss.ycmod_g_U_page")
+                 [(nothing) (just (failure #"Missing g_page segment"))]
+                 [(just seg)
+                  ((and-check
+                     (varargs list
+                       (lambda () (expect-equal/int (wasm-object-data-segment-p2align seg) 12))
+                       (lambda ()
+                         (expect-equal/bytes (wasm-object-data-segment-data seg) (make-bytes 64)))
+                       (lambda ()
+                         (expect-equal/int (length (wasm-object-data-segment-relocations seg)) 0)))))]))
+             ;; Verify zero-sized mutable-data-constant
+             (lambda ()
+               (case (find-data-segment segs #".bss.ycmod_g_U_zero")
+                 [(nothing) (just (failure #"Missing g_zero segment"))]
+                 [(just seg)
+                  ((and-check
+                     (varargs list
+                       (lambda () (expect-equal/int (wasm-object-data-segment-p2align seg) 3))
+                       (lambda ()
+                         (expect-equal/bytes (wasm-object-data-segment-data seg) (make-bytes 0)))
+                       (lambda ()
+                         (expect-equal/int (length (wasm-object-data-segment-relocations seg)) 0)))))])))))])]))
+
+(define (check-code-relocs-and-symbol-dedup) : (Maybe FailedAssertion)
+  (match-define src
+    (bytes-append
+      (varargs list
+        #"#:module (rmod)\n"
+        #"#:import_module (prim)\n"
+        #"#:declare_external ext_global U64*\n"
+        #"#:define_global U64 local_g\n"
+        #"#:define_function U64 helper(U64 a, U64 b) {\n"
+        #"  Bytes m := #\"one\";\n"
+        #"  return a + b + as<U64>(m);\n"
+        #"}\n"
+        #"#:define_function U64 caller() {\n"
+        #"  Bytes n := #\"two\";\n"
+        #"  U64 x := (*ext_global) + (*ext_global);\n"
+        #"  U64 y := (*local_g) + (*local_g);\n"
+        #"  return (helper(x, y)) + as<U64>(n);\n"
+        #"}\n")))
+  (case (compile-core->wasm-object src)
+    [(left err) (just (failure err))]
+    [(right raw-obj)
+     (case (roundtrip-wasm-object raw-obj)
+       [(left err) (just (failure err))]
+       [(right obj)
+        (match-define syms (wasm-object-symbols obj))
+        ((and-check
+           (varargs list
+             ;; Every shared descriptor, local global, and external symbol appears exactly once.
+             (lambda ()
+               (expect-equal/int
+                 (count-symbols-named syms (trivial-closure-variant-descriptor-symbol))
+                 1))
+             (lambda ()
+               (expect-equal/int
+                 (count-symbols-named syms (bytes-variant-descriptor-symbol))
+                 1))
+             (lambda () (expect-equal/int (count-symbols-named syms #"ext_global") 1))
+             (lambda () (expect-equal/int (count-symbols-named syms #"yrmod_local_U_g") 1))
+             (expect-undef-data-sym syms #"ext_global")
+             (expect-defined-data-sym syms #"yrmod_local_U_g" 8)
+             (lambda ()
+               (case (find-func-by-name obj #"yrmod_caller")
+                 [(nothing) (just (failure #"Missing yrmod_caller"))]
+                 [(just fn)
+                  (match-define relocs (wasm-object-function-relocations fn))
+                  ((and-check
+                     (varargs list
+                       (lambda ()
+                         (expect-equal/boolean
+                           (has-sym-reloc? relocs syms (r-wasm-memory-addr-sleb64) #"ext_global" 0)
+                           #t))
+                       (lambda ()
+                         (expect-equal/boolean
+                           (has-sym-reloc?
+                             relocs syms (r-wasm-memory-addr-sleb64) #"yrmod_local_U_g" 0)
+                           #t))
+                       (lambda ()
+                         (expect-equal/boolean
+                           (has-sym-reloc?
+                             relocs syms (r-wasm-memory-addr-sleb64) #"yrmod_helper_H_closure" 0)
+                           #t))
+                       (lambda ()
+                         (expect-equal/boolean
+                           (has-sym-reloc?
+                             relocs syms (r-wasm-memory-addr-sleb64) #"yrmod_bytes_H_0" 0)
+                           #t))
+                       ;; Arity-2 indirect call references type index 2: (i64, i64, i64) -> (i64)
+                       (lambda ()
+                         (expect-equal/boolean (has-type-reloc? relocs 2) #t)))))])))))])]))
+
+(define (check-memory-widths-signed-and-unsigned) : (Maybe FailedAssertion)
+  (match-define src
+    (bytes-append
+      (varargs list
+        #"#:module (mmod)\n"
+        #"#:import_module (prim)\n"
+        #"#:define_function S8 load_s8(S8* p) { return *p; }\n"
+        #"#:define_function U8 load_u8(U8* p) { return *p; }\n"
+        #"#:define_function S16 load_s16(S16* p) { return *p; }\n"
+        #"#:define_function U16 load_u16(U16* p) { return *p; }\n"
+        #"#:define_function S32 load_s32(S32* p) { return *p; }\n"
+        #"#:define_function U32 load_u32(U32* p) { return *p; }\n"
+        #"#:define_function U64 load_u64(U64* p) { return *p; }\n"
+        #"#:define_function S64 load_s64(S64* p) { return *p; }\n"
+        #"#:define_function Boolean load_bool(Boolean* p) { return *p; }\n"
+        #"#:define_function Bytes load_bytes(Bytes* p) { return *p; }\n"
+        #"#:define_function U8* load_ptr(U8** p) { return *p; }\n"
+        #"#:define_function U64 store_8(U8* p, U8 v) { *p <- v; return 0; }\n"
+        #"#:define_function U64 store_16(U16* p, U16 v) { *p <- v; return 0; }\n"
+        #"#:define_function U64 store_32(U32* p, U32 v) { *p <- v; return 0; }\n"
+        #"#:define_function U64 store_64(U64* p, U64 v) { *p <- v; return 0; }\n")))
+  (case (compile-core->wasm-object src)
+    [(left err) (just (failure err))]
+    [(right raw-obj)
+     (case (roundtrip-wasm-object raw-obj)
+       [(left err) (just (failure err))]
+       [(right obj)
+        ((and-check
+           (varargs list
+             ;; Narrow signed vs unsigned loads with align=0, offset=0 after i32.wrap_i64 (0xA7)
+             (expect-func-body-contains obj #"ymmod_load_U_s8" #"\xA7\x30\x00\x00" #t)
+             (expect-func-body-contains obj #"ymmod_load_U_s8" #"\x31\x00\x00" #f)
+             (expect-func-body-contains obj #"ymmod_load_U_u8" #"\xA7\x31\x00\x00" #t)
+             (expect-func-body-contains obj #"ymmod_load_U_u8" #"\x30\x00\x00" #f)
+             (expect-func-body-contains obj #"ymmod_load_U_s16" #"\xA7\x32\x00\x00" #t)
+             (expect-func-body-contains obj #"ymmod_load_U_s16" #"\x33\x00\x00" #f)
+             (expect-func-body-contains obj #"ymmod_load_U_u16" #"\xA7\x33\x00\x00" #t)
+             (expect-func-body-contains obj #"ymmod_load_U_u16" #"\x32\x00\x00" #f)
+             (expect-func-body-contains obj #"ymmod_load_U_s32" #"\xA7\x34\x00\x00" #t)
+             (expect-func-body-contains obj #"ymmod_load_U_s32" #"\x35\x00\x00" #f)
+             (expect-func-body-contains obj #"ymmod_load_U_u32" #"\xA7\x35\x00\x00" #t)
+             (expect-func-body-contains obj #"ymmod_load_U_u32" #"\x34\x00\x00" #f)
+             ;; 64-bit loads (prim64 + star-kind)
+             (expect-func-body-contains obj #"ymmod_load_U_u64" #"\xA7\x29\x00\x00" #t)
+             (expect-func-body-contains obj #"ymmod_load_U_s64" #"\xA7\x29\x00\x00" #t)
+             (expect-func-body-contains obj #"ymmod_load_U_bool" #"\xA7\x29\x00\x00" #t)
+             (expect-func-body-contains obj #"ymmod_load_U_bytes" #"\xA7\x29\x00\x00" #t)
+             (expect-func-body-contains obj #"ymmod_load_U_ptr" #"\xA7\x29\x00\x00" #t)
+             ;; Packed stores (align=0, offset=0)
+             (expect-func-body-contains obj #"ymmod_store_U_8" #"\x3C\x00\x00" #t)
+             (expect-func-body-contains obj #"ymmod_store_U_16" #"\x3D\x00\x00" #t)
+             (expect-func-body-contains obj #"ymmod_store_U_32" #"\x3E\x00\x00" #t)
+             (expect-func-body-contains obj #"ymmod_store_U_64" #"\x37\x00\x00" #t))))])]))
+
+(define (check-packed-structs-and-arrays) : (Maybe FailedAssertion)
+  (match-define src
+    (bytes-append
+      (varargs list
+        #"#:module (smod)\n"
+        #"#:import_module (prim)\n"
+        #"#:define_struct Vec3 { U8 x; U8 y; U8 z; }\n"
+        #"#:define_struct Packed { U8 a; U16 b; U32 c; U64 d; }\n"
+        #"#:define_function U8 get_a(Packed* p) { return p->a; }\n"
+        #"#:define_function U64 get_d(Packed* p) { return p->d; }\n"
+        #"#:define_function U8 get_vec(Vec3[]* arr, U64 idx) { return (arr->&[idx])->z; }\n")))
+  (match-define p-var (var #"p" (var-number 0)))
+  (match-define i-var (var #"i" (var-number 1)))
+  (match-define direct-mod
+    (make-direct-module
+      (empty)
+      (varargs list
+        ;; Zero-sized array element still evaluates index, multiplies by 0, and adds.
+        (function-definition
+          (top-level-name (mod-name (varargs list #"direct_mod")) #"idx_zero")
+          (varargs list (parameter p-var (u64-type)) (parameter i-var (u64-type)))
+          (varargs list
+            (return-statement
+              (array-index-expr
+                (local-var-expr p-var)
+                (sized-type (u8-type) 0)
+                (local-var-expr i-var)))))
+        ;; Struct field offset 0 elides add, offset 7 adds 7.
+        (function-definition
+          (top-level-name (mod-name (varargs list #"direct_mod")) #"field_zero")
+          (varargs list (parameter p-var (u64-type)))
+          (varargs list
+            (return-statement
+              (struct-field-expr (local-var-expr p-var) (struct-field 0 (u64-type)))))))))
+  (case (compile-core->wasm-object src)
+    [(left err) (just (failure err))]
+    [(right obj)
+     (case (lower-and-roundtrip direct-mod)
+       [(left err) (just (failure err))]
+       [(right dobj)
+        ((and-check
+           (varargs list
+             ;; Packed field `a` at offset 0: no i64.add (0x7C)
+             (expect-func-body-contains obj #"ysmod_get_U_a" #"\x7C" #f)
+             ;; Packed field `d` at offset 1 + 2 + 4 = 7: i64.const 7; i64.add; i32.wrap_i64; i64.load 0 0
+             (expect-func-body-contains obj #"ysmod_get_U_d" #"\x42\x07\x7C\xA7\x29\x00\x00" #t)
+             ;; Vec3 stride 3 + field z at offset 2: i64.const 3; i64.mul; i64.add; i64.const 2; i64.add
+             (expect-func-body-contains obj #"ysmod_get_U_vec" #"\x42\x03\x7E\x7C\x42\x02\x7C" #t)
+             ;; Direct zero-sized array index: local.get 0; local.get 1; i64.const 0; i64.mul; i64.add
+             (expect-func-body-contains
+               dobj #"ydirect_U_mod_idx_U_zero" #"\x20\x00\x20\x01\x42\x00\x7E\x7C" #t)
+             ;; Direct offset-0 struct field: local.get 0; return; unreachable; end (no i64.add)
+             (expect-func-body-contains dobj #"ydirect_U_mod_field_U_zero" #"\x7C" #f))))])]))
+
+(define (check-all-17-binops-and-not) : (Maybe FailedAssertion)
+  (match-define src
+    (bytes-append
+      (varargs list
+        #"#:module (opmod)\n"
+        #"#:import_module (prim)\n"
+        #"#:define_function U64 op_add(U64 a, U64 b) { return a + b; }\n"
+        #"#:define_function U64 op_sub(U64 a, U64 b) { return a - b; }\n"
+        #"#:define_function U64 op_mul(U64 a, U64 b) { return a * b; }\n"
+        #"#:define_function U64 op_div(U64 a, U64 b) { return a / b; }\n"
+        #"#:define_function U64 op_rem(U64 a, U64 b) { return a % b; }\n"
+        #"#:define_function U64 op_band(U64 a, U64 b) { return a & b; }\n"
+        #"#:define_function U64 op_bior(U64 a, U64 b) { return a | b; }\n"
+        #"#:define_function U64 op_shl(U64 a, U64 b) { return a << b; }\n"
+        #"#:define_function U64 op_shr(U64 a, U64 b) { return a >> b; }\n"
+        #"#:define_function Boolean op_eq(U64 a, U64 b) { return a == b; }\n"
+        #"#:define_function Boolean op_ne(U64 a, U64 b) { return a != b; }\n"
+        #"#:define_function Boolean op_lt(U64 a, U64 b) { return a < b; }\n"
+        #"#:define_function Boolean op_gt(U64 a, U64 b) { return a > b; }\n"
+        #"#:define_function Boolean op_land(Boolean a, Boolean b) { return a && b; }\n"
+        #"#:define_function Boolean op_lior(Boolean a, Boolean b) { return a || b; }\n"
+        #"#:define_function Boolean op_not(Boolean a) { return !a; }\n")))
+  ;; Construct <= and >= directly since `core-parser.yaspl` omits them.
+  (match-define a-var (var #"a" (var-number 0)))
+  (match-define b-var (var #"b" (var-number 1)))
+  (match-define cmp-mod
+    (make-direct-module
+      (empty)
+      (varargs list
+        (function-definition
+          (top-level-name (mod-name (varargs list #"direct_mod")) #"op_le")
+          (varargs list (parameter a-var (u64-type)) (parameter b-var (u64-type)))
+          (varargs list
+            (return-statement
+              (bin-op-expr
+                (comparison-bin-op (less-than-or-equal-op))
+                (local-var-expr a-var)
+                (local-var-expr b-var)))))
+        (function-definition
+          (top-level-name (mod-name (varargs list #"direct_mod")) #"op_ge")
+          (varargs list (parameter a-var (u64-type)) (parameter b-var (u64-type)))
+          (varargs list
+            (return-statement
+              (bin-op-expr
+                (comparison-bin-op (greater-than-or-equal-op))
+                (local-var-expr a-var)
+                (local-var-expr b-var))))))))
+  (case (compile-core->wasm-object src)
+    [(left err) (just (failure err))]
+    [(right obj)
+     (case (lower-and-roundtrip cmp-mod)
+       [(left err) (just (failure err))]
+       [(right cobj)
+        ((and-check
+           (varargs list
+             ;; Numeric ops (exact unsigned opcodes, no signed opcodes)
+             (expect-func-body-contains obj #"yopmod_op_U_add" #"\x7C" #t)
+             (expect-func-body-contains obj #"yopmod_op_U_sub" #"\x7D" #t)
+             (expect-func-body-contains obj #"yopmod_op_U_mul" #"\x7E" #t)
+             (expect-func-body-contains obj #"yopmod_op_U_div" #"\x80" #t)
+             (expect-func-body-contains obj #"yopmod_op_U_div" #"\x7F" #f)
+             (expect-func-body-contains obj #"yopmod_op_U_rem" #"\x82" #t)
+             (expect-func-body-contains obj #"yopmod_op_U_rem" #"\x81" #f)
+             (expect-func-body-contains obj #"yopmod_op_U_band" #"\x83" #t)
+             (expect-func-body-contains obj #"yopmod_op_U_bior" #"\x84" #t)
+             (expect-func-body-contains obj #"yopmod_op_U_shl" #"\x86" #t)
+             (expect-func-body-contains obj #"yopmod_op_U_shr" #"\x88" #t)
+             (expect-func-body-contains obj #"yopmod_op_U_shr" #"\x87" #f)
+             ;; Comparison ops (exact unsigned opcodes + i64.extend_i32_u 0xAD, no signed opcodes)
+             (expect-func-body-contains obj #"yopmod_op_U_eq" #"\x51\xAD" #t)
+             (expect-func-body-contains obj #"yopmod_op_U_ne" #"\x52\xAD" #t)
+             (expect-func-body-contains obj #"yopmod_op_U_lt" #"\x54\xAD" #t)
+             (expect-func-body-contains obj #"yopmod_op_U_lt" #"\x53" #f)
+             (expect-func-body-contains obj #"yopmod_op_U_gt" #"\x56\xAD" #t)
+             (expect-func-body-contains obj #"yopmod_op_U_gt" #"\x55" #f)
+             (expect-func-body-contains cobj #"ydirect_U_mod_op_U_le" #"\x58\xAD" #t)
+             (expect-func-body-contains cobj #"ydirect_U_mod_op_U_le" #"\x57" #f)
+             (expect-func-body-contains cobj #"ydirect_U_mod_op_U_ge" #"\x5A\xAD" #t)
+             (expect-func-body-contains cobj #"ydirect_U_mod_op_U_ge" #"\x59" #f)
+             ;; Logical ops (eager &&/|| and xor-1 not-op)
+             (expect-func-body-contains obj #"yopmod_op_U_land" #"\x83" #t)
+             (expect-func-body-contains obj #"yopmod_op_U_lior" #"\x84" #t)
+             (expect-func-body-contains obj #"yopmod_op_U_not" #"\x42\x01\x85" #t))))])]))
+
+(define (check-int-literals-and-high-bit-i64) : (Maybe FailedAssertion)
+  (match-define src
+    (bytes-append
+      (varargs list
+        #"#:module (imod)\n"
+        #"#:import_module (prim)\n"
+        #"#:define_function U64 lit_zero() { return 0; }\n"
+        #"#:define_function U64 lit_max() { return #x7FFFFFFFFFFFFFFF; }\n"
+        #"#:define_function U64 lit_min() { return #x8000000000000000; }\n"
+        #"#:define_function U64 lit_all1() { return #xFFFFFFFFFFFFFFFF; }\n")))
+  (match-define int64-min (- 0 (logical-shift-left 1 63)))
+  (match-define direct-mod
+    (make-direct-module
+      (empty)
+      (varargs list
+        (function-definition
+          (top-level-name (mod-name (varargs list #"direct_mod")) #"d_neg1")
+          (empty)
+          (varargs list (return-statement (int-expr (- 0 1)))))
+        (function-definition
+          (top-level-name (mod-name (varargs list #"direct_mod")) #"d_min")
+          (empty)
+          (varargs list (return-statement (int-expr int64-min)))))))
+  (case (compile-core->wasm-object src)
+    [(left err) (just (failure err))]
+    [(right raw-obj)
+     (case (roundtrip-wasm-object raw-obj)
+       [(left err) (just (failure err))]
+       [(right obj)
+        (case (lower-and-roundtrip direct-mod)
+          [(left err) (just (failure err))]
+          [(right dobj)
+           ((and-check
+              (varargs list
+                (expect-func-body-contains obj #"yimod_lit_U_zero" #"\x42\x00\x0F\x00\x0B" #t)
+                (expect-func-body-contains
+                  obj #"yimod_lit_U_max"
+                  #"\x42\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x00\x0F\x00\x0B"
+                  #t)
+                (expect-func-body-contains
+                  obj #"yimod_lit_U_min"
+                  #"\x42\x80\x80\x80\x80\x80\x80\x80\x80\x80\x7F\x0F\x00\x0B"
+                  #t)
+                (expect-func-body-contains obj #"yimod_lit_U_all1" #"\x42\x7F\x0F\x00\x0B" #t)
+                (expect-func-body-contains
+                  dobj #"ydirect_U_mod_d_U_neg1" #"\x42\x7F\x0F\x00\x0B" #t)
+                (expect-func-body-contains
+                  dobj #"ydirect_U_mod_d_U_min"
+                  #"\x42\x80\x80\x80\x80\x80\x80\x80\x80\x80\x7F\x0F\x00\x0B"
+                  #t))))])])]))
+
+(define (check-direct-cast-expr-and-imported-global) : (Maybe FailedAssertion)
+  (match-define x-var (var #"x" (var-number 0)))
+  (match-define imported-tln (top-level-name (mod-name (varargs list #"other_mod")) #"imp_val"))
+  (match-define mod
+    (make-direct-module
+      (empty)
+      (varargs list
+        (function-definition
+          (top-level-name (mod-name (varargs list #"direct_mod")) #"do_cast")
+          (varargs list (parameter x-var (u64-type)))
+          (varargs list (return-statement (cast-expr (u64-type) (local-var-expr x-var)))))
+        (function-definition
+          (top-level-name (mod-name (varargs list #"direct_mod")) #"use_imp")
+          (empty)
+          (varargs list
+            (return-statement
+              (bin-op-expr
+                (numeric-bin-op (add-op))
+                (global-var-expr imported-tln)
+                (global-var-expr imported-tln))))))))
+  (case (lower-and-roundtrip mod)
+    [(left err) (just (failure err))]
+    [(right obj)
+     (match-define syms (wasm-object-symbols obj))
+     ((and-check
+        (varargs list
+          ;; cast-expr is a pure no-op: 0 locals, local.get 0, return, unreachable, end
+          (lambda ()
+            (case (find-func-by-name obj #"ydirect_U_mod_do_U_cast")
+              [(nothing) (just (failure #"Missing do_cast"))]
+              [(just fn)
+               (expect-equal/bytes
+                 (wasm-object-function-body fn)
+                 #"\x00\x20\x00\x0F\x00\x0B")]))
+          ;; Repeated imported global-var-expr is deduplicated to 1 undef data symbol
+          (lambda ()
+            (expect-equal/int (count-symbols-named syms #"yother_U_mod_imp_U_val") 1))
+          (expect-undef-data-sym syms #"yother_U_mod_imp_U_val")
+          (lambda ()
+            (case (find-func-by-name obj #"ydirect_U_mod_use_U_imp")
+              [(nothing) (just (failure #"Missing use_imp"))]
+              [(just fn)
+               ((and-check
+                  (varargs list
+                    (lambda ()
+                      (expect-equal/int (length (wasm-object-function-relocations fn)) 2))
+                    (lambda ()
+                      (expect-equal/boolean
+                        (has-sym-reloc?
+                          (wasm-object-function-relocations fn)
+                          syms
+                          (r-wasm-memory-addr-sleb64)
+                          #"yother_U_mod_imp_U_val"
+                          0)
+                        #t)))))])))))]))
+
+(define (check-control-flow-and-truthiness) : (Maybe FailedAssertion)
+  (match-define src
+    (bytes-append
+      (varargs list
+        #"#:module (cfmod)\n"
+        #"#:import_module (prim)\n"
+        #"#:define_function U64 f_empty() {}\n"
+        #"#:define_function U64 f_if64(U64 x) {\n"
+        #"  if (as<Boolean>(x)) {\n"
+        #"    U64 a := 10;\n"
+        #"    return a;\n"
+        #"  } else {\n"
+        #"    U64 b := 20;\n"
+        #"    return b;\n"
+        #"  }\n"
+        #"}\n"
+        #"#:define_function U64 f_if_no_else(U64 x) {\n"
+        #"  if (x != 0) {\n"
+        #"    return 1;\n"
+        #"  }\n"
+        #"  return 0;\n"
+        #"}\n"
+        #"#:define_function U64 f_while(U64 n) {\n"
+        #"  U64 acc := 0;\n"
+        #"  while (as<Boolean>(n)) {\n"
+        #"    U64 step := n;\n"
+        #"    acc := acc + step;\n"
+        #"    n := n - 1;\n"
+        #"  }\n"
+        #"  return acc;\n"
+        #"}\n"
+        #"#:define_function U64 f_effect(U64 x) {\n"
+        #"  <> f_if_no_else(x);\n"
+        #"  return 0;\n"
+        #"}\n")))
+  (case (compile-core->wasm-object src)
+    [(left err) (just (failure err))]
+    [(right raw-obj)
+     (case (roundtrip-wasm-object raw-obj)
+       [(left err) (just (failure err))]
+       [(right obj)
+        ((and-check
+           (varargs list
+             ;; Empty function body: 0 locals + unreachable + end
+             (lambda ()
+               (case (find-func-by-name obj #"ycfmod_f_U_empty")
+                 [(nothing) (just (failure #"Missing f_empty"))]
+                 [(just fn)
+                  (expect-equal/bytes (wasm-object-function-body fn) #"\x00\x00\x0B")]))
+             ;; if-statement uses 64-bit truthiness (i64.const 0; i64.ne; if empty), NOT i32.wrap_i64
+             ;; and declares 2 sibling-branch i64 locals (#"\x01\x02\x7E").
+             (expect-func-body-contains obj #"ycfmod_f_U_if64" #"\x42\x00\x52\x04\x40" #t)
+             (expect-func-body-contains obj #"ycfmod_f_U_if64" #"\xA7" #f)
+             (lambda ()
+               (case (find-func-by-name obj #"ycfmod_f_U_if64")
+                 [(nothing) (just (failure #"Missing f_if64"))]
+                 [(just fn)
+                  (expect-equal/boolean
+                    (starts-with? (wasm-object-function-body fn) #"\x01\x02\x7E")
+                    #t)]))
+             ;; if without else omits 0x05 (else)
+             (expect-func-body-contains obj #"ycfmod_f_U_if_U_no_U_else" #"\x05" #f)
+             ;; while-statement uses block/loop/i64.eqz/br_if 1/br 0 and declares 2 i64 locals (acc, step)
+             (expect-func-body-contains obj #"ycfmod_f_U_while" #"\x02\x40\x03\x40" #t)
+             (expect-func-body-contains obj #"ycfmod_f_U_while" #"\x50\x0D\x01" #t)
+             (expect-func-body-contains obj #"ycfmod_f_U_while" #"\x0C\x00" #t)
+             (lambda ()
+               (case (find-func-by-name obj #"ycfmod_f_U_while")
+                 [(nothing) (just (failure #"Missing f_while"))]
+                 [(just fn)
+                  (expect-equal/boolean
+                    (starts-with? (wasm-object-function-body fn) #"\x01\x02\x7E")
+                    #t)]))
+             ;; effect-statement emits drop (0x1A)
+             (expect-func-body-contains obj #"ycfmod_f_U_effect" #"\x1A" #t))))])]))
+
+(define (check-nested-calls-and-max-arity) : (Maybe FailedAssertion)
+  (match-define src
+    (bytes-append
+      (varargs list
+        #"#:module (callmod)\n"
+        #"#:import_module (prim)\n"
+        #"#:declare_external ext_fn5 (U64, U64, U64, U64, U64 -> U64)\n"
+        #"#:define_function U64 f0() { return 1; }\n"
+        #"#:define_function U64 f1(U64 x) { return x + 1; }\n"
+        #"#:define_function U64 f2(U64 a, U64 b) { return a + b; }\n"
+        #"#:define_function (U64 -> U64) get_f1() { return f1; }\n"
+        #"#:define_function U64 nested() {\n"
+        #"  return f2(f1(f0()), (get_f1())(7));\n"
+        #"}\n"
+        #"#:define_function U64 call_five() {\n"
+        #"  return ext_fn5(1, 2, 3, 4, 5);\n"
+        #"}\n")))
+  (case (compile-core->wasm-object src)
+    [(left err) (just (failure err))]
+    [(right raw-obj)
+     (case (roundtrip-wasm-object raw-obj)
+       [(left err) (just (failure err))]
+       [(right obj)
+        (match-define types (wasm-object-types obj))
+        ((and-check
+           (varargs list
+             ;; max-arity is 5 from `ext_fn5(1,2,3,4,5)` despite max defined arity being 2
+             (lambda () (expect-equal/int (length types) 6))
+             (lambda ()
+               (case (list-ref types 0)
+                 [(nothing) (just (failure #"Missing type 0"))]
+                 [(just t) (expect-equal/boolean (type=? t (expected-closure-type 0)) #t)]))
+             (lambda ()
+               (case (list-ref types 2)
+                 [(nothing) (just (failure #"Missing type 2"))]
+                 [(just t) (expect-equal/boolean (type=? t (expected-closure-type 2)) #t)]))
+             (lambda ()
+               (case (list-ref types 5)
+                 [(nothing) (just (failure #"Missing type 5"))]
+                 [(just t) (expect-equal/boolean (type=? t (expected-closure-type 5)) #t)]))
+             ;; Check defined function type indices match parameter count
+             (lambda ()
+               (case (find-func-by-name obj #"ycallmod_f0")
+                 [(nothing) (just (failure #"Missing f0"))]
+                 [(just fn) (expect-equal/int (wasm-object-function-type-index fn) 0)]))
+             (lambda ()
+               (case (find-func-by-name obj #"ycallmod_f2")
+                 [(nothing) (just (failure #"Missing f2"))]
+                 [(just fn) (expect-equal/int (wasm-object-function-type-index fn) 2)]))
+             ;; `nested` has 5 nested calls (f2, f1, f0, outer (get_f1())(7), inner get_f1()),
+             ;; so it allocates 5 fresh i64 closure temps (#"\x01\x05\x7E"), loads [clos+8] via
+             ;; `i64.load align=3 offset=8` (#"\x29\x03\x08"), and records type relocs for 0, 1, 2.
+             (lambda ()
+               (case (find-func-by-name obj #"ycallmod_nested")
+                 [(nothing) (just (failure #"Missing nested"))]
+                 [(just fn)
+                  (match-define body (wasm-object-function-body fn))
+                  (match-define relocs (wasm-object-function-relocations fn))
+                  ((and-check
+                     (varargs list
+                       (lambda ()
+                         (expect-equal/boolean (starts-with? body #"\x01\x05\x7E") #t))
+                       (lambda ()
+                         (expect-equal/boolean (bytes-contains? body #"\x29\x03\x08") #t))
+                       (lambda () (expect-equal/boolean (has-type-reloc? relocs 0) #t))
+                       (lambda () (expect-equal/boolean (has-type-reloc? relocs 1) #t))
+                       (lambda () (expect-equal/boolean (has-type-reloc? relocs 2) #t)))))]))
+             ;; `call_five` records type reloc for arity 5
+             (lambda ()
+               (case (find-func-by-name obj #"ycallmod_call_U_five")
+                 [(nothing) (just (failure #"Missing call_five"))]
+                 [(just fn)
+                  (expect-equal/boolean
+                    (has-type-reloc? (wasm-object-function-relocations fn) 5)
+                    #t)])))))])]))
+
+(define (rich-core-module-source) : Bytes
+  (bytes-append
+    (varargs list
+      #"#:module (richmod)\n"
+      #"#:import_module (prim)\n"
+      #"#:export_value entry\n"
+      #"#:declare_external ext_global U64*\n"
+      #"#:define_struct Empty {}\n"
+      #"#:define_struct Pair { U8 tag; U16 count; U64 val; }\n"
+      #"#:define_global U64 g_counter\n"
+      #"#:define_global #:alignment_bits 12 U8[64] g_aligned\n"
+      #"#:define_global Empty g_empty\n"
+      #"#:define_function U64 bump(U64 delta) {\n"
+      #"  *g_counter <- (*g_counter) + delta;\n"
+      #"  return *g_counter;\n"
+      #"}\n"
+      #"#:define_function U64 entry() {\n"
+      #"  Bytes msg := #\"CORE_WASM_MARKER\";\n"
+      #"  Bytes nil := #\"\";\n"
+      #"  U64 i := 0;\n"
+      #"  U64 acc := (*ext_global) + as<U64>(g_aligned) + as<U64>(g_empty);\n"
+      #"  while (i < 3) {\n"
+      #"    <> bump(1);\n"
+      #"    U64 inc := i + 1;\n"
+      #"    if (as<Boolean>(inc)) {\n"
+      #"      acc := acc + inc;\n"
+      #"    } else {\n"
+      #"      acc := 0;\n"
+      #"    }\n"
+      #"    i := i + 1;\n"
+      #"  }\n"
+      #"  return acc + as<U64>(msg) + as<U64>(nil);\n"
+      #"}\n")))
+
+(define (check-serialize-deserialize-roundtrip-full) : (Maybe FailedAssertion)
+  (case (compile-core->wasm-object (rich-core-module-source))
+    [(left err) (just (failure err))]
+    [(right obj)
+     (case (serialize-wasm-object obj)
+       [(left err) (just (failure err))]
+       [(right bs1)
+        (case (deserialize-wasm-object bs1)
+          [(left err) (just (failure err))]
+          [(right obj2)
+           (case (serialize-wasm-object obj2)
+             [(left err) (just (failure err))]
+             [(right bs2) (expect-equal/bytes bs1 bs2)])])])]))
+
+(define (check-link-wasm-objects-with-stubs) : (Maybe FailedAssertion)
+  (case (compile-core->wasm-object (rich-core-module-source))
+    [(left err) (just (failure err))]
+    [(right rich-obj)
+     (case (compile-core->wasm-object #"#:module (empty_peer)")
+       [(left err) (just (failure err))]
+       [(right empty-obj)
+        (match-define desc-stub (make-descriptor-stub-object))
+        (match-define main-stub (make-main-stub-object #"yrichmod_entry_H_closure"))
+        (case (link-wasm-objects (varargs list rich-obj empty-obj desc-stub main-stub))
+          [(left err) (just (failure err))]
+          [(right linked-bs)
+           (case (parse-wasm-sections linked-bs)
+             [(left err) (just (failure err))]
+             [(right secs)
+              ((and-check
+                 (varargs list
+                   (lambda ()
+                     (expect-equal/boolean
+                       (starts-with? linked-bs #"\x00asm\x01\x00\x00\x00")
+                       #t))
+                   ;; Export section (id 7) contains `_start` and `memory`
+                   (lambda ()
+                     (case (find-wasm-section secs 7)
+                       [(nothing) (just (failure #"Missing Export section"))]
+                       [(just exp)
+                        ((and-check
+                           (varargs list
+                             (lambda () (expect-equal/boolean (bytes-contains? exp #"_start") #t))
+                             (lambda ()
+                               (expect-equal/boolean (bytes-contains? exp #"memory") #t)))))]))
+                   ;; Element section (id 9) present for indirect closure table
+                   (lambda ()
+                     (case (find-wasm-section secs 9)
+                       [(nothing) (just (failure #"Missing Element section"))]
+                       [(just _) (nothing)]))
+                   ;; Code section (id 10) present
+                   (lambda ()
+                     (case (find-wasm-section secs 10)
+                       [(nothing) (just (failure #"Missing Code section"))]
+                       [(just _) (nothing)]))
+                   ;; Data section (id 11) contains `.core` bytes literal payload
+                   (lambda ()
+                     (case (find-wasm-section secs 11)
+                       [(nothing) (just (failure #"Missing Data section"))]
+                       [(just dat)
+                        (expect-equal/boolean (bytes-contains? dat #"CORE_WASM_MARKER") #t)]))
+                   ;; Custom target_features section (id 0) merges `tail-call` cleanly
+                   (lambda ()
+                     (case (find-wasm-section secs 0)
+                       [(nothing) (just (failure #"Missing target_features custom section"))]
+                       [(just feat)
+                        ((and-check
+                           (varargs list
+                             (lambda ()
+                               (expect-equal/boolean (bytes-contains? feat #"target_features") #t))
+                             (lambda ()
+                               (expect-equal/boolean (bytes-contains? feat #"tail-call") #t)))))])))))])])])]))
+
+(define (check-closure-name-collision-free) : (Maybe FailedAssertion)
+  (match-define src
+    (bytes-append
+      (varargs list
+        #"#:module (colmod)\n"
+        #"#:import_module (prim)\n"
+        #"#:export_value foo\n"
+        #"#:export_value foo_closure\n"
+        #"#:export_value bar\n"
+        #"#:define_global U64 bar_closure\n"
+        #"#:define_function U64 foo() { return 11; }\n"
+        #"#:define_function U64 foo_closure() { return 22; }\n"
+        #"#:define_function U64 bar() { *bar_closure <- 33; return *bar_closure; }\n")))
+  (case (compile-core->wasm-object src)
+    [(left err) (just (failure err))]
+    [(right raw-obj)
+     (case (roundtrip-wasm-object raw-obj)
+       [(left err) (just (failure err))]
+       [(right obj)
+        (match-define syms (wasm-object-symbols obj))
+        (match-define desc-stub (make-descriptor-stub-object))
+        (match-define main-stub (make-main-stub-object #"ycolmod_foo_H_closure"))
+        (case (link-wasm-objects (varargs list obj desc-stub main-stub))
+          [(left err) (just (failure err))]
+          [(right _)
+           ((and-check
+              (varargs list
+                (expect-defined-func-sym syms #"ycolmod_foo")
+                (expect-defined-data-sym syms #"ycolmod_foo_H_closure" 16)
+                (expect-defined-func-sym syms #"ycolmod_foo_U_closure")
+                (expect-defined-data-sym syms #"ycolmod_foo_U_closure_H_closure" 16)
+                (expect-defined-func-sym syms #"ycolmod_bar")
+                (expect-defined-data-sym syms #"ycolmod_bar_H_closure" 16)
+                (expect-defined-data-sym syms #"ycolmod_bar_U_closure" 8))))])])]))
+
+(define (check-lifted-module-signature) : (Maybe FailedAssertion)
+  (match-define src
+    (bytes-append
+      (varargs list
+        #"#:module (sigmod)\n"
+        #"#:import_module (prim)\n"
+        #"#:export_value id\n"
+        #"#:export_type Box\n"
+        #"#:define_struct Box { U64 x; }\n"
+        #"#:define_function U64 id(U64 x) { return x; }\n")))
+  (case (parse-and-lift src)
+    [(left err) (just (failure err))]
+    [(right lifted)
+     (match-define sig (module->module-signature lifted))
+     ((and-check
+        (varargs list
+          (lambda ()
+            (expect-equal/int (dict-count (module-signature-value-exports sig)) 1))
+          (lambda ()
+            (expect-equal/boolean (dict-has-key? (module-signature-value-exports sig) #"id") #t))
+          (lambda ()
+            (expect-equal/int (dict-count (module-signature-type-bindings sig)) 1))
+          (lambda ()
+            (expect-equal/boolean (dict-has-key? (module-signature-type-bindings sig) #"Box") #t)))))]))
+
+(define (check-error-paths) : (Maybe FailedAssertion)
+  (match-define bad-src
+    (bytes-append
+      (varargs list
+        #"#:module (badmod)\n"
+        #"#:import_module (prim)\n"
+        #"#:define_function U64 bad(Boolean b) { return b; }\n")))
+  (match-define direct-mod (mod-name (varargs list #"direct_mod")))
+  (match-define p-var (var #"p" (var-number 0)))
+  (match-define missing-var (var #"missing" (var-number 99)))
+  (match-define bad-p2align-high
+    (make-direct-module
+      (varargs list
+        (mutable-data-constant (top-level-name direct-mod #"too_aligned") 31 8))
+      (empty)))
+  (match-define bad-p2align-neg
+    (make-direct-module
+      (varargs list
+        (mutable-data-constant (top-level-name direct-mod #"neg_aligned") (- 0 1) 8))
+      (empty)))
+  (match-define dup-func-mod
+    (make-direct-module
+      (empty)
+      (varargs list
+        (function-definition
+          (top-level-name direct-mod #"dup_f")
+          (empty)
+          (varargs list (return-statement (int-expr 1))))
+        (function-definition
+          (top-level-name direct-mod #"dup_f")
+          (empty)
+          (varargs list (return-statement (int-expr 2)))))))
+  (match-define dup-const-mod
+    (make-direct-module
+      (varargs list
+        (mutable-data-constant (top-level-name direct-mod #"dup_c") 3 8)
+        (mutable-data-constant (top-level-name direct-mod #"dup_c") 3 8))
+      (empty)))
+  (match-define const-clashes-func-mod
+    (make-direct-module
+      (varargs list
+        (mutable-data-constant (top-level-name direct-mod #"clash_fn") 3 8))
+      (varargs list
+        (function-definition
+          (top-level-name direct-mod #"clash_fn")
+          (empty)
+          (varargs list (return-statement (int-expr 0)))))))
+  (match-define neg-size-mod
+    (make-direct-module
+      (varargs list
+        (mutable-data-constant (top-level-name direct-mod #"neg_sz") 3 (- 0 1)))
+      (empty)))
+  (match-define huge-size-mod
+    (make-direct-module
+      (varargs list
+        (mutable-data-constant (top-level-name direct-mod #"huge_sz") 3 #x80000000))
+      (empty)))
+  (match-define missing-closure-fn-mod
+    (make-direct-module
+      (varargs list
+        (closure-constant
+          (top-level-name direct-mod #"bad_clos")
+          (top-level-name direct-mod #"no_such_fn")))
+      (empty)))
+  (match-define unbound-local-mod
+    (make-direct-module
+      (empty)
+      (varargs list
+        (function-definition
+          (top-level-name direct-mod #"unbound_fn")
+          (empty)
+          (varargs list (return-statement (local-var-expr missing-var)))))))
+  (match-define unsized-deref-mod
+    (make-direct-module
+      (empty)
+      (varargs list
+        (function-definition
+          (top-level-name direct-mod #"unsized_deref")
+          (varargs list (parameter p-var (u64-type)))
+          (varargs list (return-statement (deref-expr (local-var-expr p-var) (array-type (u8-type)))))))))
+  (match-define unsized-store-mod
+    (make-direct-module
+      (empty)
+      (varargs list
+        (function-definition
+          (top-level-name direct-mod #"unsized_store")
+          (varargs list (parameter p-var (u64-type)))
+          (varargs list
+            (pointer-assignment-statement
+              (local-var-expr p-var)
+              (array-type (u8-type))
+              (int-expr 0))
+            (return-statement (int-expr 0)))))))
+  ((and-check
+     (varargs list
+       (lambda ()
+         (case (parse-and-lift bad-src)
+           [(left _) (nothing)]
+           [(right _) (just (failure #"Expected frontend type error"))]))
+       (lambda ()
+         (expect-left-wasm
+           (lifted-module->wasm-object bad-p2align-high)
+           #"Mutable data constant alignment out of Wasm32 range"))
+       (lambda ()
+         (expect-left-wasm
+           (lifted-module->wasm-object bad-p2align-neg)
+           #"Mutable data constant alignment out of Wasm32 range"))
+       (lambda ()
+         (expect-left-wasm
+           (lifted-module->wasm-object dup-func-mod)
+           #"Duplicate defined function symbol"))
+       (lambda ()
+         (expect-left-wasm
+           (lifted-module->wasm-object dup-const-mod)
+           #"Duplicate defined constant symbol"))
+       (lambda ()
+         (expect-left-wasm
+           (lifted-module->wasm-object const-clashes-func-mod)
+           #"Duplicate defined constant symbol"))
+       (lambda ()
+         (expect-left-wasm
+           (lifted-module->wasm-object neg-size-mod)
+           #"Mutable data constant size out of Wasm32 range"))
+       (lambda ()
+         (expect-left-wasm
+           (lifted-module->wasm-object huge-size-mod)
+           #"Mutable data constant size out of Wasm32 range"))
+       (lambda ()
+         (expect-left-wasm
+           (lifted-module->wasm-object missing-closure-fn-mod)
+           #"Missing function symbol"))
+       (lambda ()
+         (expect-left-wasm
+           (lifted-module->wasm-object unbound-local-mod)
+           #"Unbound local variable"))
+       (lambda ()
+         (expect-left-wasm
+           (lifted-module->wasm-object unsized-deref-mod)
+           #"Pointer type must be of sized type"))
+       (lambda ()
+         (expect-left-wasm
+           (lifted-module->wasm-object unsized-store-mod)
+           #"Pointer type must be of sized type"))))))
+
+;; ---------------------------------------------------------------------------
+;; Execution fixtures (invoked via CLI by `core-wasm-execution-test.mjs`)
+;; ---------------------------------------------------------------------------
+
+(define (compile-exec-case [name : Bytes]) : (Either Bytes Bytes)
+  (case name
+    [#"signed_unsigned_mem"
+     (compile-core-exec->wasm
+       (bytes-append
+         (varargs list
+           #"#:module (exec_mem)\n"
+           #"#:import_module (prim)\n"
+           #"#:export_value entry\n"
+           #"#:define_struct Packed { U8 a; U16 b; U32 c; U64 d; }\n"
+           #"#:define_struct Vec3 { U8 x; U8 y; U8 z; }\n"
+           #"#:define_global U8 g_u8\n"
+           #"#:define_global U16 g_u16\n"
+           #"#:define_global U32 g_u32\n"
+           #"#:define_global Packed g_packed\n"
+           #"#:define_global Vec3[3] g_vecs\n"
+           #"#:define_function U64 entry() {\n"
+           #"  *g_u8 <- as<U8>(#xFF);\n"
+           #"  *g_u16 <- as<U16>(#x8001);\n"
+           #"  *g_u32 <- as<U32>(#x80000001);\n"
+           #"  if ((as<U64>(*(as<S8*>(g_u8)))) != #xFFFFFFFFFFFFFFFF) { return 1; }\n"
+           #"  if ((as<U64>(*g_u8)) != #xFF) { return 2; }\n"
+           #"  if ((as<U64>(*(as<S16*>(g_u16)))) != #xFFFFFFFFFFFF8001) { return 3; }\n"
+           #"  if ((as<U64>(*g_u16)) != #x8001) { return 4; }\n"
+           #"  if ((as<U64>(*(as<S32*>(g_u32)))) != #xFFFFFFFF80000001) { return 5; }\n"
+           #"  if ((as<U64>(*g_u32)) != #x80000001) { return 6; }\n"
+           #"  *(g_packed->&a) <- as<U8>(#xAB);\n"
+           #"  *(g_packed->&b) <- as<U16>(#xCDEF);\n"
+           #"  *(g_packed->&c) <- as<U32>(#x12345678);\n"
+           #"  *(g_packed->&d) <- #x1122334455667788;\n"
+           #"  if ((as<U64>(g_packed->a)) != #xAB) { return 7; }\n"
+           #"  if ((as<U64>(g_packed->b)) != #xCDEF) { return 8; }\n"
+           #"  if ((as<U64>(g_packed->c)) != #x12345678) { return 9; }\n"
+           #"  if ((g_packed->d) != #x1122334455667788) { return 10; }\n"
+           #"  *((g_vecs->&[2])->&z) <- as<U8>(99);\n"
+           #"  if ((as<U64>((g_vecs->&[2])->z)) != 99) { return 11; }\n"
+           #"  return #x1234;\n"
+           #"}\n"))
+       #"yexec_U_mem_entry_H_closure")]
+    [#"unsigned_u64_ops"
+     (compile-core-exec->wasm
+       (bytes-append
+         (varargs list
+           #"#:module (exec_u64)\n"
+           #"#:import_module (prim)\n"
+           #"#:export_value entry\n"
+           #"#:define_function U64 entry() {\n"
+           #"  if (!(#xFFFFFFFFFFFFFFFF > 0)) { return 1; }\n"
+           #"  if (!(#x8000000000000000 > #x7FFFFFFFFFFFFFFF)) { return 2; }\n"
+           #"  if (#xFFFFFFFFFFFFFFFF < 1) { return 3; }\n"
+           #"  if ((#xFFFFFFFFFFFFFFFF / 2) != #x7FFFFFFFFFFFFFFF) { return 4; }\n"
+           #"  if ((#xFFFFFFFFFFFFFFFF % 10) != 5) { return 5; }\n"
+           #"  if ((#x8000000000000000 >> 63) != 1) { return 6; }\n"
+           #"  if ((1 << 63) != #x8000000000000000) { return 7; }\n"
+           #"  if ((#xF0F0 & #x0FF0) != #x00F0) { return 8; }\n"
+           #"  if ((#xF000 | #x00F0) != #xF0F0) { return 9; }\n"
+           #"  if (((#x7FFFFFFFFFFFFFFF + 1) - 1) != #x7FFFFFFFFFFFFFFF) { return 10; }\n"
+           #"  if ((3 * 7) != 21) { return 11; }\n"
+           #"  return #xCAFEBABE;\n"
+           #"}\n"))
+       #"yexec_U_u64_entry_H_closure")]
+    [#"control_flow_and_truthiness"
+     (compile-core-exec->wasm
+       (bytes-append
+         (varargs list
+           #"#:module (exec_cf)\n"
+           #"#:import_module (prim)\n"
+           #"#:export_value entry\n"
+           #"#:define_function U64 bump_unused() { return 999; }\n"
+           #"#:define_function U64 entry() {\n"
+           #"  U64 acc := 0;\n"
+           #"  if (as<Boolean>(#x100000000)) {\n"
+           #"    U64 branch_v := 10;\n"
+           #"    acc := acc + branch_v;\n"
+           #"  } else {\n"
+           #"    return 1;\n"
+           #"  }\n"
+           #"  U64 w := #x100000000;\n"
+           #"  while (as<Boolean>(w)) {\n"
+           #"    U64 step := 5;\n"
+           #"    acc := acc + step;\n"
+           #"    w := 0;\n"
+           #"  }\n"
+           #"  if (w == 0) {\n"
+           #"    acc := acc + 7;\n"
+           #"  }\n"
+           #"  U64 i := 0;\n"
+           #"  while (i < 4) {\n"
+           #"    acc := acc + i;\n"
+           #"    i := i + 1;\n"
+           #"  }\n"
+           #"  <> bump_unused();\n"
+           #"  Boolean t := (acc == 28);\n"
+           #"  Boolean f := (acc == 0);\n"
+           #"  if ((t && (!f)) && (f || t)) {\n"
+           #"    acc := acc + 14;\n"
+           #"  } else {\n"
+           #"    return 2;\n"
+           #"  }\n"
+           #"  return acc;\n"
+           #"}\n"))
+       #"yexec_U_cf_entry_H_closure")]
+    [#"closures_nested_calls_and_alignment"
+     (compile-core-exec->wasm
+       (bytes-append
+         (varargs list
+           #"#:module (exec_clos)\n"
+           #"#:import_module (prim)\n"
+           #"#:export_value entry\n"
+           #"#:define_global #:alignment_bits 12 U8[64] g_page\n"
+           #"#:define_global U64 bar_closure\n"
+           #"#:define_function U64 foo() { return 11; }\n"
+           #"#:define_function U64 foo_closure() { return 22; }\n"
+           #"#:define_function U64 bar() { *bar_closure <- 21; return *bar_closure; }\n"
+           #"#:define_function U64 f0() { return 3; }\n"
+           #"#:define_function U64 f1(U64 x) { return x + 1; }\n"
+           #"#:define_function U64 f2(U64 a, U64 b) { return a + b; }\n"
+           #"#:define_function (U64 -> U64) get_f1() { return f1; }\n"
+           #"#:define_function U64 apply((U64 -> U64) fn, U64 x) { return fn(x); }\n"
+           #"#:define_function U64 entry() {\n"
+           #"  Bytes msg := #\"ABCD\";\n"
+           #"  U64[]* msg_hdr := as<U64[]*>(msg);\n"
+           #"  if ((msg_hdr->[1]) != 4) { return 1; }\n"
+           #"  U8[]* msg_bytes := as<U8[]*>(as<U64>(msg) + 16);\n"
+           #"  if ((as<U64>(msg_bytes->[0])) != #x41) { return 2; }\n"
+           #"  if ((as<U64>(msg_bytes->[3])) != #x44) { return 3; }\n"
+           #"  if (((as<U64>(g_page)) & #xFFF) != 0) { return 4; }\n"
+           #"  U64 nested := f2(f1(f0()), (get_f1())(7));\n"
+           #"  U64 ho := apply(f1, 10);\n"
+           #"  return (nested + ho) + (((foo()) + foo_closure()) + bar());\n"
+           #"}\n"))
+       #"yexec_U_clos_entry_H_closure")]
+    [#"trap_fallthrough"
+     (compile-core-exec->wasm
+       (bytes-append
+         (varargs list
+           #"#:module (exec_trap)\n"
+           #"#:import_module (prim)\n"
+           #"#:export_value entry\n"
+           #"#:define_function U64 entry() {}\n"))
+       #"yexec_U_trap_entry_H_closure")]
+    [_ (left (bytes-append (varargs list #"Unknown execution test case: " name)))]))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (case (args->list args)
+    [(cons _ (cons case-name (empty)))
+     (case (compile-exec-case case-name)
+       [(left err)
+        (begin
+          (write-all-bytes err stderr)
+          (newline stderr)
+          1)]
+       [(right wasm-bytes)
+        (begin
+          (write-all-bytes wasm-bytes stdout)
+          0)])]
+    [_
+     (yunit/main stderr
+       (varargs list
+         (test-case #"empty module lowers, roundtrips, and has empty types/symbols" check-empty-module)
+         (test-case #"all 3 constants, custom alignment, empty bytes, and size=0" check-constants-and-alignments)
+         (test-case #"code relocations and symbol deduplication" check-code-relocs-and-symbol-dedup)
+         (test-case #"signed and unsigned narrow/wide packed memory ops" check-memory-widths-signed-and-unsigned)
+         (test-case #"packed structs and stride/zero-size array indexing" check-packed-structs-and-arrays)
+         (test-case #"all 17 binops (unsigned U64) and not-op" check-all-17-binops-and-not)
+         (test-case #"int literals and high-bit i64 SLEB128 normalization" check-int-literals-and-high-bit-i64)
+         (test-case #"direct cast-expr and deduplicated imported global-var-expr" check-direct-cast-expr-and-imported-global)
+         (test-case #"control flow statements, 64-bit truthiness, and fallthrough unreachable" check-control-flow-and-truthiness)
+         (test-case #"nested calls, closure ABI temps, and max-arity from higher-arity call" check-nested-calls-and-max-arity)
+         (test-case #"byte-exact serialize/deserialize roundtrip on rich module" check-serialize-deserialize-roundtrip-full)
+         (test-case #"link-wasm-objects with descriptor/main stubs and tail-call feature" check-link-wasm-objects-with-stubs)
+         (test-case #"foo/foo_closure and bar/bar_closure collision freedom" check-closure-name-collision-free)
+         (test-case #"lifted-to-module-signature exports values and types" check-lifted-module-signature)
+         (test-case #"p2align, duplicate symbol, size, and backend error paths" check-error-paths)))]))
