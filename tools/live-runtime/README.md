@@ -130,19 +130,29 @@ The four elements of each entry are:
 | [`protocol.yaspl`](protocol.yaspl) | `:protocol` | `YSB1`, `CompileRequest`, and `CompileResponse` codecs + zero-copy `StdlibBundleIndex` |
 | [`pack-stdlib.yaspl`](pack-stdlib.yaspl) | `:pack-stdlib_lib` | `.manifest.sexp` parser, graph validator, deterministic Kahn's toposort, and `YSB1` packer |
 | [`pack-stdlib-main.yaspl`](pack-stdlib-main.yaspl) | `:pack-stdlib` | Host CLI (`pack-stdlib <manifest.sexp> <output.bin>`) |
+| [`module-summary.yaspl`](module-summary.yaspl) | `:module-summary` | Human-readable formatters for source imports/exports and typed intermediate exports |
+| [`stdlib-loader.yaspl`](stdlib-loader.yaspl) | `:stdlib-loader` | Lazy zero-copy `YSB1` transitive closure loader and collision/integrity validator |
+| [`compiler.yaspl`](compiler.yaspl) | `:compiler_lib` | In-memory UTF-8/parse/typecheck/IR/Wasm-codegen/link pipeline (`compile-request->response`) |
+| [`compiler-main.yaspl`](compiler-main.yaspl) | `:compiler`, `:compiler-wasm` | WASI stdin→stdout framing entrypoint and `yaspl_wasm_artifact` (`compiler.wasm`) |
+| [`web/protocol.js`](web/protocol.js) | — | Matching JS `u32_le` `encodeRequest` / `decodeResponse` framing codec for browser/Node hosts |
 | [`rules.bzl`](rules.bzl) | — | `_stdlib_module_aspect` and `yaspl_wasm_stdlib_bundle` Starlark rule |
-| [`BUILD`](BUILD) | `:stdlib-bundle`, `:package_tests`, `:package_binaries` | Builds `stdlib.bin` and registers package tests/binaries |
+| [`BUILD`](BUILD) | `:stdlib-bundle`, `:package_tests`, `:package_binaries` | Builds `stdlib.bin` / `compiler.wasm` and registers package tests/binaries |
 | [`tests/protocol-test.yaspl`](tests/protocol-test.yaspl) | `:protocol-test` | Round-trip, bounds, DAG invariant, and error-path tests for `protocol.yaspl` |
 | [`tests/pack-stdlib-test.yaspl`](tests/pack-stdlib-test.yaspl) | `:pack-stdlib-test` | Manifest parsing, validation, tie-breaking toposort, and cycle-rejection tests |
+| [`tests/compiler-test.yaspl`](tests/compiler-test.yaspl) | `:compiler-test` | Unit tests for `module-summary`, `stdlib-loader`, and `compile-request->response` |
+| [`tests/compiler-wasm-test.mjs`](tests/compiler-wasm-test.mjs) | `:compiler-wasm-test` | End-to-end `node:wasi` integration test driving `compiler.wasm` + `stdlib.bin` via `web/protocol.js` |
 
 ---
 
 ## Building & Testing
 
 ```bash
-# Run unit tests for the framing protocol and stdlib packer
-bazel test //tools/live-runtime:protocol-test //tools/live-runtime:pack-stdlib-test
+# Run all live-runtime unit and WASI integration tests
+bazel test //tools/live-runtime/...
 
-# Build the precompiled wasm32_wasi stdlib bundle (stdlib.bin)
-bazel build //tools/live-runtime:stdlib-bundle
+# Run Wasm-compatible live-runtime unit tests under wasm32_wasi
+bazel test --platforms=//constraints/platforms:wasm32_wasi //tools/live-runtime/...
+
+# Build the precompiled wasm32_wasi stdlib bundle (stdlib.bin) and compiler.wasm
+bazel build //tools/live-runtime:stdlib-bundle //tools/live-runtime:compiler-wasm
 ```

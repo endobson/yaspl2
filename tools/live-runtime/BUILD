@@ -1,14 +1,20 @@
 load(
     "//libraries:yaspl.bzl",
+    "node_test",
     "yaspl_binary",
     "yaspl_library",
     "yaspl_test",
+    "yaspl_wasm_artifact",
 )
 load("//tools/live-runtime:rules.bzl", "yaspl_wasm_stdlib_bundle")
 
 package(
     default_visibility = ["//visibility:public"],
 )
+
+exports_files([
+    "web/protocol.js",
+])
 
 yaspl_library(
     name = "protocol",
@@ -85,6 +91,118 @@ yaspl_test(
     ],
 )
 
+yaspl_library(
+    name = "module-summary",
+    srcs = ["module-summary.yaspl"],
+    deps = [
+        "//libraries:intermediate-language",
+        "//libraries:module-name",
+        "//libraries:types",
+        "//libraries/data:bytes",
+        "//libraries/data:join-list",
+        "//libraries/data:list",
+        "//libraries/data:source-location",
+        "//libraries/yaspl/languages:source-language",
+    ],
+)
+
+yaspl_library(
+    name = "stdlib-loader",
+    srcs = ["stdlib-loader.yaspl"],
+    deps = [
+        ":protocol",
+        "//libraries:module-name",
+        "//libraries:module-signature",
+        "//libraries:module-signature-serialization",
+        "//libraries/data:bytes",
+        "//libraries/data:dict",
+        "//libraries/data:either",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:set",
+        "//libraries/data:source-location",
+        "//libraries/data:tuples",
+        "//libraries/formats:web-assembly-object",
+        "//libraries/yaspl/languages:source-language",
+    ],
+)
+
+yaspl_library(
+    name = "compiler_lib",
+    srcs = ["compiler.yaspl"],
+    deps = [
+        ":module-summary",
+        ":protocol",
+        ":stdlib-loader",
+        "//libraries:compiler_lib",
+        "//libraries:intermediate-expression-printer",
+        "//libraries:intermediate-language",
+        "//libraries:module-name",
+        "//libraries:prim-implementation",
+        "//libraries:prim-types",
+        "//libraries:types",
+        "//libraries/data:bytes",
+        "//libraries/data:either",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:tuples",
+        "//libraries/data:utf8",
+        "//libraries/formats:wasm-linker",
+        "//libraries/formats:web-assembly-object",
+        "//libraries/yaspl:intermediate-to-wasm",
+        "//libraries/yaspl:parser",
+        "//libraries/yaspl:wasm-main-stub",
+        "//libraries/yaspl:wasm-runtime",
+        "//libraries/yaspl/frontend:errors",
+        "//libraries/yaspl/languages:source-language",
+    ],
+)
+
+yaspl_binary(
+    name = "compiler",
+    srcs = ["compiler-main.yaspl"],
+    deps = [
+        ":compiler_lib",
+        ":protocol",
+        "//libraries:io",
+        "//libraries/data:either",
+    ],
+)
+
+yaspl_wasm_artifact(
+    name = "compiler-wasm",
+    binary = ":compiler",
+    out = "compiler.wasm",
+)
+
+yaspl_test(
+    name = "compiler-test",
+    size = "small",
+    srcs = ["tests/compiler-test.yaspl"],
+    deps = [
+        ":compiler_lib",
+        ":module-summary",
+        ":protocol",
+        ":stdlib-loader",
+        "//libraries:compiler_lib",
+        "//libraries:intermediate-language",
+        "//libraries:intermediate-to-module-signature",
+        "//libraries:module-signature-serialization",
+        "//libraries:yunit",
+        "//libraries/data:bytes",
+        "//libraries/data:either",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:tuples",
+        "//libraries/formats:web-assembly-object-writer",
+        "//libraries/yaspl:intermediate-to-wasm",
+        "//libraries/yaspl:parser",
+        "//libraries/yaspl/languages:source-language",
+    ],
+)
+
 # Curated set of Wasm-compatible standard library modules (excluding host-only
 # OS/networking drivers and compiler internals) precompiled into stdlib.bin.
 yaspl_wasm_stdlib_bundle(
@@ -134,6 +252,19 @@ yaspl_wasm_stdlib_bundle(
     ],
 )
 
+node_test(
+    name = "compiler-wasm-test",
+    size = "small",
+    data = [
+        ":compiler-wasm",
+        ":stdlib-bundle",
+        "web/protocol.js",
+    ],
+    script = "tests/compiler-wasm-test.mjs",
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    testonly = False,
+)
+
 test_suite(
     name = "package_tests",
     testonly = 0,
@@ -142,6 +273,7 @@ test_suite(
 filegroup(
     name = "package_binaries",
     srcs = [
+        ":compiler",
         ":pack-stdlib",
     ],
 )

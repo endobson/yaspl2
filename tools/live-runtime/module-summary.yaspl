@@ -1,0 +1,178 @@
+#:module (live-runtime module-summary)
+#:import {
+  (bytes)
+  (data source-location)
+  {(intermediate-language)
+    {#:types
+      [Exports i:Exports]
+      [PatternExport i:PatternExport]
+      [StaticExport i:StaticExport]
+      [TypeExport i:TypeExport]
+      [ValueExport i:ValueExport]
+    }
+    {#:values
+      [exports-patterns i:exports-patterns]
+      [exports-statics i:exports-statics]
+      [exports-types i:exports-types]
+      [exports-values i:exports-values]
+    }
+    {#:patterns
+      [pattern-export i:pattern-export]
+      [type-export i:type-export]
+      [value-export i:value-export]
+      [varargs-export i:varargs-export]
+    }
+  }
+  (join-list)
+  (list)
+  (module-name)
+  (prim)
+  (types)
+  {(yaspl languages source-language)
+    {#:types
+      Export
+      Exports
+      Import
+      Imports
+    }
+    {#:values
+      export-exported-name
+      identifier-name
+      import-exported-name
+      import-local-name
+    }
+    {#:patterns
+      exports
+      full-imports
+      partial-imports
+    }
+  }
+}
+(export
+  (#:values format-intermediate-exports format-source-exports format-source-imports))
+
+;; Human-readable summary formatters for YASPL source imports/exports and
+;; intermediate typed exports shown in the live-runtime Analysis panel.
+
+(types)
+
+(define (join-bytes-jl [parts : (List (JoinList Bytes))] [sep : Bytes]) : (JoinList Bytes)
+  (case parts
+    [(empty) (empty-jl)]
+    [(cons first rest) (join-bytes-jl* rest (single-jl sep) first)]))
+
+(define (join-bytes-jl*
+          [parts : (List (JoinList Bytes))]
+          [sep-jl : (JoinList Bytes)]
+          [acc : (JoinList Bytes)]) : (JoinList Bytes)
+  (case parts
+    [(empty) acc]
+    [(cons part rest)
+     (join-bytes-jl* rest sep-jl (append-jl acc (append-jl sep-jl part)))]))
+
+(define (format-import-items [items : (List Import)]) : (JoinList Bytes)
+  (join-bytes-jl
+    (map
+      (lambda ([imp : Import]) : (JoinList Bytes)
+        (let ([exp-name (identifier-name (import-exported-name imp))])
+          (let ([loc-name (identifier-name (import-local-name imp))])
+            (if (bytes=? exp-name loc-name)
+                (single-jl exp-name)
+                (varargs append-jl* (single-jl exp-name) (single-jl #" as ") (single-jl loc-name))))))
+      items)
+    #", "))
+
+(define (format-partial-clause [label : Bytes] [items : (List Import)]) : (JoinList Bytes)
+  (case items
+    [(empty) (empty-jl)]
+    [_
+     (varargs append-jl*
+       (single-jl #" ")
+       (single-jl label)
+       (single-jl #": [")
+       (format-import-items items)
+       (single-jl #"]"))]))
+
+;; Formats source-level `#:import` clauses as newline-separated lines.
+(define (format-source-imports [imps : (List Imports)]) : Bytes
+  (bytes-append
+    (jl->list
+      (join-bytes-jl
+        (map
+          (lambda ([imp : Imports]) : (JoinList Bytes)
+            (case imp
+              [(full-imports (source-span-annotated m _))
+               (single-jl (mod-name->bytes m))]
+              [(partial-imports (source-span-annotated m _) types values patterns statics)
+               (varargs append-jl*
+                 (single-jl (mod-name->bytes m))
+                 (format-partial-clause #"types" types)
+                 (format-partial-clause #"values" values)
+                 (format-partial-clause #"patterns" patterns)
+                 (format-partial-clause #"statics" statics))]))
+          imps)
+        #"\n"))))
+
+(define (format-s-export-group [kind : Bytes] [items : (List Export)]) : (List (JoinList Bytes))
+  (map
+    (lambda ([e : Export]) : (JoinList Bytes)
+      (varargs append-jl*
+        (single-jl kind)
+        (single-jl #" ")
+        (single-jl (identifier-name (export-exported-name e)))))
+    items))
+
+;; Formats source-level `(export ...)` declarations before typechecking.
+(define (format-source-exports [exps : Exports]) : Bytes
+  (match-define (exports types values patterns statics) exps)
+  (bytes-append
+    (jl->list
+      (join-bytes-jl
+        (append*
+          (varargs list
+            (format-s-export-group #"type" types)
+            (format-s-export-group #"value" values)
+            (format-s-export-group #"pattern" patterns)
+            (format-s-export-group #"static" statics)))
+        #"\n"))))
+
+;; Formats resolved intermediate-language exports with inferred types.
+(define (format-intermediate-exports [exps : i:Exports]) : Bytes
+  (bytes-append
+    (jl->list
+      (join-bytes-jl
+        (append*
+          (varargs list
+            (map
+              (lambda ([e : i:TypeExport]) : (JoinList Bytes)
+                (case e
+                  [(i:type-export name ty)
+                   (varargs append-jl*
+                     (single-jl #"type ")
+                     (single-jl name)
+                     (single-jl #" : ")
+                     (single-jl (print-type ty)))]))
+              (i:exports-types exps))
+            (map
+              (lambda ([e : i:ValueExport]) : (JoinList Bytes)
+                (case e
+                  [(i:value-export name _ ty)
+                   (varargs append-jl*
+                     (single-jl #"value ")
+                     (single-jl name)
+                     (single-jl #" : ")
+                     (single-jl (print-type ty)))]))
+              (i:exports-values exps))
+            (map
+              (lambda ([e : i:PatternExport]) : (JoinList Bytes)
+                (case e
+                  [(i:pattern-export name _)
+                   (varargs append-jl* (single-jl #"pattern ") (single-jl name))]))
+              (i:exports-patterns exps))
+            (map
+              (lambda ([e : i:StaticExport]) : (JoinList Bytes)
+                (case e
+                  [(i:varargs-export name _ _ _ _ _)
+                   (varargs append-jl* (single-jl #"static ") (single-jl name))]))
+              (i:exports-statics exps))))
+        #"\n"))))
