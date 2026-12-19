@@ -27,7 +27,7 @@ yaspl_bootstrap_binary(
         "//libraries/data:either",
         "//libraries/data:list",
         "//libraries/data:maybe",
-        "//libraries/formats:web-assembly-object",
+        "//libraries/formats:web-assembly-object-writer",
     ],
 )
 
@@ -38,6 +38,7 @@ yaspl_bootstrap_library(
         ":core-parser",
         ":lexer",
         ":lr-parser",
+        ":source-to-lifted",
         ":source-to-register",
         "//libraries:io",
         "//libraries:module-signature",
@@ -155,7 +156,7 @@ yaspl_test(
         ":lexer",
         ":lr-parser",
         ":sized-types",
-        ":source-to-register",
+        ":source-to-lifted",
         ":struct-info",
         "//libraries:io",
         "//libraries:module-name",
@@ -176,11 +177,12 @@ yaspl_test(
         "//libraries/data:numbers",
         "//libraries/data:source-location",
         "//libraries/data:tuples",
+        "//libraries/formats:wasm-linker",
         "//libraries/formats:web-assembly",
         "//libraries/formats:web-assembly-object",
+        "//libraries/formats:web-assembly-object-writer",
         "//libraries/yaspl:math-operations",
         "//libraries/yaspl:var",
-        "//libraries/yaspl:wasm-linker",
     ],
 )
 
@@ -246,19 +248,31 @@ yaspl_bootstrap_library(
 )
 
 yaspl_bootstrap_library(
-    name = "source-to-register",
-    srcs = ["source-to-register.yaspl"],
+    name = "source-to-lifted",
+    srcs = ["source-to-lifted.yaspl"],
     deps = [
         "//libraries:module-signature",
         "//libraries/core-language/conversions:lift-values",
-        "//libraries/core-language/conversions:lifted-to-module-signature",
-        "//libraries/core-language/conversions:lower-to-register",
         "//libraries/core-language/conversions:process-structs",
         "//libraries/core-language/conversions:resolve-imports",
         "//libraries/core-language/conversions:resolve-types",
         "//libraries/core-language/conversions:resolve-vars",
         "//libraries/core-language/conversions:type-check",
         "//libraries/core-language/languages:lifted-values-language",
+        "//libraries/core-language/languages:source-language",
+        "//libraries/data:either",
+        "//libraries/data:list",
+    ],
+)
+
+yaspl_bootstrap_library(
+    name = "source-to-register",
+    srcs = ["source-to-register.yaspl"],
+    deps = [
+        ":source-to-lifted",
+        "//libraries:module-signature",
+        "//libraries/core-language/conversions:lifted-to-module-signature",
+        "//libraries/core-language/conversions:lower-to-register",
         "//libraries/core-language/languages:source-language",
         "//libraries/data:either",
         "//libraries/data:list",

@@ -1,0 +1,166 @@
+#:module (yaspl wasm-codegen)
+#:import {
+  (bytes)
+  (data lifted-primitives)
+  (dict)
+  (formats web-assembly)
+  (formats web-assembly-object)
+  (join-list)
+  (list)
+  (maybe)
+  (prim)
+  (tuples)
+  (yaspl math-operations)
+}
+(export
+  (#:types EmitState FuncRef TypeTable)
+  (#:values
+    alloc-local
+    build-bytes-constant-segment
+    build-closure-constant-segment
+    comparison-bin-op->wasm-inst
+    emit-i64-locals
+    emit-inst
+    emit-insts
+    emit-jl
+    emit-state
+    emit-state-insts
+    emit-state-next-local
+    empty-emit-state
+    empty-type-table
+    func-ref
+    func-ref-func-idx
+    func-ref-sym-idx
+    intern-type
+    logical-bin-op->wasm-inst
+    numeric-bin-op->wasm-inst
+    type-table
+    type-table->list
+    type-table-lookup)
+  (#:patterns emit-state func-ref type-table))
+
+;; Shared WebAssembly object and instruction builder utilities used across
+;; `intermediate-to-wasm`, `lower-to-wasm`, and `prim-to-wasm`.
+(types
+  ;; Instruction emitter and monotonic `i64` local allocator for a function body.
+  (define-type EmitState
+    (emit-state
+      [next-local : Int]
+      [insts : (JoinList Instruction)]))
+
+  ;; Object-local function index and symbol table index for an imported/defined function.
+  (define-type FuncRef
+    (func-ref [func-idx : Int] [sym-idx : Int]))
+
+  ;; Deduplicated Wasm Type section builder keyed by `type-cmp`.
+  ;; Invariant: `(length rev-types) == next-idx`, and `rev-types` stores
+  ;; distinct types in reverse index order.
+  (define-type TypeTable
+    (type-table
+      [indices : (Dict Type LiftedInt)]
+      [rev-types : (List Type)]
+      [next-idx : Int])))
+
+;; Instruction emission & local allocation
+
+(define (empty-emit-state [first-local : Int]) : EmitState
+  (emit-state first-local (ann (JoinList Instruction) (empty-jl))))
+
+(define (emit-inst [st : EmitState] [inst : Instruction]) : EmitState
+  (match-define (emit-state nl insts) st)
+  (emit-state nl (snoc-jl insts inst)))
+
+(define (emit-insts [st : EmitState] [more : (List Instruction)]) : EmitState
+  (match-define (emit-state nl insts) st)
+  (emit-state nl (append-jl insts (list->jl more))))
+
+(define (emit-jl [st : EmitState] [more : (JoinList Instruction)]) : EmitState
+  (match-define (emit-state nl insts) st)
+  (emit-state nl (append-jl insts more)))
+
+(define (alloc-local [st : EmitState]) : (Tuple2 LiftedInt EmitState)
+  (match-define (emit-state nl insts) st)
+  (tuple2 (lifted-int nl) (emit-state (+ nl 1) insts)))
+
+(define (emit-i64-locals [first-local : Int] [final-next-local : Int]) : (List ValueType)
+  (build-list (- final-next-local first-local) (lambda ([_ : Int]) : ValueType (i64))))
+
+;; Type section deduplication
+
+(define (empty-type-table) : TypeTable
+  (type-table (make-dict type-cmp) (empty) 0))
+
+(define (intern-type [tt : TypeTable] [t : Type]) : (Tuple2 LiftedInt TypeTable)
+  (match-define (type-table indices rev-types next-idx) tt)
+  (case (dict-ref indices t)
+    [(just idx) (tuple2 idx tt)]
+    [(nothing)
+     (tuple2
+       (lifted-int next-idx)
+       (type-table
+         (dict-set indices t (lifted-int next-idx))
+         (cons t rev-types)
+         (+ next-idx 1)))]))
+
+(define (type-table-lookup [tt : TypeTable] [t : Type]) : (Maybe LiftedInt)
+  (dict-ref (type-table-indices tt) t))
+
+(define (type-table->list [tt : TypeTable]) : (List Type)
+  (reverse (type-table-rev-types tt)))
+
+;; Shared scalar operation lowering
+
+(define (numeric-bin-op->wasm-inst [op : NumericBinOp] [unsigned? : Boolean]) : Instruction
+  (case op
+    [(add-op) (add-i64-inst)]
+    [(sub-op) (sub-i64-inst)]
+    [(mult-op) (mul-i64-inst)]
+    [(quotient-op) (if unsigned? (div-u-i64-inst) (div-s-i64-inst))]
+    [(remainder-op) (if unsigned? (rem-u-i64-inst) (rem-s-i64-inst))]
+    [(bitwise-and-op) (and-i64-inst)]
+    [(bitwise-ior-op) (or-i64-inst)]
+    [(logical-shift-left-op) (shl-i64-inst)]
+    [(logical-shift-right-op) (shr-u-i64-inst)]))
+
+(define (comparison-bin-op->wasm-inst [op : ComparisonBinOp] [unsigned? : Boolean]) : Instruction
+  (case op
+    [(equal-op) (eq-i64-inst)]
+    [(not-equal-op) (ne-i64-inst)]
+    [(less-than-op) (if unsigned? (lt-u-i64-inst) (lt-s-i64-inst))]
+    [(less-than-or-equal-op) (if unsigned? (le-u-i64-inst) (le-s-i64-inst))]
+    [(greater-than-op) (if unsigned? (gt-u-i64-inst) (gt-s-i64-inst))]
+    [(greater-than-or-equal-op) (if unsigned? (ge-u-i64-inst) (ge-s-i64-inst))]))
+
+(define (logical-bin-op->wasm-inst [op : LogicalBinOp]) : Instruction
+  (case op
+    [(and-op) (and-i64-inst)]
+    [(ior-op) (or-i64-inst)]))
+
+;; Shared `.rodata.*` constant data segment builders
+
+(define (build-bytes-constant-segment
+          [mangled : Bytes]
+          [val : Bytes]
+          [bytes-desc-sym : Int]) : WasmObjectDataSegment
+  (match-define data
+    (bytes-append
+      (varargs list (make-bytes 8) (bytes/s64-le (bytes-length val)) val)))
+  (wasm-object-data-segment
+    (bytes-append (varargs list #".rodata." mangled))
+    3
+    0
+    data
+    (varargs list (wasm-relocation (r-wasm-memory-addr-i64) 0 bytes-desc-sym 0))))
+
+(define (build-closure-constant-segment
+          [mangled : Bytes]
+          [triv-desc-sym : Int]
+          [fn-sym : Int]) : WasmObjectDataSegment
+  (wasm-object-data-segment
+    (bytes-append (varargs list #".rodata." mangled))
+    3
+    0
+    (make-bytes 16)
+    (varargs list
+      (wasm-relocation (r-wasm-memory-addr-i64) 0 triv-desc-sym 0)
+      (wasm-relocation (r-wasm-table-index-i64) 8 fn-sym 0))))

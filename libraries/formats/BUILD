@@ -163,8 +163,135 @@ yaspl_library(
 )
 
 yaspl_bootstrap_library(
+    name = "wasm-linker",
+    srcs = ["wasm-linker.yaspl"],
+    deps = [
+        ":wasm-linker-emit",
+        ":wasm-linker-gc",
+        ":wasm-linker-index",
+        ":wasm-linker-types",
+        ":web-assembly-object",
+        "//libraries/data:either",
+        "//libraries/data:index-tree",
+        "//libraries/data:list",
+    ],
+)
+
+yaspl_bootstrap_library(
+    name = "wasm-linker-emit",
+    srcs = ["wasm-linker-emit.yaspl"],
+    deps = [
+        ":wasm-linker-types",
+        ":web-assembly",
+        ":web-assembly-object",
+        "//libraries/data:bytes",
+        "//libraries/data:dict",
+        "//libraries/data:either",
+        "//libraries/data:index-tree",
+        "//libraries/data:join-list",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:numbers",
+        "//libraries/data:tuples",
+    ],
+)
+
+yaspl_bootstrap_library(
+    name = "wasm-linker-gc",
+    srcs = ["wasm-linker-gc.yaspl"],
+    deps = [
+        ":wasm-linker-types",
+        ":web-assembly",
+        ":web-assembly-object",
+        "//libraries/data:bytes",
+        "//libraries/data:dict",
+        "//libraries/data:either",
+        "//libraries/data:index-tree",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:tuples",
+    ],
+)
+
+yaspl_bootstrap_library(
+    name = "wasm-linker-index",
+    srcs = ["wasm-linker-index.yaspl"],
+    deps = [
+        ":wasm-linker-types",
+        ":web-assembly",
+        ":web-assembly-object",
+        "//libraries/data:bytes",
+        "//libraries/data:dict",
+        "//libraries/data:either",
+        "//libraries/data:index-tree",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:numbers",
+        "//libraries/data:set",
+    ],
+)
+
+yaspl_test(
+    name = "wasm-linker-test",
+    size = "small",
+    srcs = ["wasm-linker-test.yaspl"],
+    deps = [
+        ":wasm-linker",
+        ":web-assembly",
+        ":web-assembly-object",
+        ":web-assembly-object-writer",
+        "//libraries:yunit",
+        "//libraries/data:bytes",
+        "//libraries/data:either",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:tuples",
+    ],
+)
+
+yaspl_bootstrap_library(
+    name = "wasm-linker-types",
+    srcs = ["wasm-linker-types.yaspl"],
+    deps = [
+        ":web-assembly",
+        ":web-assembly-object",
+        "//libraries/data:bytes",
+        "//libraries/data:dict",
+        "//libraries/data:either",
+        "//libraries/data:index-tree",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:numbers",
+        "//libraries/data:ordering",
+        "//libraries/data:set",
+        "//libraries/data:tuples",
+    ],
+)
+
+yaspl_bootstrap_library(
     name = "web-assembly",
     srcs = ["web-assembly.yaspl"],
+    deps = [
+        ":web-assembly-leb128",
+        "//libraries/data:bytes",
+        "//libraries/data:either",
+        "//libraries/data:join-list",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:numbers",
+        "//libraries/data:ordering",
+        "//libraries/data:tuples",
+    ],
+)
+
+yaspl_bootstrap_library(
+    name = "web-assembly-leb128",
+    srcs = ["web-assembly-leb128.yaspl"],
     deps = [
         "//libraries/data:bytes",
         "//libraries/data:either",
@@ -172,6 +299,7 @@ yaspl_bootstrap_library(
         "//libraries/data:lifted-primitives",
         "//libraries/data:list",
         "//libraries/data:maybe",
+        "//libraries/data:numbers",
         "//libraries/data:tuples",
     ],
 )
@@ -181,14 +309,14 @@ yaspl_bootstrap_library(
     srcs = ["web-assembly-object.yaspl"],
     deps = [
         ":web-assembly",
+        ":web-assembly-leb128",
         "//libraries/data:bytes",
-        "//libraries/data:dict",
         "//libraries/data:either",
+        "//libraries/data:index-tree",
         "//libraries/data:join-list",
         "//libraries/data:lifted-primitives",
         "//libraries/data:list",
         "//libraries/data:maybe",
-        "//libraries/data:numbers",
         "//libraries/data:tuples",
     ],
 )
@@ -200,12 +328,31 @@ yaspl_test(
     deps = [
         ":web-assembly",
         ":web-assembly-object",
+        ":web-assembly-object-writer",
         "//libraries:yunit",
         "//libraries/data:bytes",
         "//libraries/data:either",
         "//libraries/data:join-list",
         "//libraries/data:list",
         "//libraries/data:maybe",
+        "//libraries/data:tuples",
+    ],
+)
+
+yaspl_bootstrap_library(
+    name = "web-assembly-object-writer",
+    srcs = ["web-assembly-object-writer.yaspl"],
+    deps = [
+        ":web-assembly",
+        ":web-assembly-object",
+        "//libraries/data:bytes",
+        "//libraries/data:either",
+        "//libraries/data:index-tree",
+        "//libraries/data:join-list",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:numbers",
         "//libraries/data:tuples",
     ],
 )
@@ -223,6 +370,7 @@ yaspl_test(
         "//libraries/data:lifted-primitives",
         "//libraries/data:list",
         "//libraries/data:maybe",
+        "//libraries/data:ordering",
         "//libraries/data:tuples",
     ],
 )

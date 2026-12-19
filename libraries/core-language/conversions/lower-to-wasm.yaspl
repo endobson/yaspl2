@@ -72,6 +72,8 @@
   (yaspl mangle-names)
   (yaspl math-operations)
   (yaspl var)
+  (yaspl wasm-abi)
+  (yaspl wasm-codegen)
 }
 (export
   (#:types)
@@ -80,12 +82,13 @@
 
 ;; Direct lowering from `core-language` `lifted-values-language` modules to
 ;; relocatable WebAssembly `.o` (`WasmObject`) files compatible with
-;; `(yaspl wasm-linker)`.
+;; `(formats wasm-linker)`.
 ;;
 ;; Lowers structured `if`/`while`/`return` statements directly to WebAssembly
 ;; structured control flow without going through `register-language`:
 ;;   - Function ABI matches YASPL's closure calling convention:
-;;     `(param i64 x N, param i64 clos_ptr) -> (result i64)` at type index `N`.
+;;     `(param i64 x N, param i64 clos_ptr) -> (result i64)`, with deduplicated
+;;     closure types tracked in `TypeTable`.
 ;;   - Constants lower to aligned linear-memory data segments:
 ;;       * `closure-constant`: 16-byte `#".rodata.*"` (`p2align = 3`) with
 ;;         `r-wasm-memory-addr-i64` at `+0` (`yprim_trivial_closure_variant_descriptor`)
@@ -113,24 +116,26 @@
       [rev-syms : (List WasmSymbol)]))
 
   ;; State threaded through Phase 2 while collecting deduplicated undefined data
-  ;; symbols and tracking the maximum call/parameter arity across the module.
-  ;; Invariant: `max-arity == -1` iff the module has no defined functions and no
-  ;; `call-expr`s; otherwise types `0 .. max-arity` are emitted.
+  ;; symbols and interning referenced closure function types.
   (define-type ScanState
     (scan-state
-      [max-arity : Int]
+      [types : TypeTable]
       [func-syms : (Dict Bytes LiftedInt)]
       [data-syms : (Dict Bytes LiftedInt)]
       [next-sym-idx : Int]
       [rev-syms : (List WasmSymbol)]))
 
-  ;; State threaded through Phase 3 while emitting instructions for a single
-  ;; function body. `next-local` increases monotonically across sibling `if`
-  ;; branches and `while` bodies so every allocated local is declared.
-  (define-type EmitState
-    (emit-state
-      [next-local : Int]
-      [insts : (JoinList Instruction)])))
+  ;; Read-only Phase 3 environment passed into function lowering.
+  (define-type LowerEnv
+    (lower-env
+      [data-syms : (Dict Bytes LiftedInt)]
+      [types : TypeTable]))
+
+  ;; Read-only Phase 3 environment passed into constant segment lowering.
+  (define-type ConstSegEnv
+    (const-seg-env
+      [data-syms : (Dict Bytes LiftedInt)]
+      [func-syms : (Dict Bytes LiftedInt)])))
 
 ;; Lower a `core-language` `lifted-values-language` module into a relocatable
 ;; WebAssembly object file ready for `serialize-wasm-object` and `wasm-linker`.
@@ -152,30 +157,28 @@
        [(left err) (left err)]
        [(right (def-sym-state func-syms data-syms1 next-sym1 rev-syms1))
         ;; Phase 2: Pre-scan all constants and functions to intern every referenced
-        ;; external/descriptor data symbol once and find the maximum function/call arity.
-        (match-define scan0 (scan-state (- 0 1) func-syms data-syms1 next-sym1 rev-syms1))
+        ;; external/descriptor data symbol and closure function type once.
+        (match-define scan0 (scan-state (empty-type-table) func-syms data-syms1 next-sym1 rev-syms1))
         (case (scan-constants constants scan0)
           [(left err) (left err)]
           [(right scan1)
            (case (scan-functions functions scan1)
              [(left err) (left err)]
-             [(right (scan-state max-arity _func-syms data-syms _next-sym rev-syms))
+             [(right (scan-state types _func-syms data-syms _next-sym rev-syms))
               ;; Phase 3: Emit types, env imports, compiled function bodies, data segments,
               ;; and final symbol table.
-              (match-define types (build-types-for-max-arity max-arity))
-              (match-define imports : (List Import)
-                (varargs list
-                  (import #"env" #"__linear_memory" (memory-import (limits-min 0)))
-                  (import #"env" #"__indirect_function_table" (table-import (funcref-reftype) (limits-min 0)))))
-              (case (lower-functions functions data-syms)
+              (match-define wasm-types (type-table->list types))
+              (match-define imports (wasm-env-memory-and-table-imports))
+              (case (map/failure/env lower-function functions (lower-env data-syms types))
                 [(left err) (left err)]
                 [(right obj-funcs)
-                 (case (build-constant-segments constants data-syms func-syms)
+                 (case (map/failure/env
+                         build-constant-segment constants (const-seg-env data-syms func-syms))
                    [(left err) (left err)]
                    [(right obj-segs)
                     (right
                       (wasm-object
-                        types
+                        wasm-types
                         imports
                         obj-funcs
                         (ann (List Global) (empty))
@@ -247,17 +250,16 @@
                rev-syms))))]))
 
 ;; ---------------------------------------------------------------------------
-;; Phase 2: Undefined data symbol interning & max-arity pre-scan
+;; Phase 2: Undefined data symbol & closure type interning
 ;; ---------------------------------------------------------------------------
 
-(define (bump-arity [arity : Int] [st : ScanState]) : ScanState
-  (match-define (scan-state max-a fsyms dsyms next-sym rev-syms) st)
-  (if (> arity max-a)
-      (scan-state arity fsyms dsyms next-sym rev-syms)
-      st))
+(define (intern-arity-type [arity : Int] [st : ScanState]) : ScanState
+  (match-define (scan-state types fsyms dsyms next-sym rev-syms) st)
+  (match-define (tuple2 _ types1) (intern-type types (yaspl-closure-function-type arity)))
+  (scan-state types1 fsyms dsyms next-sym rev-syms))
 
 (define (intern-data-sym [raw-name : Bytes] [st : ScanState]) : (Either Bytes ScanState)
-  (match-define (scan-state max-a fsyms dsyms next-sym rev-syms) st)
+  (match-define (scan-state types fsyms dsyms next-sym rev-syms) st)
   (cond
     [(dict-has-key? fsyms raw-name)
      (left
@@ -268,7 +270,7 @@
     [else
      (right
        (scan-state
-         max-a
+         types
          fsyms
          (dict-set dsyms raw-name (lifted-int next-sym))
          (+ next-sym 1)
@@ -296,7 +298,7 @@
     [(empty) (right st)]
     [(cons f rest)
      (match-define (function-definition _ params stmts) f)
-     (case (scan-statements stmts (bump-arity (length params) st))
+     (case (scan-statements stmts (intern-arity-type (length params) st))
        [(left err) (left err)]
        [(right st1) (scan-functions rest st1)])]))
 
@@ -357,7 +359,7 @@
        [(right st1) (scan-expr r st1)])]
     [(cast-expr _ e) (scan-expr e st)]
     [(call-expr f args)
-     (case (scan-expr f (bump-arity (length args) st))
+     (case (scan-expr f (intern-arity-type (length args) st))
        [(left err) (left err)]
        [(right st1) (scan-exprs args st1)])]))
 
@@ -365,14 +367,10 @@
 ;; Phase 3: Types, constants, and function body lowering
 ;; ---------------------------------------------------------------------------
 
-(define (build-types-for-max-arity [max-arity : Int]) : (List Type)
-  (if (< max-arity 0)
-      (empty)
-      (build-list (+ max-arity 1)
-        (lambda ([k : Int]) : Type
-          (function-type
-            (build-list (+ k 1) (lambda ([_ : Int]) : ValueType (i64)))
-            (varargs list (i64)))))))
+(define (lookup-closure-type-idx [types : TypeTable] [arity : Int]) : (Either Bytes LiftedInt)
+  (case (type-table-lookup types (yaspl-closure-function-type arity))
+    [(just idx) (right idx)]
+    [(nothing) (left #"Internal error: uninterned closure arity type")]))
 
 (define (lookup-sym [syms : (Dict Bytes LiftedInt)] [kind : Bytes] [name : Bytes])
   : (Either Bytes LiftedInt)
@@ -388,24 +386,10 @@
     [(nothing)
      (left (bytes-append (varargs list #"Unbound local variable: " (var->bytes v))))]))
 
-(define (build-constant-segments
-          [consts : (List ConstantDefinition)]
-          [data-syms : (Dict Bytes LiftedInt)]
-          [func-syms : (Dict Bytes LiftedInt)]) : (Either Bytes (List WasmObjectDataSegment))
-  (case consts
-    [(empty) (right (empty))]
-    [(cons c rest)
-     (case (build-constant-segment c data-syms func-syms)
-       [(left err) (left err)]
-       [(right seg)
-        (case (build-constant-segments rest data-syms func-syms)
-          [(left err) (left err)]
-          [(right segs) (right (cons seg segs))])])]))
-
 (define (build-constant-segment
           [c : ConstantDefinition]
-          [data-syms : (Dict Bytes LiftedInt)]
-          [func-syms : (Dict Bytes LiftedInt)]) : (Either Bytes WasmObjectDataSegment)
+          [env : ConstSegEnv]) : (Either Bytes WasmObjectDataSegment)
+  (match-define (const-seg-env data-syms func-syms) env)
   (case c
     [(closure-constant name fn-name)
      (match-define mangled (mangle-top-level-name name))
@@ -415,30 +399,13 @@
         (case (lookup-sym func-syms #"function symbol" (mangle-top-level-name fn-name))
           [(left err) (left err)]
           [(right (lifted-int fn-sym))
-           (right
-             (wasm-object-data-segment
-               (bytes-append (varargs list #".rodata." mangled))
-               3
-               0
-               (make-bytes 16)
-               (varargs list
-                 (wasm-relocation (r-wasm-memory-addr-i64) 0 desc-sym 0)
-                 (wasm-relocation (r-wasm-table-index-i64) 8 fn-sym 0))))])])]
+           (right (build-closure-constant-segment mangled desc-sym fn-sym))])])]
     [(bytes-constant name val)
      (match-define mangled (mangle-top-level-name name))
      (case (lookup-sym data-syms #"data symbol" (bytes-variant-descriptor-symbol))
        [(left err) (left err)]
        [(right (lifted-int desc-sym))
-        (match-define data
-          (bytes-append
-            (varargs list (make-bytes 8) (bytes/i64-le (bytes-length val)) val)))
-        (right
-          (wasm-object-data-segment
-            (bytes-append (varargs list #".rodata." mangled))
-            3
-            0
-            data
-            (varargs list (wasm-relocation (r-wasm-memory-addr-i64) 0 desc-sym 0))))])]
+        (right (build-bytes-constant-segment mangled val desc-sym))])]
     [(mutable-data-constant name alignment size)
      (cond
        [(or (< alignment 0) (> alignment 30))
@@ -463,18 +430,6 @@
     [(empty) acc]
     [(cons p rest)
      (bind-params rest (+ idx 1) (dict-set acc (parameter-name p) (lifted-int idx)))]))
-
-(define (emit-inst [st : EmitState] [inst : Instruction]) : EmitState
-  (match-define (emit-state nl insts) st)
-  (emit-state nl (snoc-jl insts inst)))
-
-(define (emit-insts [st : EmitState] [is : (List Instruction)]) : EmitState
-  (match-define (emit-state nl insts) st)
-  (emit-state nl (append-jl insts (list->jl is))))
-
-(define (fresh-local [st : EmitState]) : (Tuple2 LiftedInt EmitState)
-  (match-define (emit-state nl insts) st)
-  (tuple2 (lifted-int nl) (emit-state (+ nl 1) insts)))
 
 ;; Select the packed-safe (`align = 0, offset = 0`) Wasm load instruction for a
 ;; `deref-expr` element type, preserving YASPL's signed/unsigned `i64` invariants.
@@ -501,74 +456,63 @@
     [(just (type-size32)) (right (store32-i64-inst 0 0))]
     [(just (type-size64)) (right (store-i64-inst 0 0))]))
 
-(define (lower-functions
-          [funcs : (List FunctionDefinition)]
-          [data-syms : (Dict Bytes LiftedInt)]) : (Either Bytes (List WasmObjectFunction))
-  (case funcs
-    [(empty) (right (empty))]
-    [(cons f rest)
-     (case (lower-function f data-syms)
-       [(left err) (left err)]
-       [(right obj-f)
-        (case (lower-functions rest data-syms)
-          [(left err) (left err)]
-          [(right obj-fs) (right (cons obj-f obj-fs))])])]))
-
 (define (lower-function
           [f : FunctionDefinition]
-          [data-syms : (Dict Bytes LiftedInt)]) : (Either Bytes WasmObjectFunction)
+          [env : LowerEnv]) : (Either Bytes WasmObjectFunction)
   (match-define (function-definition _ params stmts) f)
   (match-define arity (length params))
-  (match-define var-map0
-    (bind-params params 0 (ann (Dict Var LiftedInt) (make-dict var-cmp))))
-  ;; Locals 0 .. arity-1 are user parameters; local `arity` is the trailing
-  ;; closure pointer parameter; declared function locals start at `arity + 1`.
-  (match-define first-local (+ arity 1))
-  (match-define init-st (emit-state first-local (ann (JoinList Instruction) (empty-jl))))
-  (case (lower-statements stmts var-map0 data-syms init-st)
+  (case (lookup-closure-type-idx (lower-env-types env) arity)
     [(left err) (left err)]
-    [(right (tuple2 _final-vars st1))
-     ;; Append `unreachable` to match x86-64's fallthrough `halt` and satisfy Wasm
-     ;; `(result i64)` stack validation on functions with non-returning paths.
-     (match-define (emit-state final-next-local insts-jl) (emit-inst st1 (unreachable-inst)))
-     (match-define num-locals (- final-next-local first-local))
-     (match-define local-types (build-list num-locals (lambda ([_ : Int]) : ValueType (i64))))
-     (match-define (tuple2 body relocs)
-       (encode-function-body/relocs local-types (jl->list insts-jl)))
-     (right (wasm-object-function arity body relocs))]))
+    [(right (lifted-int type-idx))
+     (match-define var-map0
+       (bind-params params 0 (ann (Dict Var LiftedInt) (make-dict var-cmp))))
+     ;; Locals 0 .. arity-1 are user parameters; local `arity` is the trailing
+     ;; closure pointer parameter; declared function locals start at `arity + 1`.
+     (match-define first-local (+ arity 1))
+     (match-define init-st (empty-emit-state first-local))
+     (case (lower-statements stmts var-map0 env init-st)
+       [(left err) (left err)]
+       [(right (tuple2 _final-vars st1))
+        ;; Append `unreachable` to match x86-64's fallthrough `halt` and satisfy Wasm
+        ;; `(result i64)` stack validation on functions with non-returning paths.
+        (match-define (emit-state final-next-local insts-jl) (emit-inst st1 (unreachable-inst)))
+        (match-define local-types (emit-i64-locals first-local final-next-local))
+        (match-define (tuple2 body relocs)
+          (encode-function-body/relocs local-types (jl->list insts-jl)))
+        (right (wasm-object-function type-idx body relocs))])]))
 
 (define (lower-statements
           [stmts : (List Statement)]
           [var-map : (Dict Var LiftedInt)]
-          [data-syms : (Dict Bytes LiftedInt)]
+          [env : LowerEnv]
           [st : EmitState]) : (Either Bytes (Tuple2 (Dict Var LiftedInt) EmitState))
   (case stmts
     [(empty) (right (tuple2 var-map st))]
     [(cons s rest)
-     (case (lower-statement s var-map data-syms st)
+     (case (lower-statement s var-map env st)
        [(left err) (left err)]
        [(right (tuple2 var-map1 st1))
-        (lower-statements rest var-map1 data-syms st1)])]))
+        (lower-statements rest var-map1 env st1)])]))
 
 (define (lower-statement
           [stmt : Statement]
           [var-map : (Dict Var LiftedInt)]
-          [data-syms : (Dict Bytes LiftedInt)]
+          [env : LowerEnv]
           [st : EmitState]) : (Either Bytes (Tuple2 (Dict Var LiftedInt) EmitState))
   (case stmt
     [(return-statement e)
-     (case (lower-expr e var-map data-syms st)
+     (case (lower-expr e var-map env st)
        [(left err) (left err)]
        [(right st1) (right (tuple2 var-map (emit-inst st1 (return-inst))))])]
     [(define-local-variable-statement v _ty e)
      ;; Evaluate initializer in pre-binding `var-map`, then allocate a fresh local.
-     (case (lower-expr e var-map data-syms st)
+     (case (lower-expr e var-map env st)
        [(left err) (left err)]
        [(right st1)
-        (match-define (tuple2 (lifted-int loc) st2) (fresh-local st1))
+        (match-define (tuple2 (lifted-int loc) st2) (alloc-local st1))
         (right (tuple2 (dict-set var-map v (lifted-int loc)) (emit-inst st2 (local-set-inst loc))))])]
     [(assignment-statement v e)
-     (case (lower-expr e var-map data-syms st)
+     (case (lower-expr e var-map env st)
        [(left err) (left err)]
        [(right st1)
         (case (lookup-var-local var-map v)
@@ -576,11 +520,11 @@
           [(right (lifted-int loc))
            (right (tuple2 var-map (emit-inst st1 (local-set-inst loc))))])])]
     [(pointer-assignment-statement p ty e)
-     (case (lower-expr p var-map data-syms st)
+     (case (lower-expr p var-map env st)
        [(left err) (left err)]
        [(right st1)
         (match-define st2 (emit-inst st1 (wrap-i64-i32-inst)))
-        (case (lower-expr e var-map data-syms st2)
+        (case (lower-expr e var-map env st2)
           [(left err) (left err)]
           [(right st3)
            (case (type->store-inst ty)
@@ -588,19 +532,17 @@
              [(right store-i)
               (right (tuple2 var-map (emit-inst st3 store-i)))])])])]
     [(effect-statement e)
-     (case (lower-expr e var-map data-syms st)
+     (case (lower-expr e var-map env st)
        [(left err) (left err)]
        [(right st1) (right (tuple2 var-map (emit-inst st1 (drop-inst))))])]
     [(while-statement cond body)
      (match-define (emit-state nl0 saved-insts) st)
-     (match-define cond-st0 (emit-state nl0 (ann (JoinList Instruction) (empty-jl))))
-     (case (lower-expr cond var-map data-syms cond-st0)
+     (case (lower-expr cond var-map env (empty-emit-state nl0))
        [(left err) (left err)]
        [(right cond-st1)
         (match-define (emit-state nl1 cond-jl)
           (emit-insts cond-st1 (varargs list (eqz-i64-inst) (br-if-inst 1))))
-        (match-define body-st0 (emit-state nl1 (ann (JoinList Instruction) (empty-jl))))
-        (case (lower-statements body var-map data-syms body-st0)
+        (case (lower-statements body var-map env (empty-emit-state nl1))
           [(left err) (left err)]
           [(right (tuple2 _body-vars body-st1))
            (match-define (emit-state nl2 body-jl) (emit-inst body-st1 (br-inst 0)))
@@ -609,15 +551,15 @@
              (block-inst (empty-block-type) (varargs list (loop-inst (empty-block-type) loop-body))))
            (right (tuple2 var-map (emit-state nl2 (snoc-jl saved-insts while-inst))))])])]
     [(if-statement c t f)
-     (case (lower-expr c var-map data-syms st)
+     (case (lower-expr c var-map env st)
        [(left err) (left err)]
        [(right st1)
         (match-define (emit-state nl1 saved-insts)
           (emit-insts st1 (varargs list (const-i64-inst 0) (ne-i64-inst))))
-        (case (lower-statements t var-map data-syms (emit-state nl1 (ann (JoinList Instruction) (empty-jl))))
+        (case (lower-statements t var-map env (empty-emit-state nl1))
           [(left err) (left err)]
           [(right (tuple2 _t-vars (emit-state nl2 then-jl)))
-           (case (lower-statements f var-map data-syms (emit-state nl2 (ann (JoinList Instruction) (empty-jl))))
+           (case (lower-statements f var-map env (empty-emit-state nl2))
              [(left err) (left err)]
              [(right (tuple2 _f-vars (emit-state nl3 else-jl)))
               (match-define if-i
@@ -627,19 +569,19 @@
 (define (lower-exprs
           [exprs : (List Expression)]
           [var-map : (Dict Var LiftedInt)]
-          [data-syms : (Dict Bytes LiftedInt)]
+          [env : LowerEnv]
           [st : EmitState]) : (Either Bytes EmitState)
   (case exprs
     [(empty) (right st)]
     [(cons e rest)
-     (case (lower-expr e var-map data-syms st)
+     (case (lower-expr e var-map env st)
        [(left err) (left err)]
-       [(right st1) (lower-exprs rest var-map data-syms st1)])]))
+       [(right st1) (lower-exprs rest var-map env st1)])]))
 
 (define (lower-expr
           [expr : Expression]
           [var-map : (Dict Var LiftedInt)]
-          [data-syms : (Dict Bytes LiftedInt)]
+          [env : LowerEnv]
           [st : EmitState]) : (Either Bytes EmitState)
   (case expr
     [(local-var-expr v)
@@ -648,19 +590,19 @@
        [(right (lifted-int loc))
         (right (emit-inst st (local-get-inst loc)))])]
     [(global-var-expr tname)
-     (case (lookup-sym data-syms #"data symbol" (mangle-top-level-name tname))
+     (case (lookup-sym (lower-env-data-syms env) #"data symbol" (mangle-top-level-name tname))
        [(left err) (left err)]
        [(right (lifted-int sym-idx))
         (right (emit-inst st (reloc-const-i64-memory-addr-inst sym-idx 0)))])]
     [(external-var-expr raw-sym)
-     (case (lookup-sym data-syms #"data symbol" raw-sym)
+     (case (lookup-sym (lower-env-data-syms env) #"data symbol" raw-sym)
        [(left err) (left err)]
        [(right (lifted-int sym-idx))
         (right (emit-inst st (reloc-const-i64-memory-addr-inst sym-idx 0)))])]
     [(int-expr v)
      (right (emit-inst st (const-i64-inst v)))]
     [(deref-expr e ty)
-     (case (lower-expr e var-map data-syms st)
+     (case (lower-expr e var-map env st)
        [(left err) (left err)]
        [(right st1)
         (case (type->load-inst ty)
@@ -668,20 +610,23 @@
           [(right load-i)
            (right (emit-insts st1 (varargs list (wrap-i64-i32-inst) load-i)))])])]
     [(array-index-expr e stype idx)
-     (case (lower-expr e var-map data-syms st)
+     (case (lower-expr e var-map env st)
        [(left err) (left err)]
        [(right st1)
-        (case (lower-expr idx var-map data-syms st1)
+        (case (lower-expr idx var-map env st1)
           [(left err) (left err)]
           [(right st2)
+           (match-define stride (sized-type->bytes-size stype))
            (right
-             (emit-insts st2
-               (varargs list
-                 (const-i64-inst (sized-type->bytes-size stype))
-                 (mul-i64-inst)
-                 (add-i64-inst))))])])]
+             (if (= stride 1)
+                 (emit-inst st2 (add-i64-inst))
+                 (emit-insts st2
+                   (varargs list
+                     (const-i64-inst stride)
+                     (mul-i64-inst)
+                     (add-i64-inst)))))])])]
     [(struct-field-expr e (struct-field offset _))
-     (case (lower-expr e var-map data-syms st)
+     (case (lower-expr e var-map env st)
        [(left err) (left err)]
        [(right st1)
         (if (= offset 0)
@@ -690,19 +635,19 @@
     [(unary-op-expr op e)
      (case op
        [(not-op)
-        (case (lower-expr e var-map data-syms st)
+        (case (lower-expr e var-map env st)
           [(left err) (left err)]
           [(right st1)
            (right (emit-insts st1 (varargs list (eqz-i64-inst) (extend-i32-u-i64-inst))))])])]
     [(bin-op-expr op l r)
      (case op
        [(logical-bin-op lop)
-        (case (lower-expr l var-map data-syms st)
+        (case (lower-expr l var-map env st)
           [(left err) (left err)]
           [(right st1)
            (match-define st2
              (emit-insts st1 (varargs list (const-i64-inst 0) (ne-i64-inst))))
-           (case (lower-expr r var-map data-syms st2)
+           (case (lower-expr r var-map env st2)
              [(left err) (left err)]
              [(right st3)
               (right
@@ -715,65 +660,39 @@
                       [(ior-op) (or-i32-inst)])
                     (extend-i32-u-i64-inst))))])])]
        [(numeric-bin-op nop)
-        (case (lower-expr l var-map data-syms st)
+        (case (lower-expr l var-map env st)
           [(left err) (left err)]
           [(right st1)
-           (case (lower-expr r var-map data-syms st1)
+           (case (lower-expr r var-map env st1)
              [(left err) (left err)]
              [(right st2)
-              (right (emit-numeric-bin-op nop st2))])])]
+              (right (emit-inst st2 (numeric-bin-op->wasm-inst nop #t)))])])]
        [(comparison-bin-op cop)
-        (case (lower-expr l var-map data-syms st)
+        (case (lower-expr l var-map env st)
           [(left err) (left err)]
           [(right st1)
-           (case (lower-expr r var-map data-syms st1)
+           (case (lower-expr r var-map env st1)
              [(left err) (left err)]
              [(right st2)
-              (right (emit-comparison-bin-op cop st2))])])])]
+              (right
+                (emit-insts st2
+                  (varargs list
+                    (comparison-bin-op->wasm-inst cop #t)
+                    (extend-i32-u-i64-inst))))])])])]
     [(cast-expr _ty e)
-     (lower-expr e var-map data-syms st)]
+     (lower-expr e var-map env st)]
     [(call-expr f args)
      ;; Allocate the closure temporary before lowering `f` and `args` so nested
      ;; calls in callee or argument positions never clobber each other.
-     (match-define (tuple2 (lifted-int clos-local) st1) (fresh-local st))
-     (case (lower-expr f var-map data-syms st1)
+     (match-define (tuple2 (lifted-int clos-local) st1) (alloc-local st))
+     (case (lower-expr f var-map env st1)
        [(left err) (left err)]
        [(right st2)
         (match-define st3 (emit-inst st2 (local-set-inst clos-local)))
-        (case (lower-exprs args var-map data-syms st3)
+        (case (lower-exprs args var-map env st3)
           [(left err) (left err)]
           [(right st4)
-           (right
-             (emit-insts st4
-               (varargs list
-                 (local-get-inst clos-local)
-                 (local-get-inst clos-local)
-                 (wrap-i64-i32-inst)
-                 (load-i64-inst 3 8)
-                 (wrap-i64-i32-inst)
-                 (reloc-call-indirect-inst (length args) 0))))])])]))
-
-(define (emit-numeric-bin-op [nop : NumericBinOp] [st : EmitState]) : EmitState
-  (emit-inst st
-    (case nop
-      [(add-op) (add-i64-inst)]
-      [(sub-op) (sub-i64-inst)]
-      [(mult-op) (mul-i64-inst)]
-      [(quotient-op) (div-u-i64-inst)]
-      [(remainder-op) (rem-u-i64-inst)]
-      [(bitwise-and-op) (and-i64-inst)]
-      [(bitwise-ior-op) (or-i64-inst)]
-      [(logical-shift-left-op) (shl-i64-inst)]
-      [(logical-shift-right-op) (shr-u-i64-inst)])))
-
-(define (emit-comparison-bin-op [cop : ComparisonBinOp] [st : EmitState]) : EmitState
-  (emit-insts st
-    (varargs list
-      (case cop
-        [(equal-op) (eq-i64-inst)]
-        [(not-equal-op) (ne-i64-inst)]
-        [(less-than-op) (lt-u-i64-inst)]
-        [(less-than-or-equal-op) (le-u-i64-inst)]
-        [(greater-than-op) (gt-u-i64-inst)]
-        [(greater-than-or-equal-op) (ge-u-i64-inst)])
-      (extend-i32-u-i64-inst))))
+           (case (lookup-closure-type-idx (lower-env-types env) (length args))
+             [(left err) (left err)]
+             [(right (lifted-int type-idx))
+              (right (emit-insts st4 (closure-indirect-call-insts clos-local type-idx #f)))])])])]))

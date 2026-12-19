@@ -476,6 +476,7 @@ try {
   });
   runWasiCase({ name: 'dce', expectedExit: 27 });
   runWasiCase({ name: 'multi_module', expectedExit: 0, expectedStdout: 'hello-wasm' });
+  runWasiCase({ name: 'variant5_br_table', expectedExit: 0 });
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
