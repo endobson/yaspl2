@@ -12,6 +12,14 @@ if "$DRIVER" open-path "" 2>/dev/null; then
   echo "Expected empty path open to fail" >&2
   exit 1
 fi
+if "$DRIVER" open-path "/" 2>/dev/null; then
+  echo "Expected root path / open to fail" >&2
+  exit 1
+fi
+if "$DRIVER" open-path "///" 2>/dev/null; then
+  echo "Expected root path /// open to fail" >&2
+  exit 1
+fi
 if "$DRIVER" open-path "$TEST_TMPDIR/does-not-exist" 2>/dev/null; then
   echo "Expected missing absolute path open to fail" >&2
   exit 1
