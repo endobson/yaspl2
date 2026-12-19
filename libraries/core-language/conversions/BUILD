@@ -84,6 +84,8 @@ yaspl_bootstrap_library(
         "//libraries/yaspl:mangle-names",
         "//libraries/yaspl:math-operations",
         "//libraries/yaspl:var",
+        "//libraries/yaspl:wasm-abi",
+        "//libraries/yaspl:wasm-codegen",
     ],
 )
 

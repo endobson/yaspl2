@@ -2,6 +2,7 @@
 #:import {
   (bytes)
   (data lifted-primitives)
+  (data ordering)
   (either)
   (formats web-assembly)
   (join-list)
@@ -197,12 +198,12 @@
                   (lambda () (expect-equal/int decoded v))
                   (lambda () (expect-equal/int end 5)))))])])])))
 
-(define (check-uleb10-roundtrip [v : Int]) : (-> (Maybe FailedAssertion))
+(define (check-uleb10-roundtrip [v : Int] [expected : Bytes]) : (-> (Maybe FailedAssertion))
   (lambda ()
     (case (unsigned-leb128/10 v)
       [(nothing) (just (failure #"Expected Just from unsigned-leb128/10"))]
       [(just encoded)
-       (case (expect-equal/int (bytes-length encoded) 10)
+       (case (expect-equal/bytes encoded expected)
          [(just err) (just err)]
          [(nothing)
           (case (read-unsigned-leb128 encoded 0 (bytes-length encoded))
@@ -213,10 +214,10 @@
                   (lambda () (expect-equal/int decoded v))
                   (lambda () (expect-equal/int end 10)))))])])])))
 
-(define (check-sleb10-roundtrip [v : Int]) : (-> (Maybe FailedAssertion))
+(define (check-sleb10-roundtrip [v : Int] [expected : Bytes]) : (-> (Maybe FailedAssertion))
   (lambda ()
     (let ([encoded (signed-leb128/10 v)])
-      (case (expect-equal/int (bytes-length encoded) 10)
+      (case (expect-equal/bytes encoded expected)
         [(just err) (just err)]
         [(nothing)
          (case (read-signed-leb128 encoded 0 (bytes-length encoded))
@@ -257,32 +258,27 @@
             (lambda () (expect-equal/int end expected-end)))))])))
 
 (define (test-bytes-le-helpers) : (Maybe FailedAssertion)
-  (match-define buf (make-bytes 10))
+  (match-define buf (make-bytes 6))
   (begin
-    (bytes-set!/i64-le buf 1 (bitwise-ior (logical-shift-left #x01020304 32) #x05060708))
     ((and-check
        (varargs list
          (check-just-bytes (bytes/i32-le 0) #"\x00\x00\x00\x00")
          (check-just-bytes (bytes/i32-le (- 0 1)) #"\xFF\xFF\xFF\xFF")
-         (check-just-bytes (bytes/i32-le (- 0 2147483648)) #"\x00\x00\x00\x80")
-         (check-just-bytes (bytes/i32-le 2147483647) #"\xFF\xFF\xFF\x7F")
-         (check-just-bytes (bytes/i32-le 4294967295) #"\xFF\xFF\xFF\xFF")
+         (check-just-bytes (bytes/i32-le (- 0 #x80000000)) #"\x00\x00\x00\x80")
+         (check-just-bytes (bytes/i32-le #x7FFFFFFF) #"\xFF\xFF\xFF\x7F")
+         (check-just-bytes (bytes/i32-le #xFFFFFFFF) #"\xFF\xFF\xFF\xFF")
          (check-just-bytes (bytes/i32-le #x12345678) #"\x78\x56\x34\x12")
          ;; Construct -2147483649 via shift so the x86-64 compiler doesn't fold a negative imm64.
          (check-nothing-bytes (bytes/i32-le (- 0 (+ (logical-shift-left 1 31) 1))))
-         (check-nothing-bytes (bytes/i32-le 4294967296))
-         (lambda () (expect-equal/bytes (bytes/i64-le 0) #"\x00\x00\x00\x00\x00\x00\x00\x00"))
-         (lambda () (expect-equal/bytes (bytes/i64-le (- 0 1)) #"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF"))
+         (check-nothing-bytes (bytes/i32-le #x100000000))
          (lambda ()
-           (expect-equal/bytes
-             (bytes/i64-le (- 0 (logical-shift-left 1 63)))
-             #"\x00\x00\x00\x00\x00\x00\x00\x80"))
+           (expect-equal/boolean (bytes-set!/i32-le buf 1 #x12345678) #t))
          (lambda ()
-           (expect-equal/bytes
-             (bytes/i64-le 9223372036854775807)
-             #"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x7F"))
+           (expect-equal/bytes buf #"\x00\x78\x56\x34\x12\x00"))
          (lambda ()
-           (expect-equal/bytes buf #"\x00\x08\x07\x06\x05\x04\x03\x02\x01\x00")))))))
+           (expect-equal/boolean (bytes-set!/i32-le buf 1 #x100000000) #f))
+         (lambda ()
+           (expect-equal/bytes buf #"\x00\x78\x56\x34\x12\x00")))))))
 
 (define (check-reloc-entry
           [r : WasmRelocation]
@@ -498,9 +494,13 @@
          (read-unsigned-leb128 #"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x00" 0 11))
        (check-decode-ok
          (read-unsigned-leb128 #"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x00" 0 10)
-         9223372036854775807 10)
+         #x7FFFFFFFFFFFFFFF 10)
+       (check-decode-ok (read-unsigned-leb128 #"\xFF\x80\x01" 1 3) #x80 3)
+       (check-decode-fails (read-signed-leb128 #"\x00" 0 0))
+       (check-decode-fails (read-signed-leb128 #"\x80" 0 1))
        (check-decode-fails (read-signed-leb128 #"\xC0\x00" 0 1))
        (check-decode-ok (read-signed-leb128 #"\xC0\x00" 0 2) 64 2)
+       (check-decode-ok (read-signed-leb128 #"\x00\xBF\x7F" 1 3) (- 0 65) 3)
        (check-decode-fails (read-signed-leb128 #"\x00" (- 0 1) 1))
        (check-decode-fails (read-signed-leb128 #"\x00" 0 (- 0 1)))
        (check-decode-fails
@@ -512,7 +512,7 @@
        ;; 32-bit unsigned LEB128 boundaries and 5-byte limit
        (check-decode-ok (read-u32-leb128 #"\x00" 0 1) 0 1)
        (check-decode-ok (read-u32-leb128 #"\x80\x80\x80\x80\x00" 0 5) 0 5)
-       (check-decode-ok (read-u32-leb128 #"\xFF\xFF\xFF\xFF\x0F" 0 5) 4294967295 5)
+       (check-decode-ok (read-u32-leb128 #"\xFF\xFF\xFF\xFF\x0F" 0 5) #xFFFFFFFF 5)
        (check-decode-ok (read-u32-leb128 #"\xAA\x80\x01\xBB" 1 4) 128 3)
        (check-decode-fails (read-u32-leb128 #"\x00" 0 0))
        (check-decode-fails (read-u32-leb128 #"\x00" (- 0 1) 1))
@@ -527,8 +527,8 @@
        (check-decode-ok (read-s32-leb128 #"\x7F" 0 1) (- 0 1) 1)
        (check-decode-ok (read-s32-leb128 #"\x80\x80\x80\x80\x00" 0 5) 0 5)
        (check-decode-ok (read-s32-leb128 #"\xFF\xFF\xFF\xFF\x7F" 0 5) (- 0 1) 5)
-       (check-decode-ok (read-s32-leb128 #"\xFF\xFF\xFF\xFF\x07" 0 5) 2147483647 5)
-       (check-decode-ok (read-s32-leb128 #"\x80\x80\x80\x80\x78" 0 5) (- 0 2147483648) 5)
+       (check-decode-ok (read-s32-leb128 #"\xFF\xFF\xFF\xFF\x07" 0 5) #x7FFFFFFF 5)
+       (check-decode-ok (read-s32-leb128 #"\x80\x80\x80\x80\x78" 0 5) (- 0 #x80000000) 5)
        (check-decode-ok (read-s32-leb128 #"\xAA\xBF\x7F\xBB" 1 4) (- 0 65) 3)
        (check-decode-fails (read-s32-leb128 #"\x00" 0 0))
        (check-decode-fails (read-s32-leb128 #"\x00" (- 0 1) 1))
@@ -546,22 +546,22 @@
   (varargs list
     ;; unsigned LEB128
     (test-case #"uleb 0" (check-uleb 0 #"\x00"))
-    (test-case #"uleb 127" (check-uleb 127 #"\x7F"))
-    (test-case #"uleb 128" (check-uleb 128 #"\x80\x01"))
-    (test-case #"uleb 129" (check-uleb 129 #"\x81\x01"))
-    (test-case #"uleb 16383" (check-uleb 16383 #"\xFF\x7F"))
-    (test-case #"uleb 16384" (check-uleb 16384 #"\x80\x80\x01"))
+    (test-case #"uleb 127" (check-uleb #x7F #"\x7F"))
+    (test-case #"uleb 128" (check-uleb #x80 #"\x80\x01"))
+    (test-case #"uleb 129" (check-uleb #x81 #"\x81\x01"))
+    (test-case #"uleb 16383" (check-uleb #x3FFF #"\xFF\x7F"))
+    (test-case #"uleb 16384" (check-uleb #x4000 #"\x80\x80\x01"))
     (test-case #"uleb 624485" (check-uleb 624485 #"\xE5\x8E\x26"))
     ;; signed LEB128
     (test-case #"sleb 0" (check-sleb 0 #"\x00"))
-    (test-case #"sleb 63" (check-sleb 63 #"\x3F"))
-    (test-case #"sleb 64" (check-sleb 64 #"\xC0\x00"))
-    (test-case #"sleb 127" (check-sleb 127 #"\xFF\x00"))
-    (test-case #"sleb 128" (check-sleb 128 #"\x80\x01"))
+    (test-case #"sleb 63" (check-sleb #x3F #"\x3F"))
+    (test-case #"sleb 64" (check-sleb #x40 #"\xC0\x00"))
+    (test-case #"sleb 127" (check-sleb #x7F #"\xFF\x00"))
+    (test-case #"sleb 128" (check-sleb #x80 #"\x80\x01"))
     (test-case #"sleb -1" (check-sleb (- 0 1) #"\x7F"))
-    (test-case #"sleb -64" (check-sleb (- 0 64) #"\x40"))
+    (test-case #"sleb -64" (check-sleb (- 0 #x40) #"\x40"))
     (test-case #"sleb -65" (check-sleb (- 0 65) #"\xBF\x7F"))
-    (test-case #"sleb -128" (check-sleb (- 0 128) #"\x80\x7F"))
+    (test-case #"sleb -128" (check-sleb (- 0 #x80) #"\x80\x7F"))
     (test-case #"sleb -129" (check-sleb (- 0 129) #"\xFF\x7E"))
     (test-case #"sleb -123456" (check-sleb (- 0 123456) #"\xC0\xBB\x78"))
     (test-case #"sleb -624485" (check-sleb (- 0 624485) #"\x9B\xF1\x59"))
@@ -569,7 +569,7 @@
       (check-sleb (- 0 (logical-shift-left 1 63))
                   #"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x7F"))
     (test-case #"sleb INT64_MAX"
-      (check-sleb 9223372036854775807
+      (check-sleb #x7FFFFFFFFFFFFFFF
                   #"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x00"))
     (test-case #"sleb 1 << 63"
       (check-sleb (logical-shift-left 1 63)
@@ -590,9 +590,9 @@
     ;; constants
     (test-case #"const-i32-inst" (check-inst (const-i32-inst (- 0 65)) #"\x41\xBF\x7F"))
     (test-case #"const-i32-inst INT32_MIN"
-      (check-inst (const-i32-inst (- 0 2147483648)) #"\x41\x80\x80\x80\x80\x78"))
+      (check-inst (const-i32-inst (- 0 #x80000000)) #"\x41\x80\x80\x80\x80\x78"))
     (test-case #"const-i32-inst INT32_MAX"
-      (check-inst (const-i32-inst 2147483647) #"\x41\xFF\xFF\xFF\xFF\x07"))
+      (check-inst (const-i32-inst #x7FFFFFFF) #"\x41\xFF\xFF\xFF\xFF\x07"))
     (test-case #"const-i64-inst" (check-inst (const-i64-inst (- 0 129)) #"\x42\xFF\x7E"))
     (test-case #"const-i64-inst INT64_MIN"
       (check-inst (const-i64-inst (logical-shift-left 1 63))
@@ -671,7 +671,7 @@
   (varargs list
     ;; memory ops
     (test-case #"load-i32-inst" (check-inst (load-i32-inst 2 16) #"\x28\x02\x10"))
-    (test-case #"load-i64-inst" (check-inst (load-i64-inst 3 128) #"\x29\x03\x80\x01"))
+    (test-case #"load-i64-inst" (check-inst (load-i64-inst 3 #x80) #"\x29\x03\x80\x01"))
     (test-case #"load8-u-i32-inst" (check-inst (load8-u-i32-inst 0 0) #"\x2D\x00\x00"))
     (test-case #"load8-s-i64-inst" (check-inst (load8-s-i64-inst 0 1) #"\x30\x00\x01"))
     (test-case #"load8-u-i64-inst" (check-inst (load8-u-i64-inst 0 2) #"\x31\x00\x02"))
@@ -680,8 +680,8 @@
     (test-case #"load16-s-i64-inst multi-byte offset 300" (check-inst (load16-s-i64-inst 1 300) #"\x32\x01\xAC\x02"))
     (test-case #"load16-u-i64-inst zero memarg" (check-inst (load16-u-i64-inst 0 0) #"\x33\x00\x00"))
     (test-case #"load16-u-i64-inst align 1 offset 6" (check-inst (load16-u-i64-inst 1 6) #"\x33\x01\x06"))
-    (test-case #"load16-u-i64-inst multi-byte offset 128" (check-inst (load16-u-i64-inst 0 128) #"\x33\x00\x80\x01"))
-    (test-case #"load16-u-i64-inst 3-byte offset 16384" (check-inst (load16-u-i64-inst 1 16384) #"\x33\x01\x80\x80\x01"))
+    (test-case #"load16-u-i64-inst multi-byte offset 128" (check-inst (load16-u-i64-inst 0 #x80) #"\x33\x00\x80\x01"))
+    (test-case #"load16-u-i64-inst 3-byte offset 16384" (check-inst (load16-u-i64-inst 1 #x4000) #"\x33\x01\x80\x80\x01"))
     (test-case #"load32-s-i64-inst" (check-inst (load32-s-i64-inst 2 4) #"\x34\x02\x04"))
     (test-case #"load32-u-i64-inst" (check-inst (load32-u-i64-inst 2 8) #"\x35\x02\x08"))
     (test-case #"store-i32-inst" (check-inst (store-i32-inst 2 0) #"\x36\x02\x00"))
@@ -695,7 +695,7 @@
     (test-case #"memory-size-inst" (check-inst (memory-size-inst) #"\x3F\x00"))
     (test-case #"memory-grow-inst" (check-inst (memory-grow-inst) #"\x40\x00"))
     ;; locals & globals
-    (test-case #"local-get-inst" (check-inst (local-get-inst 128) #"\x20\x80\x01"))
+    (test-case #"local-get-inst" (check-inst (local-get-inst #x80) #"\x20\x80\x01"))
     (test-case #"local-set-inst" (check-inst (local-set-inst 1) #"\x21\x01"))
     (test-case #"local-tee-inst" (check-inst (local-tee-inst 2) #"\x22\x02"))
     (test-case #"global-get-inst" (check-inst (global-get-inst 3) #"\x23\x03"))
@@ -729,41 +729,55 @@
     (test-case #"uleb5 0" (check-uleb5-roundtrip 0 #"\x80\x80\x80\x80\x00"))
     (test-case #"uleb5 3" (check-uleb5-roundtrip 3 #"\x83\x80\x80\x80\x00"))
     (test-case #"uleb5 UINT32_MAX"
-      (check-uleb5-roundtrip 4294967295 #"\xFF\xFF\xFF\xFF\x0F"))
+      (check-uleb5-roundtrip #xFFFFFFFF #"\xFF\xFF\xFF\xFF\x0F"))
     (test-case #"uleb5 out of range"
       (and-check
         (varargs list
           (check-nothing-bytes (unsigned-leb128/5 (- 0 1)))
-          (check-nothing-bytes (unsigned-leb128/5 4294967296)))))
+          (check-nothing-bytes (unsigned-leb128/5 #x100000000)))))
     (test-case #"sleb5 0" (check-sleb5-roundtrip 0 #"\x80\x80\x80\x80\x00"))
     (test-case #"sleb5 -1" (check-sleb5-roundtrip (- 0 1) #"\xFF\xFF\xFF\xFF\x7F"))
     (test-case #"sleb5 INT32_MIN"
-      (check-sleb5-roundtrip (- 0 2147483648) #"\x80\x80\x80\x80\x78"))
+      (check-sleb5-roundtrip (- 0 #x80000000) #"\x80\x80\x80\x80\x78"))
     (test-case #"sleb5 INT32_MAX"
-      (check-sleb5-roundtrip 2147483647 #"\xFF\xFF\xFF\xFF\x07"))
+      (check-sleb5-roundtrip #x7FFFFFFF #"\xFF\xFF\xFF\xFF\x07"))
     (test-case #"sleb5 out of range"
       (and-check
         (varargs list
           ;; Construct -2147483649 via shift so the x86-64 compiler doesn't fold a negative imm64.
           (check-nothing-bytes (signed-leb128/5 (- 0 (+ (logical-shift-left 1 31) 1))))
-          (check-nothing-bytes (signed-leb128/5 2147483648))
-          (check-nothing-bytes (signed-leb128/5 4294967295)))))
-    (test-case #"uleb10 0" (check-uleb10-roundtrip 0))
-    (test-case #"uleb10 1" (check-uleb10-roundtrip 1))
-    (test-case #"uleb10 UINT32_MAX" (check-uleb10-roundtrip 4294967295))
-    (test-case #"uleb10 INT64_MAX" (check-uleb10-roundtrip 9223372036854775807))
+          (check-nothing-bytes (signed-leb128/5 #x80000000))
+          (check-nothing-bytes (signed-leb128/5 #xFFFFFFFF)))))
+    (test-case #"uleb10 0"
+      (check-uleb10-roundtrip 0 #"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x00"))
+    (test-case #"uleb10 1"
+      (check-uleb10-roundtrip 1 #"\x81\x80\x80\x80\x80\x80\x80\x80\x80\x00"))
+    (test-case #"uleb10 UINT32_MAX"
+      (check-uleb10-roundtrip #xFFFFFFFF #"\xFF\xFF\xFF\xFF\x8F\x80\x80\x80\x80\x00"))
+    (test-case #"uleb10 INT64_MAX"
+      (check-uleb10-roundtrip #x7FFFFFFFFFFFFFFF #"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x00"))
     (test-case #"uleb10 out of range"
       (and-check
         (varargs list
           (check-nothing-bytes (unsigned-leb128/10 (- 0 1)))
           (check-nothing-bytes (unsigned-leb128/10 (- 0 (logical-shift-left 1 63))))
           (check-nothing-bytes (unsigned-leb128/10 (logical-shift-left 1 63))))))
-    (test-case #"sleb10 0" (check-sleb10-roundtrip 0))
-    (test-case #"sleb10 -1" (check-sleb10-roundtrip (- 0 1)))
-    (test-case #"sleb10 -1234567890123"
-      (check-sleb10-roundtrip (- 0 (+ (logical-shift-left 287 32) 1912275531))))
-    (test-case #"sleb10 INT64_MIN" (check-sleb10-roundtrip (- 0 (logical-shift-left 1 63))))
-    (test-case #"sleb10 INT64_MAX" (check-sleb10-roundtrip 9223372036854775807))
+    (test-case #"sleb10 0"
+      (check-sleb10-roundtrip 0 #"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x00"))
+    (test-case #"sleb10 -1"
+      (check-sleb10-roundtrip (- 0 1) #"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x7F"))
+    (test-case #"sleb10 -1234567889483"
+      (check-sleb10-roundtrip
+        (- 0 (+ (logical-shift-left 287 32) 1912275531))
+        #"\xB5\xFB\x93\xF0\x88\xDC\xFF\xFF\xFF\x7F"))
+    (test-case #"sleb10 INT64_MIN"
+      (check-sleb10-roundtrip
+        (- 0 (logical-shift-left 1 63))
+        #"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x7F"))
+    (test-case #"sleb10 INT64_MAX"
+      (check-sleb10-roundtrip
+        #x7FFFFFFFFFFFFFFF
+        #"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x00"))
     (test-case #"sleb10 exact wire bytes"
       (and-check
         (varargs list
@@ -861,16 +875,210 @@
            [(left err) (expect-equal/bytes err #"Truncated Wasm section")]
            [(right _) (just (failure #"Expected truncated section failure"))]))))))
 
+(define (expect-ordering [actual : Ordering] [expected : Ordering]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (tuple2 actual expected)
+      [(tuple2 (less-than) (less-than)) (nothing)]
+      [(tuple2 (equal-to) (equal-to)) (nothing)]
+      [(tuple2 (greater-than) (greater-than)) (nothing)]
+      [_ (just (failure #"Ordering did not match expected"))])))
+
+(define (check-uleb-len [v : Int]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (expect-equal/int (unsigned-leb128-length v) (bytes-length (uleb v)))))
+
+(define (check-sleb-len [v : Int]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (expect-equal/int (signed-leb128-length v) (bytes-length (sleb v)))))
+
+(define (test-leb128-length-and-patchers) : (Maybe FailedAssertion)
+  (match-define int64-min (- 0 (logical-shift-left 1 63)))
+  (match-define buf5 (make-bytes 7))
+  (match-define buf10 (make-bytes 12))
+  ((and-check
+     (varargs list
+       (check-uleb-len 0)
+       (check-uleb-len #x7F)
+       (check-uleb-len #x80)
+       (check-uleb-len #xFFFFFFFF)
+       (check-uleb-len #x7FFFFFFFFFFFFFFF)
+       (check-sleb-len 0)
+       (check-sleb-len #x3F)
+       (check-sleb-len #x40)
+       (check-sleb-len (- 0 1))
+       (check-sleb-len (- 0 #x40))
+       (check-sleb-len (- 0 65))
+       (check-sleb-len #x7F)
+       (check-sleb-len #x80)
+       (check-sleb-len #xFFFFFFFF)
+       (check-sleb-len #x7FFFFFFFFFFFFFFF)
+       (check-sleb-len int64-min)
+       (lambda ()
+         (match-define ok (bytes-set!/uleb128-5 buf5 1 #x12345))
+         ((and-check
+            (varargs list
+              (lambda () (expect-equal/boolean ok #t))
+              (check-just-bytes (unsigned-leb128/5 #x12345) (subbytes buf5 1 6))))))
+       (lambda () (expect-equal/boolean (bytes-set!/uleb128-5 buf5 1 (- 0 1)) #f))
+       (lambda ()
+         (match-define ok (bytes-set!/sleb128-5 buf5 1 (- 0 #x80000000)))
+         ((and-check
+            (varargs list
+              (lambda () (expect-equal/boolean ok #t))
+              (check-just-bytes (signed-leb128/5 (- 0 #x80000000)) (subbytes buf5 1 6))))))
+       (lambda () (expect-equal/boolean (bytes-set!/sleb128-5 buf5 1 #x80000000) #f))
+       (lambda ()
+         (match-define ok (bytes-set!/uleb128-10 buf10 1 #x7FFFFFFFFFFFFFFF))
+         ((and-check
+            (varargs list
+              (lambda () (expect-equal/boolean ok #t))
+              (check-just-bytes (unsigned-leb128/10 #x7FFFFFFFFFFFFFFF) (subbytes buf10 1 11))))))
+       (lambda () (expect-equal/boolean (bytes-set!/uleb128-10 buf10 1 (logical-shift-left 1 63)) #f))
+       (lambda ()
+         (begin
+           (bytes-set!/sleb128-10 buf10 1 (logical-shift-left 1 63))
+           (expect-equal/bytes
+             (subbytes buf10 1 11)
+             (signed-leb128/10 (logical-shift-left 1 63)))))))))
+
+(define (test-type-and-value-type-cmp) : (Maybe FailedAssertion)
+  (match-define t-empty (function-type (empty) (empty)))
+  (match-define t-i32 (function-type (varargs list (i32)) (empty)))
+  (match-define t-i64 (function-type (varargs list (i64)) (empty)))
+  (match-define t-i32-i64 (function-type (varargs list (i32) (i64)) (empty)))
+  (match-define t-i32->i32 (function-type (varargs list (i32)) (varargs list (i32))))
+  (match-define t-i32->i64 (function-type (varargs list (i32)) (varargs list (i64))))
+  ((and-check
+     (varargs list
+       (expect-ordering (value-type-cmp (i32) (i32)) (equal-to))
+       (expect-ordering (value-type-cmp (i32) (i64)) (less-than))
+       (expect-ordering (value-type-cmp (funcref) (f64)) (greater-than))
+       (expect-ordering (value-type-cmp (f32) (f64)) (less-than))
+       (expect-ordering (type-cmp t-i32->i32 t-i32->i32) (equal-to))
+       (expect-ordering (type-cmp t-empty t-i32) (less-than))
+       (expect-ordering (type-cmp t-i32 t-i64) (less-than))
+       (expect-ordering (type-cmp t-i64 t-i32) (greater-than))
+       (expect-ordering (type-cmp t-i32 t-i32-i64) (less-than))
+       (expect-ordering (type-cmp t-i32 t-i32->i32) (less-than))
+       (expect-ordering (type-cmp t-i32->i32 t-i32->i64) (less-than))
+       (expect-ordering (type-cmp t-i32->i64 t-i32->i32) (greater-than))))))
+
+(define (test-encode-either-errors-and-start) : (Maybe FailedAssertion)
+  ((and-check
+     (varargs list
+       (lambda ()
+         (case (encode-function-body/relocs/either
+                 (empty)
+                 (varargs list (reloc-call-indirect-inst 0 1)))
+           [(left err) (expect-equal/bytes err #"reloc-call-indirect only supports table index 0")]
+           [(right _) (just (failure #"Expected reloc-call-indirect non-zero table error"))]))
+       (lambda ()
+         (case (encode-function-body/relocs/either
+                 (empty)
+                 (varargs list (reloc-return-call-indirect-inst 0 2)))
+           [(left err) (expect-equal/bytes err #"reloc-call-indirect only supports table index 0")]
+           [(right _) (just (failure #"Expected reloc-return-call-indirect non-zero table error"))]))
+       (lambda ()
+         (case (encode-function-body/relocs/either
+                 (empty)
+                 (varargs list (const-i32-inst #x80000000)))
+           [(left err) (expect-equal/bytes err #"i32.const value out of signed 32-bit range")]
+           [(right _) (just (failure #"Expected i32.const out-of-range error"))]))
+       (lambda ()
+         (case (encode-function-body/relocs/either
+                 (empty)
+                 (varargs list (reloc-call-inst 0 (- 0 1))))
+           [(left err) (expect-equal/bytes err #"relocatable instruction index out of u32 range")]
+           [(right _) (just (failure #"Expected negative reloc index error"))]))
+       (lambda ()
+         (expect-equal/bytes (bytes-append (jl->list (encode-start-section (no-start)))) #""))
+       (lambda ()
+         (expect-equal/bytes
+           (bytes-append (jl->list (encode-start-section (just (lifted-int 3)))))
+           #"\x08\x01\x03"))))))
+
+(define (jl-bytes [jl : (JoinList Bytes)]) : Bytes
+  (bytes-append (jl->list jl)))
+
+(define (test-mode2-element-data-and-section-encoders) : (Maybe FailedAssertion)
+  (match-define t-enc
+    (encode-type-section (varargs list (function-type (empty) (empty)))))
+  (match-define imp-enc
+    (encode-import-section (varargs list (import #"a" #"b" (function-import 0)))))
+  (match-define fn-enc
+    (encode-function-type-indices-section (varargs list (lifted-int 2))))
+  (match-define tbl-enc
+    (encode-table-section (varargs list (table (funcref-reftype) (limits-min 1)))))
+  (match-define mem-enc
+    (encode-memory-section (varargs list (memory (limits-min 2)))))
+  (match-define glob-enc
+    (encode-global-section
+      (varargs list (global (global-type #f (i32)) (varargs list (const-i32-inst 5))))))
+  (match-define exp-enc
+    (encode-export-section (varargs list (export #"m" (memory-export 0)))))
+  (match-define elem-enc
+    (encode-element-section
+      (varargs list (active-element 1 (varargs list (const-i32-inst 0)) (varargs list (lifted-int 2))))))
+  (match-define code-enc
+    (encode-raw-code-section (varargs list #"\x00\x0B")))
+  (match-define data-enc
+    (encode-data-section
+      (varargs list (active-data 1 (varargs list (const-i32-inst 4)) #"hi"))))
+  (match-define custom-enc
+    (encode-custom-section #"c" (single-jl #"xy")))
+  (match-define combined
+    (jl-bytes
+      (varargs append-jl*
+        (single-jl (wasm-magic-header))
+        t-enc imp-enc fn-enc tbl-enc mem-enc glob-enc exp-enc
+        elem-enc code-enc data-enc custom-enc)))
+  ((and-check
+     (varargs list
+       ;; Empty inputs omit standard sections; custom section always emits header+name.
+       (lambda () (expect-equal/bytes (jl-bytes (encode-type-section (empty))) #""))
+       (lambda () (expect-equal/bytes (jl-bytes (encode-import-section (empty))) #""))
+       (lambda () (expect-equal/bytes (jl-bytes (encode-function-type-indices-section (empty))) #""))
+       (lambda () (expect-equal/bytes (jl-bytes (encode-table-section (empty))) #""))
+       (lambda () (expect-equal/bytes (jl-bytes (encode-memory-section (empty))) #""))
+       (lambda () (expect-equal/bytes (jl-bytes (encode-global-section (empty))) #""))
+       (lambda () (expect-equal/bytes (jl-bytes (encode-export-section (empty))) #""))
+       (lambda () (expect-equal/bytes (jl-bytes (encode-element-section (empty))) #""))
+       (lambda () (expect-equal/bytes (jl-bytes (encode-raw-code-section (empty))) #""))
+       (lambda () (expect-equal/bytes (jl-bytes (encode-data-section (empty))) #""))
+       (lambda () (expect-equal/bytes (jl-bytes (encode-custom-section #"c" (empty-jl))) #"\x00\x02\x01c"))
+       ;; Non-empty inputs including mode 0x02 active-element and active-data.
+       (lambda () (expect-equal/bytes (jl-bytes t-enc) #"\x01\x04\x01\x60\x00\x00"))
+       (lambda () (expect-equal/bytes (jl-bytes imp-enc) #"\x02\x07\x01\x01a\x01b\x00\x00"))
+       (lambda () (expect-equal/bytes (jl-bytes fn-enc) #"\x03\x02\x01\x02"))
+       (lambda () (expect-equal/bytes (jl-bytes tbl-enc) #"\x04\x04\x01\x70\x00\x01"))
+       (lambda () (expect-equal/bytes (jl-bytes mem-enc) #"\x05\x03\x01\x00\x02"))
+       (lambda () (expect-equal/bytes (jl-bytes glob-enc) #"\x06\x06\x01\x7F\x00\x41\x05\x0B"))
+       (lambda () (expect-equal/bytes (jl-bytes exp-enc) #"\x07\x05\x01\x01m\x02\x00"))
+       (lambda () (expect-equal/bytes (jl-bytes elem-enc) #"\x09\x09\x01\x02\x01\x41\x00\x0B\x00\x01\x02"))
+       (lambda () (expect-equal/bytes (jl-bytes code-enc) #"\x0A\x04\x01\x02\x00\x0B"))
+       (lambda () (expect-equal/bytes (jl-bytes data-enc) #"\x0B\x09\x01\x02\x01\x41\x04\x0B\x02hi"))
+       (lambda () (expect-equal/bytes (jl-bytes custom-enc) #"\x00\x04\x01cxy"))
+       (lambda ()
+         (case (parse-wasm-sections combined)
+           [(left err) (just (failure err))]
+           [(right secs) (expect-equal/int (length secs) 11)]))))))
+
 (define (reloc-tests) : (List TestCase)
   (varargs list
     (test-case #"decode LEB128 boundaries and errors" test-decode-leb128-boundaries)
+    (test-case #"LEB128 length and in-place patchers" test-leb128-length-and-patchers)
     (test-case #"bytes LE helpers" test-bytes-le-helpers)
     (test-case #"all reloc instructions" test-all-reloc-instructions)
     (test-case #"load16/store16 encode-function-body/relocs" test-load16-store16-encode-relocs)
     (test-case #"reloc type metadata" test-reloc-type-metadata)
+    (test-case #"value and type ordering" test-type-and-value-type-cmp)
     (test-case #"value and type equality" test-value-and-type-equality)
     (test-case #"global and limits equality" test-global-and-limits-equality)
     (test-case #"import equality" test-import-equality)
+    (test-case #"encode-function-body/relocs/either errors and start section"
+               test-encode-either-errors-and-start)
+    (test-case #"mode 0x02 element/data and section encoders"
+               test-mode2-element-data-and-section-encoders)
     (test-case #"wasm section parsing" test-wasm-section-parsing)))
 
 (define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int

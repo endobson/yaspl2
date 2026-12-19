@@ -4,23 +4,23 @@
   (data lifted-primitives)
   (dict)
   (either)
+  (formats wasm-linker)
+  (formats wasm-object-test-helpers)
   {(formats web-assembly)
-    {#:types
-      Import}
     {#:values
       find-wasm-section
       function-type
-      i32
       i64
+      import
+      limits-min-max
+      memory-import
       parse-wasm-sections
-      type=?
-      value-type=?}
+      type=?}
     {#:patterns
       function-import
-      global
-      global-type
       import}}
   (formats web-assembly-object)
+  (formats web-assembly-object-writer)
   (intermediate-expression)
   (intermediate-language)
   (io)
@@ -28,6 +28,7 @@
   (maybe)
   (module-name)
   (prim)
+  (prim-implementation)
   (prim-names)
   (prim-types)
   (top-level-name)
@@ -35,7 +36,8 @@
   (yaspl intermediate-to-wasm)
   (yaspl math-operations)
   (yaspl var)
-  (yaspl wasm-linker)
+  (yaspl wasm-main-stub)
+  (yaspl wasm-runtime)
   (yunit)
 }
 (export
@@ -78,6 +80,21 @@
     defs
     all-consts
     (make-dict top-level-name-cmp)))
+
+(define (make-main-test-module
+          [var-count : Int]
+          [body : Expression]
+          [consts : (List ConstantDefinition)]) : Module
+  (make-test-module
+    (varargs list
+      (function-definition
+        (tname #"main")
+        (void-type)
+        (varargs list (v #"args" 0) (v #"in" 1) (v #"out" 2) (v #"err" 3))
+        (empty)
+        (var-number var-count)
+        body))
+    consts))
 
 ;; 1. Arithmetic, comparisons, booleans, if, begin, let, no-op-cast
 (define (arith-test-module) : Module
@@ -783,157 +800,94 @@
     [(left err) (panic err)]
     [(right bs) bs]))
 
-(define (compile-test-module->wasm-bytes [mod : Module]) : Bytes
-  (match-define mod-obj (compile-module->wasm-object mod))
-  (match-define stub-obj (compile-main-stub->wasm-object (tname #"main_closure")))
-  (case (link-wasm-objects (varargs list mod-obj stub-obj))
+(define (compile-module->wasm-object/panic [mod : Module]) : WasmObject
+  (case (compile-module->wasm-object mod)
+    [(left err) (panic err)]
+    [(right obj) obj]))
+
+(define (compile-intermediate-modules->wasm-bytes/extra-objs
+          [mods : (List Module)]
+          [main-mod : ModName]
+          [main-closure-name : Bytes]
+          [rt-obj : WasmObject]
+          [prim-obj : WasmObject]
+          [extra-objs : (List WasmObject)]) : Bytes
+  (match-define mod-objs (map compile-module->wasm-object/panic mods))
+  (match-define stub-obj
+    (compile-wasm-main-stub (top-level-name main-mod main-closure-name)))
+  (case (link-wasm-objects
+          (append mod-objs (append (varargs list rt-obj prim-obj stub-obj) extra-objs)))
     [(left err) (panic err)]
     [(right bs) bs]))
+
+(define (compile-intermediate-modules->wasm-bytes/runtime
+          [mods : (List Module)]
+          [main-mod : ModName]
+          [main-closure-name : Bytes]
+          [rt-obj : WasmObject]
+          [prim-obj : WasmObject]) : Bytes
+  (compile-intermediate-modules->wasm-bytes/extra-objs
+    mods main-mod main-closure-name rt-obj prim-obj (empty)))
+
+(define (compile-intermediate-modules->wasm-bytes
+          [mods : (List Module)]
+          [main-mod : ModName]
+          [main-closure-name : Bytes]) : Bytes
+  (compile-intermediate-modules->wasm-bytes/runtime
+    mods
+    main-mod
+    main-closure-name
+    (compile-wasm-runtime->wasm-object)
+    (compile-module->wasm-object/panic (prim-intermediate-module))))
+
+(define (compile-test-module->wasm-bytes [mod : Module]) : Bytes
+  (compile-intermediate-modules->wasm-bytes (varargs list mod) (test-mod) #"main_closure"))
 
 (define (compile-multi-module-wasm-bytes) : Bytes
   (match-define main-clos
     (top-level-name (mod-name (varargs list #"mod_b")) #"main_closure"))
-  (match-define obj-a-bytes (serialize-wasm-object/panic (compile-module->wasm-object (multi-mod-a))))
-  (match-define obj-b-bytes (serialize-wasm-object/panic (compile-module->wasm-object (multi-mod-b))))
-  (match-define stub-bytes (serialize-wasm-object/panic (compile-main-stub->wasm-object main-clos)))
-  (case (link-wasm-object-files (varargs list obj-a-bytes obj-b-bytes stub-bytes))
+  (match-define obj-a-bytes
+    (serialize-wasm-object/panic (compile-module->wasm-object/panic (multi-mod-a))))
+  (match-define obj-b-bytes
+    (serialize-wasm-object/panic (compile-module->wasm-object/panic (multi-mod-b))))
+  (match-define rt-bytes (serialize-wasm-object/panic (compile-wasm-runtime->wasm-object)))
+  (match-define prim-bytes
+    (serialize-wasm-object/panic (compile-module->wasm-object/panic (prim-intermediate-module))))
+  (match-define stub-bytes (serialize-wasm-object/panic (compile-wasm-main-stub main-clos)))
+  (case (link-wasm-object-files (varargs list obj-a-bytes obj-b-bytes rt-bytes prim-bytes stub-bytes))
     [(left err) (panic err)]
     [(right bs) bs]))
 
-(define (roundtrip-wasm-object [obj : WasmObject]) : (Either Bytes WasmObject)
-  (case (serialize-wasm-object obj)
-    [(left err) (left err)]
-    [(right bs) (deserialize-wasm-object bs)]))
-
-(define (find-env-import [imps : (List Import)] [target : Bytes]) : (Maybe Import)
-  (findf
-    (lambda ([imp : Import]) : Boolean
-      (case imp
-        [(import mod name _)
-         (and (bytes=? mod #"env") (bytes=? name target))]))
-    imps))
-
-(define (has-env-import? [imps : (List Import)] [target : Bytes]) : Boolean
-  (case (find-env-import imps target)
-    [(just _) #t]
-    [(nothing) #f]))
-
-(define (wasm-symbol-name [sym : WasmSymbol]) : Bytes
-  (case sym
-    [(wasm-func-symbol _ _ name) name]
-    [(wasm-data-symbol _ name _) name]
-    [(wasm-global-symbol _ _ name) name]))
-
-(define (find-symbol [syms : (List WasmSymbol)] [target : Bytes]) : (Maybe WasmSymbol)
-  (findf
-    (lambda ([sym : WasmSymbol]) : Boolean
-      (bytes=? (wasm-symbol-name sym) target))
-    syms))
-
-(define (find-data-segment [segs : (List WasmObjectDataSegment)] [target : Bytes])
-  : (Maybe WasmObjectDataSegment)
-  (findf
-    (lambda ([seg : WasmObjectDataSegment]) : Boolean
-      (bytes=? (wasm-object-data-segment-name seg) target))
-    segs))
-
-(define (expect-defined-func-sym [syms : (List WasmSymbol)] [target : Bytes])
-  : (-> (Maybe FailedAssertion))
-  (lambda ()
-    (case (find-symbol syms target)
-      [(nothing) (just (failure (bytes-append (varargs list #"Missing func symbol: " target))))]
-      [(just (wasm-func-symbol flags _ _))
-       (expect-equal/boolean (wasm-sym-undefined? flags) #f)]
-      [(just _) (just (failure (bytes-append (varargs list #"Expected func symbol: " target))))])))
-
-(define (expect-defined-data-sym [syms : (List WasmSymbol)] [target : Bytes])
-  : (-> (Maybe FailedAssertion))
-  (lambda ()
-    (case (find-symbol syms target)
-      [(nothing) (just (failure (bytes-append (varargs list #"Missing data symbol: " target))))]
-      [(just (wasm-data-symbol flags _ mdef))
-       (case (expect-equal/boolean (wasm-sym-undefined? flags) #f)
-         [(just err) (just err)]
-         [(nothing)
-          (case mdef
-            [(just _) (nothing)]
-            [(nothing) (just (failure (bytes-append (varargs list #"Missing data def: " target))))])])]
-      [(just _) (just (failure (bytes-append (varargs list #"Expected data symbol: " target))))])))
-
-(define (expect-undef-data-sym [syms : (List WasmSymbol)] [target : Bytes])
-  : (-> (Maybe FailedAssertion))
-  (lambda ()
-    (case (find-symbol syms target)
-      [(nothing) (just (failure (bytes-append (varargs list #"Missing undef data symbol: " target))))]
-      [(just (wasm-data-symbol flags _ mdef))
-       (case (expect-equal/boolean (wasm-sym-undefined? flags) #t)
-         [(just err) (just err)]
-         [(nothing)
-          (case mdef
-            [(nothing) (nothing)]
-            [(just _) (just (failure (bytes-append (varargs list #"Unexpected def on undef sym: " target))))])])]
-      [(just _) (just (failure (bytes-append (varargs list #"Expected data symbol: " target))))])))
-
 (define (non-fs-test-module) : Module
-  (match-define args-v (v #"args" 0))
-  (match-define in-v (v #"in" 1))
-  (match-define out-v (v #"out" 2))
-  (match-define err-v (v #"err" 3))
-  (make-test-module
-    (varargs list
-      (function-definition
-        (tname #"main")
-        (void-type)
-        (varargs list args-v in-v out-v err-v)
-        (empty)
-        (var-number 4)
-        (int-literal 0)))
-    (empty)))
+  (make-main-test-module 4 (int-literal 0) (empty)))
 
 (define (fs-open-path-test-module [path : Bytes]) : Module
-  (match-define args-v (v #"args" 0))
-  (match-define in-v (v #"in" 1))
-  (match-define out-v (v #"out" 2))
-  (match-define err-v (v #"err" 3))
   (match-define c-path (tname #"path"))
-  (make-test-module
-    (varargs list
-      (function-definition
-        (tname #"main")
-        (void-type)
-        (varargs list args-v in-v out-v err-v)
-        (empty)
-        (var-number 4)
-        (begin-expr
-          (varargs list
-            (call-function-expr #f (prim-name #"open_input_file")
-              (varargs list (global-var-expr c-path))))
-          (int-literal 0))))
+  (make-main-test-module
+    4
+    (begin-expr
+      (varargs list
+        (call-function-expr #f (prim-name #"open_input_file")
+          (varargs list (global-var-expr c-path))))
+      (int-literal 0))
     (varargs list (bytes-constant c-path path))))
 
 (define (fs-open-test-module) : Module
   (fs-open-path-test-module #"input.txt"))
 
-(define (panic-nl-test-module) : Module
-  (match-define args-v (v #"args" 0))
-  (match-define in-v (v #"in" 1))
-  (match-define out-v (v #"out" 2))
-  (match-define err-v (v #"err" 3))
+(define (panic-msg-test-module [msg : Bytes]) : Module
   (match-define c-msg (tname #"msg"))
-  (make-test-module
-    (varargs list
-      (function-definition
-        (tname #"main")
-        (void-type)
-        (varargs list args-v in-v out-v err-v)
-        (empty)
-        (var-number 4)
-        (begin-expr
-          (varargs list
-            (call-function-expr #f (prim-name #"panic")
-              (varargs list (global-var-expr c-msg))))
-          (int-literal 0))))
-    (varargs list (bytes-constant c-msg #"boom"))))
+  (make-main-test-module
+    4
+    (begin-expr
+      (varargs list
+        (call-function-expr #f (prim-name #"panic")
+          (varargs list (global-var-expr c-msg))))
+      (int-literal 0))
+    (varargs list (bytes-constant c-msg msg))))
+
+(define (panic-nl-test-module) : Module
+  (panic-msg-test-module #"boom"))
 
 (define (check-non-fs-strips-fs-imports) : (Maybe FailedAssertion)
   (match-define bs (compile-test-module->wasm-bytes (non-fs-test-module)))
@@ -984,7 +938,7 @@
      (expect-equal/boolean (bytes-contains? bs #"WASM_DCE_DEAD_MARKER_987654") #f)]))
 
 (define (check-multi-mod-a-object) : (Maybe FailedAssertion)
-  (case (roundtrip-wasm-object (compile-module->wasm-object (multi-mod-a)))
+  (case (roundtrip-wasm-object (compile-module->wasm-object/panic (multi-mod-a)))
     [(left err) (just (failure err))]
     [(right obj)
      (match-define imps (wasm-object-imports obj))
@@ -992,6 +946,7 @@
      (match-define syms (wasm-object-symbols obj))
      ((and-check
         (varargs list
+          (lambda () (expect-equal/int (length (wasm-object-types obj)) 1))
           (lambda () (expect-equal/int (length imps) 2))
           (lambda () (expect-equal/boolean (has-env-import? imps #"__indirect_function_table") #t))
           (lambda () (expect-equal/boolean (has-env-import? imps #"__linear_memory") #t))
@@ -1013,7 +968,7 @@
           (expect-undef-data-sym syms #"yprim_trivial_closure_variant_descriptor"))))]))
 
 (define (check-multi-mod-b-object) : (Maybe FailedAssertion)
-  (case (roundtrip-wasm-object (compile-module->wasm-object (multi-mod-b)))
+  (case (roundtrip-wasm-object (compile-module->wasm-object/panic (multi-mod-b)))
     [(left err) (just (failure err))]
     [(right obj)
      (match-define imps (wasm-object-imports obj))
@@ -1044,28 +999,16 @@
 (define (check-main-stub-object) : (Maybe FailedAssertion)
   (match-define main-clos
     (top-level-name (mod-name (varargs list #"mod_b")) #"main_closure"))
-  (case (roundtrip-wasm-object (compile-main-stub->wasm-object main-clos))
+  (case (roundtrip-wasm-object (compile-wasm-main-stub main-clos))
     [(left err) (just (failure err))]
     [(right obj)
      (match-define globs (wasm-object-globals obj))
      (match-define syms (wasm-object-symbols obj))
      ((and-check
         (varargs list
-          (lambda () (expect-equal/int (length globs) 3))
-          (lambda ()
-            (case globs
-              [(cons (global (global-type mut0 vt0) _)
-                 (cons (global (global-type mut1 vt1) _)
-                   (cons (global (global-type mut2 vt2) _) (empty))))
-               ((and-check
-                  (varargs list
-                    (lambda () (expect-equal/boolean mut0 #t))
-                    (lambda () (expect-equal/boolean (value-type=? vt0 (i64)) #t))
-                    (lambda () (expect-equal/boolean mut1 #t))
-                    (lambda () (expect-equal/boolean (value-type=? vt1 (i32)) #t))
-                    (lambda () (expect-equal/boolean mut2 #t))
-                    (lambda () (expect-equal/boolean (value-type=? vt2 (i32)) #t)))))]
-              [_ (just (failure #"Expected three globals in main-stub"))]))
+          (lambda () (expect-equal/int (length (wasm-object-functions obj)) 1))
+          (lambda () (expect-equal/int (length globs) 0))
+          (lambda () (expect-equal/int (length (wasm-object-data-segments obj)) 0))
           (lambda ()
             (case (find-symbol syms #"_start")
               [(just (wasm-func-symbol flags _ _))
@@ -1075,47 +1018,50 @@
                     (lambda () (expect-equal/boolean (wasm-sym-exported? flags) #t))
                     (lambda () (expect-equal/boolean (wasm-sym-no-strip? flags) #t)))))]
               [_ (just (failure #"Missing _start function symbol"))]))
-          (expect-defined-func-sym syms #"__yaspl_alloc")
-          (expect-defined-func-sym syms #"__yaspl_bytes_eq")
-          (expect-defined-func-sym syms #"__yaspl_cstr_len")
-          (expect-defined-func-sym syms #"__yaspl_init_preopens")
+          (lambda ()
+            (case (find-symbol syms #"__yaspl_alloc")
+              [(just (wasm-func-symbol flags _ _))
+               (expect-equal/boolean (wasm-sym-undefined? flags) #t)]
+              [_ (just (failure #"Missing undef __yaspl_alloc func symbol"))]))
+          (lambda ()
+            (case (find-symbol syms #"yprim_make_bytes")
+              [(just (wasm-func-symbol flags _ _))
+               (expect-equal/boolean (wasm-sym-undefined? flags) #t)]
+              [_ (just (failure #"Missing undef yprim_make_bytes func symbol"))]))
           (lambda ()
             (case (find-symbol syms #"__yaspl_heap_ptr")
               [(just (wasm-global-symbol flags _ _))
-               (expect-equal/boolean (wasm-sym-undefined? flags) #f)]
-              [_ (just (failure #"Missing __yaspl_heap_ptr global symbol"))]))
-          (lambda ()
-            (case (find-symbol syms #"__yaspl_cwd_preopen_fd")
-              [(just (wasm-global-symbol flags _ _))
-               (expect-equal/boolean (wasm-sym-undefined? flags) #f)]
-              [_ (just (failure #"Missing __yaspl_cwd_preopen_fd global symbol"))]))
-          (lambda ()
-            (case (find-symbol syms #"__yaspl_root_preopen_fd")
-              [(just (wasm-global-symbol flags _ _))
-               (expect-equal/boolean (wasm-sym-undefined? flags) #f)]
-              [_ (just (failure #"Missing __yaspl_root_preopen_fd global symbol"))]))
+               (expect-equal/boolean (wasm-sym-undefined? flags) #t)]
+              [_ (just (failure #"Missing undef __yaspl_heap_ptr global symbol"))]))
           (expect-undef-data-sym syms #"__heap_base")
           (expect-undef-data-sym syms #"ymod_U_b_main_U_closure"))))]))
 
 (define (check-empty-module-object-and-link) : (Maybe FailedAssertion)
   (match-define empty-mod (make-test-module (empty) (empty)))
-  (case (roundtrip-wasm-object (compile-module->wasm-object empty-mod))
+  (case (roundtrip-wasm-object (compile-module->wasm-object/panic empty-mod))
     [(left err) (just (failure err))]
     [(right obj)
      (match-define main-clos
        (top-level-name (mod-name (varargs list #"mod_b")) #"main_closure"))
      (match-define empty-bytes (serialize-wasm-object/panic obj))
-     (match-define obj-a-bytes (serialize-wasm-object/panic (compile-module->wasm-object (multi-mod-a))))
-     (match-define obj-b-bytes (serialize-wasm-object/panic (compile-module->wasm-object (multi-mod-b))))
-     (match-define stub-bytes (serialize-wasm-object/panic (compile-main-stub->wasm-object main-clos)))
+     (match-define obj-a-bytes
+       (serialize-wasm-object/panic (compile-module->wasm-object/panic (multi-mod-a))))
+     (match-define obj-b-bytes
+       (serialize-wasm-object/panic (compile-module->wasm-object/panic (multi-mod-b))))
+     (match-define rt-bytes (serialize-wasm-object/panic (compile-wasm-runtime->wasm-object)))
+     (match-define prim-bytes
+       (serialize-wasm-object/panic (compile-module->wasm-object/panic (prim-intermediate-module))))
+     (match-define stub-bytes (serialize-wasm-object/panic (compile-wasm-main-stub main-clos)))
      ((and-check
         (varargs list
+          (lambda () (expect-equal/int (length (wasm-object-types obj)) 0))
           (lambda () (expect-equal/int (length (wasm-object-imports obj)) 2))
           (lambda () (expect-equal/int (length (wasm-object-functions obj)) 0))
           (lambda () (expect-equal/int (length (wasm-object-data-segments obj)) 0))
           (lambda () (expect-equal/int (length (wasm-object-symbols obj)) 0))
           (lambda ()
-            (case (link-wasm-object-files (varargs list empty-bytes obj-a-bytes obj-b-bytes stub-bytes))
+            (case (link-wasm-object-files
+                    (varargs list empty-bytes obj-a-bytes obj-b-bytes rt-bytes prim-bytes stub-bytes))
               [(left err) (just (failure err))]
               [(right bs)
                (case (parse-wasm-sections bs)
@@ -1141,24 +1087,212 @@
             (bytes-case-clause c-lit (int-literal 1))
             (default-case-clause (int-literal 0)))))
       (varargs list (bytes-constant c-lit #"ok"))))
-  (case (roundtrip-wasm-object (compile-module->wasm-object mod))
+  (case (roundtrip-wasm-object (compile-module->wasm-object/panic mod))
     [(left err) (just (failure err))]
     [(right obj)
      (match-define imps (wasm-object-imports obj))
      (match-define mod-bytes (serialize-wasm-object/panic obj))
+     (match-define rt-bytes (serialize-wasm-object/panic (compile-wasm-runtime->wasm-object)))
+     (match-define prim-bytes
+       (serialize-wasm-object/panic (compile-module->wasm-object/panic (prim-intermediate-module))))
      (match-define stub-bytes
-       (serialize-wasm-object/panic (compile-main-stub->wasm-object (tname #"main_closure"))))
+       (serialize-wasm-object/panic (compile-wasm-main-stub (tname #"main_closure"))))
      ((and-check
         (varargs list
           (lambda () (expect-equal/boolean (has-env-import? imps #"__yaspl_bytes_eq") #t))
           (lambda () (expect-equal/boolean (has-env-import? imps #"__yaspl_alloc") #f))
           (lambda ()
-            (case (link-wasm-object-files (varargs list mod-bytes stub-bytes))
+            (case (link-wasm-object-files (varargs list mod-bytes rt-bytes prim-bytes stub-bytes))
               [(left err) (just (failure err))]
               [(right bs)
                (case (parse-wasm-sections bs)
                  [(left err) (just (failure err))]
                  [(right _) (nothing)])])))))]))
+
+(define (variant5-br-table-test-module) : Module
+  (match-define x (v #"x" 0))
+  (match-define a (v #"a" 1))
+  (match-define b (v #"b" 2))
+  (match-define y (v #"y" 3))
+  (match-define j-out (v #"j_out" 4))
+  (match-define args-v (v #"args" 5))
+  (match-define in-v (v #"in" 6))
+  (match-define out-v (v #"out" 7))
+  (match-define err-v (v #"err" 8))
+  (match-define desc (tname #"v5_desc"))
+  (match-define vname (tname #"v5_name"))
+  (match-define dispatch-fn (tname #"dispatch"))
+  (match-define dispatch-body
+    (join-point-expr j-out
+      (int-literal 77)
+      (variant-case-expr (local-var-expr x)
+        (varargs list
+          (variant-case-clause (variant-destruction-info (u8 1) (empty) (empty)) (empty)
+            (int-literal 10))
+          (variant-case-clause
+            (variant-destruction-info (u8 2) (empty) (varargs list (lifted-int 0)))
+            (varargs list a)
+            (prim-numeric-bin-op (add-op) (local-var-expr a) (int-literal 20)))
+          (variant-case-clause
+            (variant-destruction-info (u8 4) (empty) (varargs list (lifted-int 1) (lifted-int 0)))
+            (varargs list a b)
+            (prim-numeric-bin-op (add-op)
+              (prim-numeric-bin-op (mult-op) (local-var-expr a) (int-literal 10))
+              (local-var-expr b)))
+          (variant-case-clause
+            (variant-destruction-info (u8 6) (empty) (varargs list (lifted-int 0)))
+            (varargs list y)
+            (begin-expr (varargs list (join-expr j-out)) (int-literal 999))))
+        (just (default-case-clause (int-literal 99))))))
+  (match-define call0
+    (call-function-expr #f dispatch-fn
+      (varargs list (make-variant-expr (variant-construction-info (u8 0) desc (empty)) (empty)))))
+  (match-define call1
+    (call-function-expr #f dispatch-fn
+      (varargs list (make-variant-expr (variant-construction-info (u8 1) desc (empty)) (empty)))))
+  (match-define call2
+    (call-function-expr #f dispatch-fn
+      (varargs list
+        (make-variant-expr
+          (variant-construction-info (u8 2) desc (varargs list (lifted-int 0)))
+          (varargs list (int-literal 5))))))
+  (match-define call3
+    (call-function-expr #f dispatch-fn
+      (varargs list (make-variant-expr (variant-construction-info (u8 3) desc (empty)) (empty)))))
+  (match-define call4
+    (call-function-expr #f dispatch-fn
+      (varargs list
+        (make-variant-expr
+          (variant-construction-info (u8 4) desc (varargs list (lifted-int 1) (lifted-int 0)))
+          (varargs list (int-literal 3) (int-literal 4))))))
+  (match-define call6
+    (call-function-expr #f dispatch-fn
+      (varargs list
+        (make-variant-expr
+          (variant-construction-info (u8 6) desc (varargs list (lifted-int 0)))
+          (varargs list (int-literal 0))))))
+  (match-define call8
+    (call-function-expr #f dispatch-fn
+      (varargs list (make-variant-expr (variant-construction-info (u8 8) desc (empty)) (empty)))))
+  (match-define sum-expr
+    (prim-numeric-bin-op (add-op)
+      (prim-numeric-bin-op (add-op)
+        (prim-numeric-bin-op (add-op) call0 call1)
+        (prim-numeric-bin-op (add-op) call2 call3))
+      (prim-numeric-bin-op (add-op)
+        (prim-numeric-bin-op (add-op) call4 call6)
+        call8)))
+  (make-test-module
+    (varargs list
+      (function-definition dispatch-fn (void-type) (varargs list x) (empty) (var-number 5) dispatch-body)
+      (function-definition (tname #"main") (void-type)
+        (varargs list args-v in-v out-v err-v) (empty) (var-number 9)
+        (if-expr (prim-comparison-bin-op (equal-op) sum-expr (int-literal 443))
+          (int-literal 0)
+          (int-literal 1))))
+    (varargs list
+      (bytes-constant vname #"v5")
+      (variant-descriptor-constant desc vname 0 2))))
+
+(define (check-variant5-br-table-bytecode) : (Maybe FailedAssertion)
+  (case (compile-module->wasm-object (variant5-br-table-test-module))
+    [(left err) (just (failure err))]
+    [(right obj)
+     (case (wasm-object-functions obj)
+       [(cons fn0 _)
+        (expect-equal/boolean (bytes-contains? (wasm-object-function-body fn0) #"\x0E") #t)]
+       [(empty) (just (failure #"Missing dispatch function in variant5-br-table-test-module"))])]))
+
+(define (expect-compile-left [mod : Module] [needle : Bytes]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (compile-module->wasm-object mod)
+      [(right _) (just (failure (bytes-append (varargs list #"Expected compile failure: " needle))))]
+      [(left err) (expect-equal/boolean (bytes-contains? err needle) #t)])))
+
+(define (check-compile-errors) : (Maybe FailedAssertion)
+  (match-define x (v #"x" 0))
+  (match-define ext-fn (top-level-name (mod-name (varargs list #"ext")) #"fn"))
+  (match-define vname (tname #"vn"))
+  (match-define desc (tname #"dc"))
+  (match-define dup-func-mod
+    (make-test-module
+      (varargs list
+        (function-definition (tname #"f") (void-type) (empty) (empty) (var-number 0) (int-literal 1))
+        (function-definition (tname #"f") (void-type) (empty) (empty) (var-number 0) (int-literal 2)))
+      (empty)))
+  (match-define dup-const-mod
+    (make-test-module
+      (empty)
+      (varargs list
+        (bytes-constant (tname #"c") #"a")
+        (bytes-constant (tname #"c") #"b"))))
+  (match-define arity-conflict-mod
+    (make-test-module
+      (varargs list
+        (function-definition (tname #"f") (void-type) (empty) (empty) (var-number 0)
+          (begin-expr
+            (varargs list (call-function-expr #f ext-fn (varargs list (int-literal 1))))
+            (call-function-expr #f ext-fn (varargs list (int-literal 1) (int-literal 2))))))
+      (empty)))
+  (match-define closure-arity-mod
+    (make-test-module
+      (empty)
+      (varargs list (closure-constant (tname #"ext_clos") ext-fn))))
+  (match-define unbound-local-mod
+    (make-test-module
+      (varargs list
+        (function-definition (tname #"f") (void-type) (empty) (empty) (var-number 0)
+          (local-var-expr x)))
+      (empty)))
+  (match-define unbound-join-mod
+    (make-test-module
+      (varargs list
+        (function-definition (tname #"f") (void-type) (empty) (empty) (var-number 0)
+          (join-expr x)))
+      (empty)))
+  (match-define bad-variant-count-mod
+    (make-test-module
+      (varargs list
+        (function-definition (tname #"f") (void-type) (empty) (empty) (var-number 0)
+          (make-variant-expr
+            (variant-construction-info (u8 0) desc (empty))
+            (varargs list (int-literal 1)))))
+      (varargs list
+        (bytes-constant vname #"v")
+        (variant-descriptor-constant desc vname 0 1))))
+  (match-define bad-field-ref-mod
+    (make-test-module
+      (varargs list
+        (function-definition (tname #"f") (void-type) (varargs list x) (empty) (var-number 1)
+          (variant-field-ref-expr
+            (local-var-expr x)
+            1
+            (variant-destruction-info (u8 0) (empty) (empty)))))
+      (empty)))
+  (match-define bad-variant-bind-mod
+    (make-test-module
+      (varargs list
+        (function-definition (tname #"f") (void-type) (varargs list x) (empty) (var-number 1)
+          (variant-case-expr (local-var-expr x)
+            (varargs list
+              (variant-case-clause
+                (variant-destruction-info (u8 0) (empty) (empty))
+                (varargs list x)
+                (int-literal 0)))
+            (nothing))))
+      (empty)))
+  ((and-check
+     (varargs list
+       (expect-compile-left dup-func-mod #"Duplicate function definition")
+       (expect-compile-left dup-const-mod #"Duplicate constant definition")
+       (expect-compile-left arity-conflict-mod #"Conflicting arities for external function")
+       (expect-compile-left closure-arity-mod
+         #"Unknown arity for external function referenced only by closure")
+       (expect-compile-left unbound-local-mod #"Unbound local var")
+       (expect-compile-left unbound-join-mod #"Unbound join var")
+       (expect-compile-left bad-variant-count-mod #"Mismatched variant field count")
+       (expect-compile-left bad-field-ref-mod #"Source field index out of bounds")
+       (expect-compile-left bad-variant-bind-mod #"Variant field index out of bounds")))))
 
 (define (check-multi-module-sections) : (Maybe FailedAssertion)
   (match-define bs (compile-multi-module-wasm-bytes))
@@ -1181,57 +1315,367 @@
               [(just _) (nothing)]))
           (lambda () (expect-equal/boolean (bytes-contains? bs #"hello-wasm") #t)))))]))
 
-(define (compile-case-bytes [name : Bytes]) : (Maybe Bytes)
-  (cond
-    [(bytes=? name #"arith")
-     (just (compile-test-module->wasm-bytes (arith-test-module)))]
-    [(bytes=? name #"join")
-     (just (compile-test-module->wasm-bytes (join-test-module)))]
-    [(bytes=? name #"bytes")
-     (just (compile-test-module->wasm-bytes (bytes-test-module)))]
-    [(bytes=? name #"adt")
-     (just (compile-test-module->wasm-bytes (adt-test-module)))]
-    [(bytes=? name #"closures")
-     (just (compile-test-module->wasm-bytes (closures-test-module)))]
-    [(bytes=? name #"tailrec")
-     (just (compile-test-module->wasm-bytes (tailrec-test-module)))]
-    [(bytes=? name #"wasi_io")
-     (just (compile-test-module->wasm-bytes (wasi-io-test-module)))]
-    [(bytes=? name #"io_prims")
-     (just (compile-test-module->wasm-bytes (io-prims-test-module)))]
-    [(bytes=? name #"call6")
-     (just (compile-test-module->wasm-bytes (call6-closure-test-module)))]
-    [(bytes=? name #"trap_neg_make_bytes")
-     (just (compile-test-module->wasm-bytes (trap-neg-make-bytes-test-module)))]
-    [(bytes=? name #"trap_4gib_make_bytes")
-     (just (compile-test-module->wasm-bytes (trap-4gib-make-bytes-test-module)))]
-    [(bytes=? name #"trap_oob_write_bytes")
-     (just (compile-test-module->wasm-bytes (trap-oob-write-bytes-test-module)))]
-    [(bytes=? name #"trap_oob_bytes_ref")
-     (just (compile-test-module->wasm-bytes (trap-oob-bytes-ref-test-module)))]
-    [(bytes=? name #"multi_module")
-     (just (compile-multi-module-wasm-bytes))]
-    [(bytes=? name #"abi")
-     (just (compile-test-module->wasm-bytes (abi-test-module)))]
-    [(bytes=? name #"try_read_err")
-     (just (compile-test-module->wasm-bytes (try-read-err-test-module)))]
-    [(bytes=? name #"cli_io")
-     (just (compile-test-module->wasm-bytes (cli-io-test-module)))]
-    [(bytes=? name #"dce")
-     (just (compile-test-module->wasm-bytes (dce-test-module)))]
-    [(bytes=? name #"panic_nl")
-     (just (compile-test-module->wasm-bytes (panic-nl-test-module)))]
-    [(bytes=? name #"fs_open")
-     (just (compile-test-module->wasm-bytes (fs-open-test-module)))]
-    [(bytes=? name #"open_root")
-     (just (compile-test-module->wasm-bytes (fs-open-path-test-module #"/")))]
-    [(bytes=? name #"open_root_multi")
-     (just (compile-test-module->wasm-bytes (fs-open-path-test-module #"///")))]
-    [else (nothing)]))
+(define (max2-mem-limit-object) : WasmObject
+  (wasm-object
+    (empty)
+    (varargs list (import #"env" #"__linear_memory" (memory-import (limits-min-max 1 2))))
+    (empty) (empty) (empty) (empty) (empty)))
 
-(define (check-wasm-header [name : Bytes]) : (-> (Maybe FailedAssertion))
+(define (panic-empty-test-module) : Module
+  (panic-msg-test-module #""))
+
+(define (trap-oob-bytes-set-test-module) : Module
+  (match-define b-v (v #"b" 4))
+  (make-main-test-module 5
+    (let-expr b-v
+      (call-function-expr #f (prim-name #"make_bytes") (varargs list (int-literal 3)))
+      (begin-expr
+        (varargs list (bytes-set!-expr (local-var-expr b-v) (int-literal 3) (int-literal 65)))
+        (int-literal 0)))
+    (empty)))
+
+(define (trap-neg-bytes-set-test-module) : Module
+  (match-define b-v (v #"b" 4))
+  (make-main-test-module 5
+    (let-expr b-v
+      (call-function-expr #f (prim-name #"make_bytes") (varargs list (int-literal 3)))
+      (begin-expr
+        (varargs list
+          (bytes-set!-expr (local-var-expr b-v) (int-literal (- 0 1)) (int-literal 65)))
+        (int-literal 0)))
+    (empty)))
+
+(define (trap-neg-bytes-ref-test-module) : Module
+  (match-define c-abc (tname #"c_abc"))
+  (make-main-test-module 4
+    (bytes-ref-expr (global-var-expr c-abc) (int-literal (- 0 1)))
+    (varargs list (bytes-constant c-abc #"abc"))))
+
+(define (trap-oob-read-bytes-test-module) : Module
+  (match-define b-v (v #"b" 4))
+  (make-main-test-module 5
+    (let-expr b-v
+      (call-function-expr #f (prim-name #"make_bytes") (varargs list (int-literal 4)))
+      (call-function-expr #f (prim-name #"read_bytes")
+        (varargs list
+          (local-var-expr b-v)
+          (local-var-expr (v #"in" 1))
+          (int-literal 0)
+          (int-literal 10))))
+    (empty)))
+
+(define (trap-oob-try-read-bytes-test-module) : Module
+  (match-define b-v (v #"b" 4))
+  (make-main-test-module 5
+    (let-expr b-v
+      (call-function-expr #f (prim-name #"make_bytes") (varargs list (int-literal 4)))
+      (call-function-expr #f (prim-name #"try_read_bytes")
+        (varargs list
+          (local-var-expr b-v)
+          (local-var-expr (v #"in" 1))
+          (int-literal 3)
+          (int-literal 1))))
+    (empty)))
+
+(define (trap-neg-start-write-bytes-test-module) : Module
+  (match-define b-v (v #"b" 4))
+  (make-main-test-module 5
+    (let-expr b-v
+      (call-function-expr #f (prim-name #"make_bytes") (varargs list (int-literal 4)))
+      (call-function-expr #f (prim-name #"write_bytes")
+        (varargs list
+          (local-var-expr b-v)
+          (local-var-expr (v #"out" 2))
+          (int-literal (- 0 1))
+          (int-literal 2))))
+    (empty)))
+
+(define (trap-huge-make-bytes-test-module) : Module
+  (make-main-test-module 4
+    (begin-expr
+      (varargs list
+        (call-function-expr #f (prim-name #"make_bytes") (varargs list (int-literal #x100000000))))
+      (int-literal 0))
+    (empty)))
+
+(define (trap-overflow-alloc-test-module) : Module
+  (make-main-test-module 4
+    (begin-expr
+      (varargs list
+        (call-function-expr #f (prim-name #"make_bytes") (varargs list (int-literal #xFFFFFC00))))
+      (int-literal 0))
+    (empty)))
+
+(define (oom-memory-grow-test-module) : Module
+  (make-main-test-module 4
+    (begin-expr
+      (varargs list
+        (call-function-expr #f (prim-name #"make_bytes") (varargs list (int-literal 200000))))
+      (int-literal 0))
+    (empty)))
+
+(define (trap-prim1-test-module [pname : Bytes] [arg : Int]) : Module
+  (make-main-test-module 4
+    (call-function-expr #f (prim-name pname) (varargs list (int-literal arg)))
+    (empty)))
+
+(define (trap-halt-test-module) : Module
+  (make-main-test-module 4 (halt-expr) (empty)))
+
+(define (trap-unsupported-prim-test-module) : Module
+  (make-main-test-module 4
+    (call-function-expr #f (prim-name #"socket")
+      (varargs list (int-literal 0) (int-literal 0) (int-literal 0)))
+    (empty)))
+
+(define (mk-bytes3-expr [bv : Var] [c0 : Int] [c1 : Int] [c2 : Int] [body : Expression])
+  : Expression
+  (let-expr bv
+    (call-function-expr #f (prim-name #"make_bytes") (varargs list (int-literal 3)))
+    (begin-expr
+      (varargs list
+        (bytes-set!-expr (local-var-expr bv) (int-literal 0) (int-literal c0))
+        (bytes-set!-expr (local-var-expr bv) (int-literal 1) (int-literal c1))
+        (bytes-set!-expr (local-var-expr bv) (int-literal 2) (int-literal c2)))
+      body)))
+
+(define (assert-bytes-eq-expr
+          [expr : Expression]
+          [const-name : TopLevelName]
+          [expected-match? : Boolean]
+          [fail-code : Int]
+          [next : Expression]) : Expression
+  (bytes-case-expr expr
+    (bytes-case-clause const-name (if expected-match? next (int-literal fail-code)))
+    (default-case-clause (if expected-match? (int-literal fail-code) next))))
+
+(define (bytes-eq-edge-test-module) : Module
+  (match-define b-empty (v #"b_empty" 4))
+  (match-define b-ab (v #"b_ab" 5))
+  (match-define b-xbc (v #"b_xbc" 6))
+  (match-define b-abx (v #"b_abx" 7))
+  (match-define b-abc (v #"b_abc" 8))
+  (match-define c-abc (tname #"c_abc"))
+  (match-define c-empty (tname #"c_empty"))
+  (match-define tail-checks
+    (assert-bytes-eq-expr (global-var-expr c-abc) c-abc #t 1
+      (assert-bytes-eq-expr (local-var-expr b-empty) c-empty #t 2
+        (assert-bytes-eq-expr (local-var-expr b-ab) c-abc #f 3
+          (assert-bytes-eq-expr (local-var-expr b-xbc) c-abc #f 4
+            (assert-bytes-eq-expr (local-var-expr b-abx) c-abc #f 5
+              (assert-bytes-eq-expr (local-var-expr b-abc) c-abc #t 6
+                (if-expr
+                  (prim-comparison-bin-op (equal-op)
+                    (call-function-expr #f (prim-name #"u32")
+                      (varargs list (int-literal #x100000005)))
+                    (int-literal 5))
+                  (if-expr
+                    (prim-comparison-bin-op (equal-op)
+                      (call-function-expr #f (prim-name #"u64") (varargs list (int-literal 42)))
+                      (int-literal 42))
+                    (if-expr
+                      (prim-comparison-bin-op (equal-op)
+                        (call-function-expr #f (prim-name #"u64_s64") (varargs list (int-literal 42)))
+                        (int-literal 42))
+                      (int-literal 0)
+                      (int-literal 9))
+                    (int-literal 8))
+                  (int-literal 7)))))))))
+  (match-define body
+    (let-expr b-empty
+      (call-function-expr #f (prim-name #"make_bytes") (varargs list (int-literal 0)))
+      (let-expr b-ab
+        (call-function-expr #f (prim-name #"make_bytes") (varargs list (int-literal 2)))
+        (begin-expr
+          (varargs list
+            (bytes-set!-expr (local-var-expr b-ab) (int-literal 0) (int-literal 97))
+            (bytes-set!-expr (local-var-expr b-ab) (int-literal 1) (int-literal 98)))
+          (mk-bytes3-expr b-xbc 120 98 99
+            (mk-bytes3-expr b-abx 97 98 120
+              (mk-bytes3-expr b-abc 97 98 99 tail-checks)))))))
+  (make-main-test-module 9 body
+    (varargs list
+      (bytes-constant c-abc #"abc")
+      (bytes-constant c-empty #""))))
+
+(define (variant-edge-test-module) : Module
+  (match-define x (v #"x" 0))
+  (match-define a (v #"a" 1))
+  (match-define f0 (v #"f0" 4))
+  (match-define f1 (v #"f1" 5))
+  (match-define vname (tname #"ve_vname"))
+  (match-define desc (tname #"ve_desc"))
+  (match-define idx2 (varargs list (lifted-int 0) (lifted-int 1)))
+  (match-define idx1 (varargs list (lifted-int 0)))
+  (match-define mk-v
+    (lambda ([tag : Int] [v0 : Int] [v1 : Int]) : Expression
+      (make-variant-expr
+        (variant-construction-info (u8 tag) desc idx2)
+        (varargs list (int-literal v0) (int-literal v1)))))
+  (match-define dispatch2-fn (tname #"dispatch2"))
+  (match-define dispatch2-body
+    (variant-case-expr (local-var-expr x)
+      (varargs list
+        (variant-case-clause (variant-destruction-info (u8 1) (empty) idx1) (varargs list a)
+          (prim-numeric-bin-op (add-op) (local-var-expr a) (int-literal 10)))
+        (variant-case-clause (variant-destruction-info (u8 2) (empty) idx1) (varargs list a)
+          (prim-numeric-bin-op (add-op) (local-var-expr a) (int-literal 20))))
+      (just (default-case-clause (int-literal 99)))))
+  (match-define dispatch-hi-if-fn (tname #"dispatch_hi_if"))
+  (match-define dispatch-hi-if-body
+    (variant-case-expr (local-var-expr x)
+      (varargs list
+        (variant-case-clause (variant-destruction-info (u8 10) (empty) idx1) (varargs list a)
+          (prim-numeric-bin-op (add-op) (local-var-expr a) (int-literal 10)))
+        (variant-case-clause (variant-destruction-info (u8 200) (empty) idx1) (varargs list a)
+          (prim-numeric-bin-op (add-op) (local-var-expr a) (int-literal 200)))
+        (variant-case-clause (variant-destruction-info (u8 255) (empty) idx1) (varargs list a)
+          (prim-numeric-bin-op (add-op) (local-var-expr a) (int-literal 255))))
+      (just (default-case-clause (int-literal 77)))))
+  (match-define dispatch-hi-br-fn (tname #"dispatch_hi_br"))
+  (match-define dispatch-hi-br-body
+    (variant-case-expr (local-var-expr x)
+      (varargs list
+        (variant-case-clause (variant-destruction-info (u8 10) (empty) idx1) (varargs list a)
+          (prim-numeric-bin-op (add-op) (local-var-expr a) (int-literal 100)))
+        (variant-case-clause (variant-destruction-info (u8 11) (empty) idx1) (varargs list a)
+          (prim-numeric-bin-op (add-op) (local-var-expr a) (int-literal 110)))
+        (variant-case-clause (variant-destruction-info (u8 13) (empty) idx1) (varargs list a)
+          (prim-numeric-bin-op (add-op) (local-var-expr a) (int-literal 130)))
+        (variant-case-clause (variant-destruction-info (u8 15) (empty) idx1) (varargs list a)
+          (prim-numeric-bin-op (add-op) (local-var-expr a) (int-literal 150))))
+      (just (default-case-clause (int-literal 88)))))
+  (match-define single-expr
+    (variant-case-expr (mk-v 1 10 20)
+      (varargs list
+        (variant-case-clause (variant-destruction-info (u8 1) (empty) idx2) (varargs list f0 f1)
+          (prim-numeric-bin-op (add-op) (local-var-expr f0) (local-var-expr f1))))
+      (nothing)))
+  (match-define sum2-expr
+    (prim-numeric-bin-op (add-op)
+      (call-function-expr #f dispatch2-fn (varargs list (mk-v 1 1 0)))
+      (prim-numeric-bin-op (add-op)
+        (call-function-expr #f dispatch2-fn (varargs list (mk-v 2 2 0)))
+        (call-function-expr #f dispatch2-fn (varargs list (mk-v 0 0 0))))))
+  (match-define sum-hi-if-expr
+    (prim-numeric-bin-op (add-op)
+      (prim-numeric-bin-op (add-op)
+        (call-function-expr #f dispatch-hi-if-fn (varargs list (mk-v 10 1 0)))
+        (call-function-expr #f dispatch-hi-if-fn (varargs list (mk-v 200 2 0))))
+      (prim-numeric-bin-op (add-op)
+        (call-function-expr #f dispatch-hi-if-fn (varargs list (mk-v 255 3 0)))
+        (call-function-expr #f dispatch-hi-if-fn (varargs list (mk-v 9 4 0))))))
+  (match-define sum-hi-br-expr
+    (prim-numeric-bin-op (add-op)
+      (prim-numeric-bin-op (add-op)
+        (prim-numeric-bin-op (add-op)
+          (call-function-expr #f dispatch-hi-br-fn (varargs list (mk-v 5 0 0)))
+          (call-function-expr #f dispatch-hi-br-fn (varargs list (mk-v 10 1 0))))
+        (prim-numeric-bin-op (add-op)
+          (call-function-expr #f dispatch-hi-br-fn (varargs list (mk-v 12 0 0)))
+          (call-function-expr #f dispatch-hi-br-fn (varargs list (mk-v 13 2 0)))))
+      (prim-numeric-bin-op (add-op)
+        (call-function-expr #f dispatch-hi-br-fn (varargs list (mk-v 15 3 0)))
+        (call-function-expr #f dispatch-hi-br-fn (varargs list (mk-v 200 0 0))))))
+  (match-define main-body
+    (if-expr (prim-comparison-bin-op (equal-op) single-expr (int-literal 30))
+      (if-expr (prim-comparison-bin-op (equal-op) sum2-expr (int-literal 132))
+        (if-expr (prim-comparison-bin-op (equal-op) sum-hi-if-expr (int-literal 548))
+          (if-expr (prim-comparison-bin-op (equal-op) sum-hi-br-expr (int-literal 650))
+            (int-literal 0)
+            (int-literal 4))
+          (int-literal 3))
+        (int-literal 2))
+      (int-literal 1)))
+  (make-test-module
+    (varargs list
+      (function-definition dispatch2-fn (void-type) (varargs list x) (empty) (var-number 2)
+        dispatch2-body)
+      (function-definition dispatch-hi-if-fn (void-type) (varargs list x) (empty) (var-number 2)
+        dispatch-hi-if-body)
+      (function-definition dispatch-hi-br-fn (void-type) (varargs list x) (empty) (var-number 2)
+        dispatch-hi-br-body)
+      (function-definition (tname #"main") (void-type)
+        (varargs list (v #"args" 0) (v #"in" 1) (v #"out" 2) (v #"err" 3))
+        (empty) (var-number 6) main-body))
+    (varargs list
+      (bytes-constant vname #"ve")
+      (variant-descriptor-constant desc vname 0 2))))
+
+(define (compile-case-bytes/runtime
+          [rt-obj : WasmObject]
+          [prim-obj : WasmObject]
+          [name : Bytes]) : (Maybe Bytes)
+  (let ([compile-one
+         (lambda ([m : Module]) : (Maybe Bytes)
+           (just
+             (compile-intermediate-modules->wasm-bytes/runtime
+               (varargs list m) (test-mod) #"main_closure" rt-obj prim-obj)))])
+    (cond
+      [(bytes=? name #"arith") (compile-one (arith-test-module))]
+      [(bytes=? name #"join") (compile-one (join-test-module))]
+      [(bytes=? name #"bytes") (compile-one (bytes-test-module))]
+      [(bytes=? name #"adt") (compile-one (adt-test-module))]
+      [(bytes=? name #"closures") (compile-one (closures-test-module))]
+      [(bytes=? name #"tailrec") (compile-one (tailrec-test-module))]
+      [(bytes=? name #"wasi_io") (compile-one (wasi-io-test-module))]
+      [(bytes=? name #"io_prims") (compile-one (io-prims-test-module))]
+      [(bytes=? name #"call6") (compile-one (call6-closure-test-module))]
+      [(bytes=? name #"trap_neg_make_bytes") (compile-one (trap-neg-make-bytes-test-module))]
+      [(bytes=? name #"trap_4gib_make_bytes") (compile-one (trap-4gib-make-bytes-test-module))]
+      [(bytes=? name #"trap_oob_write_bytes") (compile-one (trap-oob-write-bytes-test-module))]
+      [(bytes=? name #"trap_oob_bytes_ref") (compile-one (trap-oob-bytes-ref-test-module))]
+      [(bytes=? name #"multi_module") (just (compile-multi-module-wasm-bytes))]
+      [(bytes=? name #"abi") (compile-one (abi-test-module))]
+      [(bytes=? name #"try_read_err") (compile-one (try-read-err-test-module))]
+      [(bytes=? name #"cli_io") (compile-one (cli-io-test-module))]
+      [(bytes=? name #"dce") (compile-one (dce-test-module))]
+      [(bytes=? name #"panic_nl") (compile-one (panic-nl-test-module))]
+      [(bytes=? name #"panic_empty") (compile-one (panic-empty-test-module))]
+      [(bytes=? name #"trap_oob_bytes_set") (compile-one (trap-oob-bytes-set-test-module))]
+      [(bytes=? name #"trap_neg_bytes_set") (compile-one (trap-neg-bytes-set-test-module))]
+      [(bytes=? name #"trap_neg_bytes_ref") (compile-one (trap-neg-bytes-ref-test-module))]
+      [(bytes=? name #"trap_oob_read_bytes") (compile-one (trap-oob-read-bytes-test-module))]
+      [(bytes=? name #"trap_oob_try_read_bytes") (compile-one (trap-oob-try-read-bytes-test-module))]
+      [(bytes=? name #"trap_neg_start_write_bytes")
+       (compile-one (trap-neg-start-write-bytes-test-module))]
+      [(bytes=? name #"trap_huge_make_bytes") (compile-one (trap-huge-make-bytes-test-module))]
+      [(bytes=? name #"trap_overflow_alloc") (compile-one (trap-overflow-alloc-test-module))]
+      [(bytes=? name #"trap_oom_memory_grow")
+       (just
+         (compile-intermediate-modules->wasm-bytes/extra-objs
+           (varargs list (oom-memory-grow-test-module))
+           (test-mod)
+           #"main_closure"
+           rt-obj
+           prim-obj
+           (varargs list (max2-mem-limit-object))))]
+      [(bytes=? name #"trap_u32_neg") (compile-one (trap-prim1-test-module #"u32" (- 0 1)))]
+      [(bytes=? name #"trap_u64_neg") (compile-one (trap-prim1-test-module #"u64" (- 0 1)))]
+      [(bytes=? name #"trap_u64_s64_neg")
+       (compile-one (trap-prim1-test-module #"u64_s64" (- 0 1)))]
+      [(bytes=? name #"trap_halt") (compile-one (trap-halt-test-module))]
+      [(bytes=? name #"trap_unsupported_prim") (compile-one (trap-unsupported-prim-test-module))]
+      [(bytes=? name #"fs_open") (compile-one (fs-open-test-module))]
+      [(bytes=? name #"open_root") (compile-one (fs-open-path-test-module #"/"))]
+      [(bytes=? name #"open_root_multi") (compile-one (fs-open-path-test-module #"///"))]
+      [(bytes=? name #"variant5_br_table") (compile-one (variant5-br-table-test-module))]
+      [(bytes=? name #"bytes_eq_edge") (compile-one (bytes-eq-edge-test-module))]
+      [(bytes=? name #"variant_edge") (compile-one (variant-edge-test-module))]
+      [else (nothing)])))
+
+(define (compile-case-bytes [name : Bytes]) : (Maybe Bytes)
+  (compile-case-bytes/runtime
+    (compile-wasm-runtime->wasm-object)
+    (compile-module->wasm-object/panic (prim-intermediate-module))
+    name))
+
+(define (check-wasm-header/runtime
+          [rt-obj : WasmObject]
+          [prim-obj : WasmObject]
+          [name : Bytes]) : (-> (Maybe FailedAssertion))
   (lambda ()
-    (case (compile-case-bytes name)
+    (case (compile-case-bytes/runtime rt-obj prim-obj name)
       [(nothing) (just (failure #"Unknown test case"))]
       [(just bs)
        (if (< (bytes-length bs) 8)
@@ -1251,33 +1695,35 @@
           (write-all-bytes wasm-bytes stdout)
           0)])]
     [_
+     (match-define rt-obj (compile-wasm-runtime->wasm-object))
+     (match-define prim-obj (compile-module->wasm-object/panic (prim-intermediate-module)))
      (yunit/main stderr
-       (varargs list
-         (test-case #"compile arith" (check-wasm-header #"arith"))
-         (test-case #"compile join" (check-wasm-header #"join"))
-         (test-case #"compile bytes" (check-wasm-header #"bytes"))
-         (test-case #"compile adt" (check-wasm-header #"adt"))
-         (test-case #"compile closures" (check-wasm-header #"closures"))
-         (test-case #"compile tailrec" (check-wasm-header #"tailrec"))
-         (test-case #"compile wasi_io" (check-wasm-header #"wasi_io"))
-         (test-case #"compile io_prims" (check-wasm-header #"io_prims"))
-         (test-case #"compile call6" (check-wasm-header #"call6"))
-         (test-case #"compile trap_neg_make_bytes" (check-wasm-header #"trap_neg_make_bytes"))
-         (test-case #"compile trap_4gib_make_bytes" (check-wasm-header #"trap_4gib_make_bytes"))
-         (test-case #"compile trap_oob_write_bytes" (check-wasm-header #"trap_oob_write_bytes"))
-         (test-case #"compile trap_oob_bytes_ref" (check-wasm-header #"trap_oob_bytes_ref"))
-         (test-case #"compile abi" (check-wasm-header #"abi"))
-         (test-case #"compile try_read_err" (check-wasm-header #"try_read_err"))
-         (test-case #"compile cli_io" (check-wasm-header #"cli_io"))
-         (test-case #"compile panic_nl" (check-wasm-header #"panic_nl"))
-         (test-case #"compile open_root" (check-wasm-header #"open_root"))
-         (test-case #"compile multi_module closure main stub" (check-wasm-header #"multi_module"))
-         (test-case #"dce prunes unreachable code and data" check-dce)
-         (test-case #"multi_mod_a object roundtrip and symbols" check-multi-mod-a-object)
-         (test-case #"multi_mod_b object roundtrip and imports" check-multi-mod-b-object)
-         (test-case #"main_stub object exports _start and runtime syms" check-main-stub-object)
-         (test-case #"empty module object roundtrip and linking" check-empty-module-object-and-link)
-         (test-case #"bytes_case imports __yaspl_bytes_eq without alloc" check-bytes-case-imports-bytes-eq)
-         (test-case #"linked multi_module contains expected sections" check-multi-module-sections)
-         (test-case #"non-FS binary strips filesystem WASI imports and preopen globals" check-non-fs-strips-fs-imports)
-         (test-case #"FS open_input_file retains only needed WASI imports" check-fs-open-retains-only-needed-imports)))]))
+       (append
+         (map
+           (lambda ([name : Bytes]) : TestCase
+             (test-case
+               (bytes-append (varargs list #"compile " name))
+               (check-wasm-header/runtime rt-obj prim-obj name)))
+           (varargs list
+             #"arith" #"join" #"bytes" #"adt" #"closures" #"tailrec" #"wasi_io" #"io_prims"
+             #"call6" #"trap_neg_make_bytes" #"trap_4gib_make_bytes" #"trap_oob_write_bytes" #"trap_oob_bytes_ref"
+             #"abi" #"try_read_err" #"cli_io" #"panic_nl" #"panic_empty"
+             #"trap_oob_bytes_set" #"trap_neg_bytes_set" #"trap_neg_bytes_ref"
+             #"trap_oob_read_bytes" #"trap_oob_try_read_bytes" #"trap_neg_start_write_bytes"
+             #"trap_huge_make_bytes" #"trap_overflow_alloc" #"trap_oom_memory_grow"
+             #"trap_u32_neg" #"trap_u64_neg" #"trap_u64_s64_neg"
+             #"trap_halt" #"trap_unsupported_prim"
+             #"open_root" #"variant5_br_table" #"bytes_eq_edge" #"variant_edge"
+             #"multi_module"))
+         (varargs list
+           (test-case #"variant5 br_table bytecode contains br_table opcode" check-variant5-br-table-bytecode)
+           (test-case #"intermediate-to-wasm returns Either errors on invalid modules" check-compile-errors)
+           (test-case #"dce prunes unreachable code and data" check-dce)
+           (test-case #"multi_mod_a object roundtrip and symbols" check-multi-mod-a-object)
+           (test-case #"multi_mod_b object roundtrip and imports" check-multi-mod-b-object)
+           (test-case #"main_stub object exports _start and runtime syms" check-main-stub-object)
+           (test-case #"empty module object roundtrip and linking" check-empty-module-object-and-link)
+           (test-case #"bytes_case imports __yaspl_bytes_eq without alloc" check-bytes-case-imports-bytes-eq)
+           (test-case #"linked multi_module contains expected sections" check-multi-module-sections)
+           (test-case #"non-FS binary strips filesystem WASI imports and preopen globals" check-non-fs-strips-fs-imports)
+           (test-case #"FS open_input_file retains only needed WASI imports" check-fs-open-retains-only-needed-imports))))]))

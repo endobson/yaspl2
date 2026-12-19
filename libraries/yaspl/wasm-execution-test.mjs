@@ -1,134 +1,23 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { WASI } from 'node:wasi';
+import {
+  emitWasmBytes,
+  emitWasmFile,
+  resolveRunfilesPath,
+  runWasiFileCase,
+  runWasiTrapBytesCase,
+  withTempDir,
+} from './wasm-test-harness.mjs';
 
-const runfilesDir = process.env.RUNFILES_DIR || process.env.TEST_SRCDIR;
-if (!runfilesDir) {
-  throw new Error('RUNFILES_DIR or TEST_SRCDIR must be set');
-}
-const workspace = process.env.TEST_WORKSPACE || '_main';
-const emitter = path.join(runfilesDir, workspace, 'libraries/yaspl/intermediate-to-wasm-test');
-const wasiRunner = path.join(runfilesDir, workspace, 'libraries/yaspl/wasi-runner.mjs');
+const emitter = resolveRunfilesPath('libraries/yaspl/intermediate-to-wasm-test');
+const wasiRunner = resolveRunfilesPath('libraries/yaspl/wasi-runner.mjs');
 const { createWrappedWasi, retryViaRoot } = await import(pathToFileURL(wasiRunner).href);
 
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wasm-exec-test-'));
-
-function emitWasm(name) {
-  const res = spawnSync(emitter, [name], { encoding: null, maxBuffer: 64 * 1024 * 1024 });
-  assert.equal(res.error, undefined, `Failed to spawn emitter for ${name}: ${res.error}`);
-  assert.equal(res.signal, null, `Emitter killed by signal for ${name}: ${res.signal}`);
-  assert.equal(
-    res.status,
-    0,
-    `Emitter failed for ${name} (exit ${res.status}): ${res.stderr.toString('utf8')}`,
-  );
-  assert.ok(res.stdout.length > 0, `Emitter produced empty output for ${name}`);
-  const wasmFile = path.join(tmpDir, `${name}.wasm`);
-  fs.writeFileSync(wasmFile, res.stdout);
-  return { wasmFile, bytes: res.stdout };
-}
-
-function runWasiCase({
-  name,
-  args = [],
-  stdin = Buffer.alloc(0),
-  expectedExit,
-  expectedStdout = '',
-  expectedStderr = '',
-}) {
-  const { wasmFile } = emitWasm(name);
-  const res = spawnSync(
-    process.execPath,
-    ['--disable-warning=ExperimentalWarning', wasiRunner, wasmFile, ...args],
-    {
-      input: stdin,
-      encoding: null,
-      maxBuffer: 16 * 1024 * 1024,
-    },
-  );
-  assert.equal(res.error, undefined, `Failed to run ${name}: ${res.error}`);
-  assert.equal(res.signal, null, `${name} terminated by signal ${res.signal}`);
-  assert.equal(
-    res.status,
-    expectedExit,
-    `[${name}] expected exit ${expectedExit}, got ${res.status}; stderr=${JSON.stringify(res.stderr.toString('utf8'))}`,
-  );
-  const wantOut = Buffer.isBuffer(expectedStdout) ? expectedStdout : Buffer.from(expectedStdout, 'utf8');
-  const wantErr = Buffer.isBuffer(expectedStderr) ? expectedStderr : Buffer.from(expectedStderr, 'utf8');
-  assert.ok(
-    Buffer.compare(res.stdout, wantOut) === 0,
-    `[${name}] stdout mismatch: expected ${JSON.stringify(wantOut.toString('utf8'))}, got ${JSON.stringify(res.stdout.toString('utf8'))}`,
-  );
-  assert.ok(
-    Buffer.compare(res.stderr, wantErr) === 0,
-    `[${name}] stderr mismatch: expected ${JSON.stringify(wantErr.toString('utf8'))}, got ${JSON.stringify(res.stderr.toString('utf8'))}`,
-  );
-  console.log(`PASS [${name}]: exit=${res.status} stdout=${JSON.stringify(res.stdout.toString('utf8'))}`);
-}
-
-async function runTrapCase(name) {
-  const { bytes } = emitWasm(name);
-  assert.ok(WebAssembly.validate(bytes), `[${name}] WebAssembly.validate failed`);
-  const devNullFd = fs.openSync('/dev/null', 'r');
-  try {
-    const wasi = new WASI({
-      version: 'preview1',
-      returnOnExit: true,
-      args: [`${name}.wasm`, 'arg1'],
-      env: {},
-      stdin: devNullFd,
-    });
-    const { instance } = await WebAssembly.instantiate(bytes, wasi.getImportObject());
-    assert.throws(
-      () => {
-        const code = wasi.start(instance);
-        throw new Error(`Expected WebAssembly.RuntimeError trap, got exit ${code}`);
-      },
-      (err) => err instanceof WebAssembly.RuntimeError,
-    );
-  } finally {
-    fs.closeSync(devNullFd);
-  }
-  console.log(`PASS [${name}]: trapped as expected`);
-}
-
-async function runPanicNewlineCase(name, expectedStderr) {
-  const { bytes } = emitWasm(name);
-  const devNullFd = fs.openSync('/dev/null', 'r');
-  const errFile = path.join(tmpDir, `${name}.stderr`);
-  const errFd = fs.openSync(errFile, 'w');
-  try {
-    const wasi = new WASI({
-      version: 'preview1',
-      returnOnExit: true,
-      args: [`${name}.wasm`],
-      env: {},
-      stdin: devNullFd,
-      stderr: errFd,
-    });
-    const { instance } = await WebAssembly.instantiate(bytes, wasi.getImportObject());
-    assert.throws(
-      () => {
-        const code = wasi.start(instance);
-        throw new Error(`Expected WebAssembly.RuntimeError trap, got exit ${code}`);
-      },
-      (err) => err instanceof WebAssembly.RuntimeError && err.message.includes('unreachable'),
-    );
-  } finally {
-    fs.closeSync(devNullFd);
-    fs.closeSync(errFd);
-  }
-  const actualErr = fs.readFileSync(errFile, 'utf8');
-  assert.equal(actualErr, expectedStderr);
-  console.log(`PASS [${name}]: trapped and wrote ${JSON.stringify(actualErr)}`);
-}
-
 async function runMockPreopenCase({ label, wasmName, preopens, expectedDirFd, expectedPath }) {
-  const { bytes } = emitWasm(wasmName);
+  const bytes = emitWasmBytes(emitter, wasmName);
   let memory = null;
   let openedCall = null;
   const mockWasi = {
@@ -184,7 +73,7 @@ async function runMockPreopenCase({ label, wasmName, preopens, expectedDirFd, ex
   console.log(`PASS [${label}]: dirfd=${openedCall.dirfd} path=${JSON.stringify(openedCall.openedPath)}`);
 }
 
-function runInvalidWasmDiagnosticTest() {
+function runInvalidWasmDiagnosticTest(tmpDir) {
   const badWasm = path.join(tmpDir, 'invalid.wasm');
   fs.writeFileSync(badWasm, Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0xff]));
   const res = spawnSync(
@@ -263,7 +152,7 @@ function runRetryViaRootTests() {
   console.log('PASS [retry_via_root]: normal, fallback, and unsatisfiable cases');
 }
 
-function runWrappedWasiTests() {
+function runWrappedWasiTests(tmpDir) {
   const workDir = path.join(tmpDir, 'wrapped-wasi');
   fs.mkdirSync(path.join(workDir, 'existing-dir'), { recursive: true });
   fs.writeFileSync(path.join(workDir, 'existing.txt'), 'ok');
@@ -383,7 +272,38 @@ function runWrappedWasiTests() {
   }
 }
 
-try {
+
+await withTempDir('wasm-exec-test-', async (tmpDir) => {
+  const runWasiCase = ({ name, args, stdin, expectedExit, expectedStdout, expectedStderr }) => {
+    const { wasmFile } = emitWasmFile(emitter, tmpDir, name);
+    runWasiFileCase({
+      wasiRunner,
+      name,
+      wasmFile,
+      args,
+      stdin,
+      expectedExit,
+      expectedStdout,
+      expectedStderr,
+    });
+  };
+
+  const runTrapCase = (name) =>
+    runWasiTrapBytesCase({
+      name,
+      bytes: emitWasmBytes(emitter, name),
+      args: ['arg1'],
+    });
+
+  const runPanicNewlineCase = (name, expectedStderr) =>
+    runWasiTrapBytesCase({
+      name,
+      bytes: emitWasmBytes(emitter, name),
+      expectedSubstr: 'unreachable',
+      expectedStderr,
+      tmpDir,
+    });
+
   runWasiCase({ name: 'arith', expectedExit: 18 });
   runWasiCase({ name: 'join', expectedExit: 42 });
   runWasiCase({ name: 'bytes', expectedExit: 106, expectedStdout: 'hi' });
@@ -400,6 +320,21 @@ try {
   await runTrapCase('trap_oob_write_bytes');
   await runTrapCase('trap_oob_bytes_ref');
   await runPanicNewlineCase('panic_nl', 'boom\n');
+  await runPanicNewlineCase('panic_empty', '\n');
+  await runTrapCase('trap_oob_bytes_set');
+  await runTrapCase('trap_neg_bytes_set');
+  await runTrapCase('trap_neg_bytes_ref');
+  await runTrapCase('trap_oob_read_bytes');
+  await runTrapCase('trap_oob_try_read_bytes');
+  await runTrapCase('trap_neg_start_write_bytes');
+  await runTrapCase('trap_huge_make_bytes');
+  await runTrapCase('trap_overflow_alloc');
+  await runTrapCase('trap_oom_memory_grow');
+  await runTrapCase('trap_u32_neg');
+  await runTrapCase('trap_u64_neg');
+  await runTrapCase('trap_u64_s64_neg');
+  await runTrapCase('trap_halt');
+  await runTrapCase('trap_unsupported_prim');
   await runMockPreopenCase({
     label: 'preopen_nul_root_single',
     wasmName: 'open_root',
@@ -463,9 +398,9 @@ try {
     expectedDirFd: 8,
     expectedPath: '.',
   });
-  runInvalidWasmDiagnosticTest();
+  runInvalidWasmDiagnosticTest(tmpDir);
   runRetryViaRootTests();
-  runWrappedWasiTests();
+  runWrappedWasiTests(tmpDir);
   runWasiCase({
     name: 'cli_io',
     args: ['a b', 'quote"\''],
@@ -476,6 +411,7 @@ try {
   });
   runWasiCase({ name: 'dce', expectedExit: 27 });
   runWasiCase({ name: 'multi_module', expectedExit: 0, expectedStdout: 'hello-wasm' });
-} finally {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-}
+  runWasiCase({ name: 'variant5_br_table', expectedExit: 0 });
+  runWasiCase({ name: 'bytes_eq_edge', expectedExit: 0 });
+  runWasiCase({ name: 'variant_edge', expectedExit: 0 });
+});

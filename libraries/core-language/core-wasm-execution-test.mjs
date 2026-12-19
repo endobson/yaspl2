@@ -1,30 +1,10 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import path from 'node:path';
+import { emitWasmBytes, resolveRunfilesPath } from '../yaspl/wasm-test-harness.mjs';
 
-const runfilesDir = process.env.RUNFILES_DIR || process.env.TEST_SRCDIR;
-if (!runfilesDir) {
-  throw new Error('RUNFILES_DIR or TEST_SRCDIR must be set');
-}
-const workspace = process.env.TEST_WORKSPACE || '_main';
-const emitter = path.join(runfilesDir, workspace, 'libraries/core-language/lower-to-wasm-test');
-
-function emitWasm(name) {
-  const res = spawnSync(emitter, [name], { encoding: null, maxBuffer: 64 * 1024 * 1024 });
-  assert.equal(res.error, undefined, `Failed to spawn emitter for ${name}: ${res.error}`);
-  assert.equal(res.signal, null, `Emitter killed by signal for ${name}: ${res.signal}`);
-  assert.equal(
-    res.status,
-    0,
-    `Emitter failed for ${name} (exit ${res.status}): ${res.stderr.toString('utf8')}`,
-  );
-  assert.ok(res.stdout.length > 0, `Emitter produced empty output for ${name}`);
-  assert.ok(WebAssembly.validate(res.stdout), `[${name}] WebAssembly.validate failed`);
-  return res.stdout;
-}
+const emitter = resolveRunfilesPath('libraries/core-language/lower-to-wasm-test');
 
 async function runCase(name, expectedResult) {
-  const bytes = emitWasm(name);
+  const bytes = emitWasmBytes(emitter, name);
   const { instance } = await WebAssembly.instantiate(bytes);
   const actual = instance.exports.run();
   assert.equal(
@@ -36,7 +16,7 @@ async function runCase(name, expectedResult) {
 }
 
 async function runTrapCase(name, expectedSubstr) {
-  const bytes = emitWasm(name);
+  const bytes = emitWasmBytes(emitter, name);
   const { instance } = await WebAssembly.instantiate(bytes);
   assert.throws(
     () => {

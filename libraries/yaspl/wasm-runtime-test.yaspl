@@ -1,0 +1,267 @@
+#:module (yaspl wasm-runtime-test)
+#:import {
+  (bytes)
+  (data lifted-primitives)
+  (dict)
+  (either)
+  {(formats web-assembly)
+    {#:types
+      Import}
+    {#:values
+      i32
+      i64
+      value-type=?}
+    {#:patterns
+      global
+      global-type
+      import}}
+  (formats web-assembly-object)
+  (formats web-assembly-object-writer)
+  (list)
+  (maybe)
+  (module-name)
+  (numbers)
+  (prim)
+  (prim-implementation)
+  (prim-names)
+  (set)
+  (top-level-name)
+  {(types)
+    {#:patterns
+      fun-type}}
+  (yaspl mangle-names)
+  (yaspl wasm-main-stub)
+  (yaspl wasm-runtime)
+  (yunit)
+}
+(export
+  (#:values main))
+(types)
+
+(define (roundtrip-wasm-object [obj : WasmObject]) : (Either Bytes WasmObject)
+  (case (serialize-wasm-object obj)
+    [(left err) (left err)]
+    [(right bs) (deserialize-wasm-object bs)]))
+
+(define (has-import? [imps : (List Import)] [target-mod : Bytes] [target-name : Bytes]) : Boolean
+  (case (findf
+          (lambda ([imp : Import]) : Boolean
+            (case imp
+              [(import mod name _)
+               (and (bytes=? mod target-mod) (bytes=? name target-name))]))
+          imps)
+    [(just _) #t]
+    [(nothing) #f]))
+
+(define (find-symbol [syms : (List WasmSymbol)] [target : Bytes]) : (Maybe WasmSymbol)
+  (findf
+    (lambda ([sym : WasmSymbol]) : Boolean
+      (bytes=? (wasm-symbol-name sym) target))
+    syms))
+
+(define (expect-no-symbol [syms : (List WasmSymbol)] [target : Bytes])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (find-symbol syms target)
+      [(nothing) (nothing)]
+      [(just _) (just (failure (bytes-append (varargs list #"Unexpected symbol: " target))))])))
+
+(define (expect-defined-func-sym [syms : (List WasmSymbol)] [target : Bytes])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (find-symbol syms target)
+      [(just (wasm-func-symbol flags _ _))
+       (expect-equal/boolean (wasm-sym-undefined? flags) #f)]
+      [_ (just (failure (bytes-append (varargs list #"Expected defined func symbol: " target))))])))
+
+(define (expect-undef-func-sym [syms : (List WasmSymbol)] [target : Bytes])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (find-symbol syms target)
+      [(just (wasm-func-symbol flags _ _))
+       (expect-equal/boolean (wasm-sym-undefined? flags) #t)]
+      [_ (just (failure (bytes-append (varargs list #"Expected undef func symbol: " target))))])))
+
+(define (expect-defined-data-sym [syms : (List WasmSymbol)] [target : Bytes])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (find-symbol syms target)
+      [(just (wasm-data-symbol flags _ _))
+       (expect-equal/boolean (wasm-sym-undefined? flags) #f)]
+      [_ (just (failure (bytes-append (varargs list #"Expected defined data symbol: " target))))])))
+
+(define (expect-undef-data-sym [syms : (List WasmSymbol)] [target : Bytes])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (find-symbol syms target)
+      [(just (wasm-data-symbol flags _ _))
+       (expect-equal/boolean (wasm-sym-undefined? flags) #t)]
+      [_ (just (failure (bytes-append (varargs list #"Expected undef data symbol: " target))))])))
+
+(define (expect-defined-global-sym [syms : (List WasmSymbol)] [target : Bytes])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (find-symbol syms target)
+      [(just (wasm-global-symbol flags _ _))
+       (expect-equal/boolean (wasm-sym-undefined? flags) #f)]
+      [_ (just (failure (bytes-append (varargs list #"Expected defined global symbol: " target))))])))
+
+(define (expect-undef-global-sym [syms : (List WasmSymbol)] [target : Bytes])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (find-symbol syms target)
+      [(just (wasm-global-symbol flags _ _))
+       (expect-equal/boolean (wasm-sym-undefined? flags) #t)]
+      [_ (just (failure (bytes-append (varargs list #"Expected undef global symbol: " target))))])))
+
+(define (build-entry-arity-dict
+          [entries : (List PrimEntry)]
+          [acc : (Dict Bytes LiftedInt)]) : (Either Bytes (Dict Bytes LiftedInt))
+  (case entries
+    [(empty) (right acc)]
+    [(cons e rest)
+     (match-define name (prim-entry-name e))
+     (if (dict-has-key? acc name)
+         (left (bytes-append (varargs list #"Duplicate prim entry in wasm-runtime: " name)))
+         (build-entry-arity-dict rest (dict-set acc name (lifted-int (prim-entry-arity e)))))]))
+
+(define (check-sigs-against-entries
+          [sigs : (List PrimOpSig)]
+          [entry-dict : (Dict Bytes LiftedInt)]
+          [seen : (Set Bytes)]) : (Maybe FailedAssertion)
+  (case sigs
+    [(empty)
+     (expect-equal/int (set-count seen) (length (wasm-runtime-prim-entries)))]
+    [(cons sig rest)
+     (match-define name (prim-op-sig-name sig))
+     (case (dict-ref entry-dict name)
+       [(nothing)
+        (just (failure (bytes-append (varargs list #"Missing prim in wasm-runtime-prim-entries: " name))))]
+       [(just (lifted-int entry-arity))
+        (case (prim-op-sig-type sig)
+          [(fun-type _tvars _constraints args _result)
+           (match-define expected-arity (length args))
+           (if (= entry-arity expected-arity)
+               (check-sigs-against-entries rest entry-dict (set-add seen name))
+               (just
+                 (failure
+                   (bytes-append
+                     (varargs list
+                       #"Arity mismatch for prim " name
+                       #": entry has " (integer->decimal-bytes entry-arity)
+                       #", runtime-prim-sigs has " (integer->decimal-bytes expected-arity))))))]
+          [_
+           (just (failure (bytes-append (varargs list #"Non-function prim type: " name))))])])]))
+
+(define (check-runtime-prim-parity) : (Maybe FailedAssertion)
+  (match-define entries (wasm-runtime-prim-entries))
+  (match-define sigs (runtime-prim-sigs))
+  (case (expect-equal/int (length entries) 58)
+    [(just err) (just err)]
+    [(nothing)
+     (case (build-entry-arity-dict entries (ann (Dict Bytes LiftedInt) (make-dict bytes-cmp)))
+       [(left err) (just (failure err))]
+       [(right entry-dict)
+        (check-sigs-against-entries sigs entry-dict (ann (Set Bytes) (make-set bytes-cmp)))])]))
+
+(define (check-runtime-object) : (Maybe FailedAssertion)
+  (case (roundtrip-wasm-object (compile-wasm-runtime->wasm-object))
+    [(left err) (just (failure err))]
+    [(right obj)
+     (match-define entries (wasm-runtime-prim-entries))
+     (match-define globs (wasm-object-globals obj))
+     (match-define syms (wasm-object-symbols obj))
+     (match-define segs (wasm-object-data-segments obj))
+     (match-define prim-sym-checks
+       (map
+         (lambda ([e : PrimEntry]) : (-> (Maybe FailedAssertion))
+           (match-define name (prim-entry-name e))
+           (match-define fn-sym (mangle-top-level-name (prim-name name)))
+           (match-define clos-sym
+             (mangle-top-level-name (top-level-name (prim-mod) (bytes-append (varargs list name #"_closure")))))
+           (lambda ()
+             ((and-check
+                (varargs list
+                  (expect-defined-func-sym syms fn-sym)
+                  (expect-defined-data-sym syms clos-sym))))))
+         entries))
+     ((and-check
+        (append
+          (varargs list
+            (lambda () (expect-equal/int (length (wasm-object-functions obj)) (+ 4 (length entries))))
+            (lambda () (expect-equal/int (length segs) (length entries)))
+            (lambda () (expect-equal/int (length globs) 3))
+            (lambda ()
+              (case globs
+                [(cons (global (global-type mut0 vt0) _)
+                   (cons (global (global-type mut1 vt1) _)
+                     (cons (global (global-type mut2 vt2) _) (empty))))
+                 ((and-check
+                    (varargs list
+                      (lambda () (expect-equal/boolean mut0 #t))
+                      (lambda () (expect-equal/boolean (value-type=? vt0 (i64)) #t))
+                      (lambda () (expect-equal/boolean mut1 #t))
+                      (lambda () (expect-equal/boolean (value-type=? vt1 (i32)) #t))
+                      (lambda () (expect-equal/boolean mut2 #t))
+                      (lambda () (expect-equal/boolean (value-type=? vt2 (i32)) #t)))))]
+                [_ (just (failure #"Expected three globals in wasm-runtime object"))]))
+            (expect-defined-func-sym syms #"__yaspl_alloc")
+            (expect-defined-func-sym syms #"__yaspl_bytes_eq")
+            (expect-defined-func-sym syms #"__yaspl_cstr_len")
+            (expect-defined-func-sym syms #"__yaspl_init_preopens")
+            (expect-defined-global-sym syms #"__yaspl_heap_ptr")
+            (expect-defined-global-sym syms #"__yaspl_cwd_preopen_fd")
+            (expect-defined-global-sym syms #"__yaspl_root_preopen_fd")
+            (expect-undef-data-sym syms #"yprim_bytes_variant_descriptor")
+            (expect-undef-data-sym syms #"yprim_trivial_closure_variant_descriptor")
+            (expect-no-symbol syms #"_start")
+            (expect-no-symbol syms #"proc_exit")
+            (expect-no-symbol syms #"args_sizes_get")
+            (expect-no-symbol syms #"args_get"))
+          prim-sym-checks)))]))
+
+(define (check-main-stub-object) : (Maybe FailedAssertion)
+  (match-define main-clos
+    (top-level-name (mod-name (varargs list #"mod_b")) #"main_closure"))
+  (case (roundtrip-wasm-object (compile-wasm-main-stub main-clos))
+    [(left err) (just (failure err))]
+    [(right obj)
+     (match-define imps (wasm-object-imports obj))
+     (match-define syms (wasm-object-symbols obj))
+     ((and-check
+        (varargs list
+          (lambda () (expect-equal/int (length (wasm-object-functions obj)) 1))
+          (lambda () (expect-equal/int (length (wasm-object-globals obj)) 0))
+          (lambda () (expect-equal/int (length (wasm-object-data-segments obj)) 0))
+          (lambda () (expect-equal/boolean (has-import? imps #"env" #"__indirect_function_table") #t))
+          (lambda () (expect-equal/boolean (has-import? imps #"env" #"__linear_memory") #t))
+          (lambda () (expect-equal/boolean (has-import? imps #"env" #"__yaspl_heap_ptr") #t))
+          (lambda () (expect-equal/boolean (has-import? imps #"wasi_snapshot_preview1" #"proc_exit") #t))
+          (lambda () (expect-equal/boolean (has-import? imps #"wasi_snapshot_preview1" #"args_sizes_get") #t))
+          (lambda () (expect-equal/boolean (has-import? imps #"wasi_snapshot_preview1" #"args_get") #t))
+          (lambda () (expect-equal/boolean (has-import? imps #"env" #"__yaspl_alloc") #t))
+          (lambda () (expect-equal/boolean (has-import? imps #"env" #"yprim_make_bytes") #t))
+          (lambda ()
+            (case (find-symbol syms #"_start")
+              [(just (wasm-func-symbol flags _ _))
+               ((and-check
+                  (varargs list
+                    (lambda () (expect-equal/boolean (wasm-sym-undefined? flags) #f))
+                    (lambda () (expect-equal/boolean (wasm-sym-exported? flags) #t))
+                    (lambda () (expect-equal/boolean (wasm-sym-no-strip? flags) #t)))))]
+              [_ (just (failure #"Missing _start function symbol"))]))
+          (expect-undef-func-sym syms #"proc_exit")
+          (expect-undef-func-sym syms #"args_sizes_get")
+          (expect-undef-func-sym syms #"args_get")
+          (expect-undef-func-sym syms #"__yaspl_alloc")
+          (expect-undef-func-sym syms #"yprim_make_bytes")
+          (expect-undef-global-sym syms #"__yaspl_heap_ptr")
+          (expect-undef-data-sym syms #"__heap_base")
+          (expect-undef-data-sym syms #"ymod_U_b_main_U_closure"))))]))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (yunit/main stderr
+    (varargs list
+      (test-case #"runtime prim parity against prim-implementation" check-runtime-prim-parity)
+      (test-case #"wasm-runtime standalone object structure" check-runtime-object)
+      (test-case #"wasm-main-stub standalone _start object structure" check-main-stub-object))))

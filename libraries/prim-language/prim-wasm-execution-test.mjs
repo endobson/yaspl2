@@ -1,53 +1,22 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { WASI } from 'node:wasi';
+import {
+  emitWasmBytes,
+  emitWasmFile,
+  resolveRunfilesPath,
+  runTool,
+  runWasiFileCase as runWasiFileCaseShared,
+  runWasiTrapBytesCase,
+  withTempDir,
+} from '../yaspl/wasm-test-harness.mjs';
 
-const runfilesDir = process.env.RUNFILES_DIR || process.env.TEST_SRCDIR;
-if (!runfilesDir) {
-  throw new Error('RUNFILES_DIR or TEST_SRCDIR must be set');
-}
-const workspace = process.env.TEST_WORKSPACE || '_main';
-const compiler = path.join(runfilesDir, workspace, 'libraries/prim-language/prim-language-compiler');
-const libCompiler = path.join(
-  runfilesDir,
-  workspace,
-  'libraries/prim-language/prim-language-library-compiler',
-);
-const emitter = path.join(runfilesDir, workspace, 'libraries/prim-language/prim-to-wasm-test');
-const linker = path.join(runfilesDir, workspace, 'libraries/linker');
-const wasiRunner = path.join(runfilesDir, workspace, 'libraries/yaspl/wasi-runner.mjs');
-
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prim-wasm-exec-test-'));
-
-function emitWasm(name) {
-  const res = spawnSync(emitter, [name], { encoding: null, maxBuffer: 64 * 1024 * 1024 });
-  assert.equal(res.error, undefined, `Failed to spawn emitter for ${name}: ${res.error}`);
-  assert.equal(res.signal, null, `Emitter killed by signal for ${name}: ${res.signal}`);
-  assert.equal(
-    res.status,
-    0,
-    `Emitter failed for ${name} (exit ${res.status}): ${res.stderr.toString('utf8')}`,
-  );
-  assert.ok(res.stdout.length > 0, `Emitter produced empty output for ${name}`);
-  const wasmFile = path.join(tmpDir, `${name}.wasm`);
-  fs.writeFileSync(wasmFile, res.stdout);
-  return { wasmFile, bytes: res.stdout };
-}
-
-function runTool(exe, args, label) {
-  const res = spawnSync(exe, args, { encoding: null, maxBuffer: 64 * 1024 * 1024 });
-  assert.equal(res.error, undefined, `Failed to spawn ${label}: ${res.error}`);
-  assert.equal(res.signal, null, `${label} killed by signal: ${res.signal}`);
-  assert.equal(
-    res.status,
-    0,
-    `${label} failed (exit ${res.status}): ${res.stderr.toString('utf8')}`,
-  );
-  return res;
-}
+const compiler = resolveRunfilesPath('libraries/prim-language/prim-language-compiler');
+const libCompiler = resolveRunfilesPath('libraries/prim-language/prim-language-library-compiler');
+const emitter = resolveRunfilesPath('libraries/prim-language/prim-to-wasm-test');
+const linker = resolveRunfilesPath('libraries/linker');
+const wasiRunner = resolveRunfilesPath('libraries/yaspl/wasi-runner.mjs');
 
 function validateWasmObject(objBytes, label) {
   assert.ok(WebAssembly.validate(objBytes), `[${label}] object WebAssembly.validate failed`);
@@ -56,7 +25,7 @@ function validateWasmObject(objBytes, label) {
   assert.equal(linking.length, 1, `[${label}] expected 1 linking section, found ${linking.length}`);
 }
 
-function compilePrimObj(toolExe, name, src) {
+function compilePrimObj(tmpDir, toolExe, name, src) {
   const srcFile = path.join(tmpDir, `${name}.prim`);
   const objFile = path.join(tmpDir, `${name}.o`);
   fs.writeFileSync(srcFile, src, 'utf8');
@@ -66,7 +35,7 @@ function compilePrimObj(toolExe, name, src) {
   return objFile;
 }
 
-function linkWasm(name, objFiles) {
+function linkWasm(tmpDir, name, objFiles) {
   const wasmFile = path.join(tmpDir, `${name}.wasm`);
   runTool(linker, ['wasm', wasmFile, ...objFiles], `link ${name}`);
   const bytes = fs.readFileSync(wasmFile);
@@ -74,87 +43,26 @@ function linkWasm(name, objFiles) {
   return { wasmFile, bytes };
 }
 
-function compileAndLinkPrim(name, src) {
-  const objFile = compilePrimObj(compiler, name, src);
-  return linkWasm(name, [objFile]);
+function compileAndLinkPrim(tmpDir, name, src) {
+  const objFile = compilePrimObj(tmpDir, compiler, name, src);
+  return linkWasm(tmpDir, name, [objFile]);
 }
 
-function runWasiFileCase({
-  name,
-  wasmFile,
-  args = [],
-  expectedExit,
-  expectedStdout = '',
-  expectedStderr = '',
-}) {
-  const res = spawnSync(
-    process.execPath,
-    ['--disable-warning=ExperimentalWarning', wasiRunner, wasmFile, ...args],
-    {
-      encoding: null,
-      maxBuffer: 16 * 1024 * 1024,
-    },
-  );
-  assert.equal(res.error, undefined, `Failed to run ${name}: ${res.error}`);
-  assert.equal(res.signal, null, `${name} terminated by signal ${res.signal}`);
-  assert.equal(
-    res.status,
-    expectedExit,
-    `[${name}] expected exit ${expectedExit}, got ${res.status}; stderr=${JSON.stringify(res.stderr.toString('utf8'))}`,
-  );
-  const wantOut = Buffer.isBuffer(expectedStdout) ? expectedStdout : Buffer.from(expectedStdout, 'utf8');
-  const wantErr = Buffer.isBuffer(expectedStderr) ? expectedStderr : Buffer.from(expectedStderr, 'utf8');
-  assert.ok(
-    Buffer.compare(res.stdout, wantOut) === 0,
-    `[${name}] stdout mismatch: expected ${wantOut.toString('hex')}, got ${res.stdout.toString('hex')}`,
-  );
-  assert.ok(
-    Buffer.compare(res.stderr, wantErr) === 0,
-    `[${name}] stderr mismatch: expected ${wantErr.toString('hex')}, got ${res.stderr.toString('hex')}`,
-  );
-  console.log(`PASS [${name}]: exit=${res.status}`);
+function runWasiFileCase(opts) {
+  runWasiFileCaseShared({ wasiRunner, ...opts, formatDiff: 'hex' });
 }
 
-function runWasiCase({
-  name,
-  args = [],
-  expectedExit,
-  expectedStdout = '',
-  expectedStderr = '',
-}) {
-  const { wasmFile, bytes } = emitWasm(name);
-  assert.ok(WebAssembly.validate(bytes), `[${name}] WebAssembly.validate failed`);
+function runWasiCase(tmpDir, { name, args = [], expectedExit, expectedStdout = '', expectedStderr = '' }) {
+  const { wasmFile } = emitWasmFile(emitter, tmpDir, name);
   runWasiFileCase({ name, wasmFile, args, expectedExit, expectedStdout, expectedStderr });
 }
 
-async function runTrapBytesCase(name, bytes, expectedSubstr, args = []) {
-  assert.ok(WebAssembly.validate(bytes), `[${name}] WebAssembly.validate failed`);
-  const devNullFd = fs.openSync('/dev/null', 'r');
-  try {
-    const wasi = new WASI({
-      version: 'preview1',
-      returnOnExit: true,
-      args: [`${name}.wasm`, ...args],
-      env: {},
-      stdin: devNullFd,
-    });
-    const { instance } = await WebAssembly.instantiate(bytes, wasi.getImportObject());
-    assert.throws(
-      () => {
-        const code = wasi.start(instance);
-        throw new Error(`Expected WebAssembly.RuntimeError trap, got exit ${code}`);
-      },
-      (err) => err instanceof WebAssembly.RuntimeError && err.message.includes(expectedSubstr),
-    );
-  } finally {
-    fs.closeSync(devNullFd);
-  }
-  console.log(`PASS [${name}]: trapped with ${JSON.stringify(expectedSubstr)}`);
+function runTrapBytesCase(name, bytes, expectedSubstr, args = []) {
+  return runWasiTrapBytesCase({ name, bytes, expectedSubstr, args });
 }
 
-async function runTrapCase(name, expectedSubstr) {
-  const { bytes } = emitWasm(name);
-  await runTrapBytesCase(name, bytes, expectedSubstr);
+function runTrapCase(name, expectedSubstr) {
+  return runTrapBytesCase(name, emitWasmBytes(emitter, name), expectedSubstr);
 }
 
 const MEMORY_EDGE_SRC = `
@@ -398,44 +306,45 @@ const CLI_TRAP_CASES = [
   ['trap_oob_store1', '(module t8 (types) (define (main [argc : int64]) : int64 (ptr-set! (cast (refine-pointer int8) (cast int64->pointer 65536)) (cast int64->int8 1)) (return 0)))', 'out of bounds'],
 ];
 
-try {
+await withTempDir('prim-wasm-exec-test-', async (tmpDir) => {
   // Upstream PR #84 cases
-  runWasiCase({ name: 'write_stdout', expectedExit: 5, expectedStdout: 'hello' });
-  runWasiCase({ name: 'nested_write', expectedExit: 4, expectedStdout: 'abcdabcd' });
-  runWasiCase({ name: 'mem_packed', expectedExit: 42 });
-  runWasiCase({ name: 'casts_trunc', expectedExit: 43 });
-  runWasiCase({ name: 'binops_runtime', expectedExit: 42 });
-  runWasiCase({ name: 'while_local_and_shadow', expectedExit: 42 });
-  runWasiCase({ name: 'non_first_int8_main', args: ['a', 'b'], expectedExit: 13 });
-  runWasiCase({ name: 'multi_lib_write', expectedExit: 2, expectedStdout: 'AB' });
+  runWasiCase(tmpDir, { name: 'write_stdout', expectedExit: 5, expectedStdout: 'hello' });
+  runWasiCase(tmpDir, { name: 'nested_write', expectedExit: 4, expectedStdout: 'abcdabcd' });
+  runWasiCase(tmpDir, { name: 'mem_packed', expectedExit: 42 });
+  runWasiCase(tmpDir, { name: 'casts_trunc', expectedExit: 43 });
+  runWasiCase(tmpDir, { name: 'binops_runtime', expectedExit: 42 });
+  runWasiCase(tmpDir, { name: 'while_local_and_shadow', expectedExit: 42 });
+  runWasiCase(tmpDir, { name: 'non_first_int8_main', args: ['a', 'b'], expectedExit: 13 });
+  runWasiCase(tmpDir, { name: 'multi_lib_write', expectedExit: 2, expectedStdout: 'AB' });
   await runTrapCase('trap_fallthrough', 'unreachable');
 
   // Additional CLI compiler + linker edge, syscall, memory, library-linking, and trap cases
   runWasiFileCase({
     name: 'memory_edge',
-    wasmFile: compileAndLinkPrim('memory_edge', MEMORY_EDGE_SRC).wasmFile,
+    wasmFile: compileAndLinkPrim(tmpDir, 'memory_edge', MEMORY_EDGE_SRC).wasmFile,
     expectedExit: 0,
   });
   runWasiFileCase({
     name: 'signed_div_wrap_hex64',
-    wasmFile: compileAndLinkPrim('signed_div_wrap_hex64', SIGNED_DIV_WRAP_HEX64_SRC).wasmFile,
+    wasmFile: compileAndLinkPrim(tmpDir, 'signed_div_wrap_hex64', SIGNED_DIV_WRAP_HEX64_SRC).wasmFile,
     expectedExit: 0,
   });
   runWasiFileCase({
     name: 'write_edge_and_errno',
-    wasmFile: compileAndLinkPrim('write_edge_and_errno', WRITE_EDGE_AND_ERRNO_SRC).wasmFile,
+    wasmFile: compileAndLinkPrim(tmpDir, 'write_edge_and_errno', WRITE_EDGE_AND_ERRNO_SRC).wasmFile,
     expectedExit: 0,
     expectedStdout: Buffer.from('410080ff0a4f4b0a', 'hex'),
     expectedStderr: Buffer.from('ERR\n', 'utf8'),
   });
   runWasiFileCase({
     name: 'nested_write_all_positions',
-    wasmFile: compileAndLinkPrim('nested_write_all_positions', NESTED_WRITE_ALL_SRC).wasmFile,
+    wasmFile: compileAndLinkPrim(tmpDir, 'nested_write_all_positions', NESTED_WRITE_ALL_SRC).wasmFile,
     expectedExit: 7,
     expectedStdout: 'xyzABCxABxxy',
   });
 
   const argcBin = compileAndLinkPrim(
+    tmpDir,
     'argc_check',
     '(module argc_check (types) (define (main [argc : int64]) : int64 (return argc)))',
   ).wasmFile;
@@ -448,7 +357,7 @@ try {
     expectedExit: 6,
   });
 
-  const exitBin = compileAndLinkPrim('exit_and_argc', EXIT_AND_ARGC_SRC).wasmFile;
+  const exitBin = compileAndLinkPrim(tmpDir, 'exit_and_argc', EXIT_AND_ARGC_SRC).wasmFile;
   const exitCases = [
     ['helper_while', [], 77],
     ['wrap_256', ['1'], 0],
@@ -469,9 +378,9 @@ try {
   validateWasmObject(callerRes.stdout, 'multi_lib_caller');
   const callerObj = path.join(tmpDir, 'caller.o');
   fs.writeFileSync(callerObj, callerRes.stdout);
-  const libAObj = compilePrimObj(libCompiler, 'prim_lib_a', LIB_A_SRC);
-  const libBObj = compilePrimObj(libCompiler, 'prim_lib_b', LIB_B_SRC);
-  const linkedMulti = linkWasm('prim_library_cli_multi_link', [callerObj, libAObj, libBObj]);
+  const libAObj = compilePrimObj(tmpDir, libCompiler, 'prim_lib_a', LIB_A_SRC);
+  const libBObj = compilePrimObj(tmpDir, libCompiler, 'prim_lib_b', LIB_B_SRC);
+  const linkedMulti = linkWasm(tmpDir, 'prim_library_cli_multi_link', [callerObj, libAObj, libBObj]);
   runWasiFileCase({
     name: 'prim_library_cli_multi_link',
     wasmFile: linkedMulti.wasmFile,
@@ -480,7 +389,7 @@ try {
   });
 
   for (const [name, src, expectedSubstr] of CLI_TRAP_CASES) {
-    const { bytes } = compileAndLinkPrim(name, src);
+    const { bytes } = compileAndLinkPrim(tmpDir, name, src);
     await runTrapBytesCase(name, bytes, expectedSubstr);
   }
 
@@ -502,6 +411,34 @@ try {
     );
     console.log(`PASS [${label} rejects yasplos]: exit=${res.status}`);
   }
-} finally {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-}
+
+  for (const [tool, exe, args] of [
+    ['prim-language-compiler', compiler, ['bogus', 'ignored.prim', path.join(tmpDir, 'ignored.o')]],
+    [
+      'prim-language-library-compiler',
+      libCompiler,
+      ['bogus', 'ignored.prim', path.join(tmpDir, 'ignored-lib.o')],
+    ],
+    ['linker', linker, ['bogus', path.join(tmpDir, 'ignored.wasm')]],
+  ]) {
+    const res = spawnSync(exe, args, { encoding: null, maxBuffer: 1024 * 1024 });
+    assert.equal(res.error, undefined, `Failed to spawn ${tool}: ${res.error}`);
+    assert.equal(res.signal, null, `${tool} killed by signal: ${res.signal}`);
+    assert.equal(res.status, 1, `${tool} expected exit 1 on bogus abi, got ${res.status}`);
+    assert.equal(res.stderr.toString('utf8'), 'Unknown abi: bogus\n');
+  }
+
+  const corruptObj = path.join(tmpDir, 'corrupt.o');
+  fs.writeFileSync(corruptObj, Buffer.from('not-wasm'));
+  const corruptRes = spawnSync(
+    linker,
+    ['wasm', path.join(tmpDir, 'corrupt.wasm'), corruptObj],
+    { encoding: null, maxBuffer: 1024 * 1024 },
+  );
+  assert.equal(corruptRes.error, undefined, `Failed to spawn linker: ${corruptRes.error}`);
+  assert.equal(corruptRes.signal, null, `linker killed by signal: ${corruptRes.signal}`);
+  assert.equal(corruptRes.status, 1, `linker expected exit 1 on corrupt object`);
+  const corruptStderr = corruptRes.stderr.toString('utf8');
+  assert.match(corruptStderr, /corrupt\.o:/);
+  assert.ok(corruptStderr.endsWith('\n'), `Expected trailing newline in stderr: ${corruptStderr}`);
+});

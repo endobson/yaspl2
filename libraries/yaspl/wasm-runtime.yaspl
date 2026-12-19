@@ -3,71 +3,32 @@
   (bytes)
   (formats web-assembly)
   (formats web-assembly-object)
-  {(intermediate-language)
-    {#:types
-      ConstantDefinition}
-    {#:values
-      closure-constant}}
   (list)
+  (maybe)
   (prim)
   (prim-names)
   (top-level-name)
-  (tuples)
+  (yaspl mangle-names)
+  (yaspl wasm-abi)
 }
 (export
-  (#:types PrimFunctionSpec RuntimeRelocEnv)
-  (#:values prim-function-spec
-            prim-function-spec-arity
-            prim-function-spec-name
-            runtime-reloc-env
-            type-idx-for-yaspl-arity
-            wasm-runtime-alloc-symbol-name
-            wasm-runtime-bytes-eq-symbol-name
-            wasm-runtime-constants
-            wasm-runtime-cstr-len-symbol-name
-            wasm-runtime-cwd-preopen-fd-symbol-name
-            wasm-runtime-fixed-types
-            wasm-runtime-heap-base-symbol-name
-            wasm-runtime-heap-ptr-symbol-name
-            wasm-runtime-imports
-            wasm-runtime-init-preopens-symbol-name
-            wasm-runtime-object-functions
-            wasm-runtime-prim-specs
-            wasm-runtime-root-preopen-fd-symbol-name))
+  (#:types PrimEntry)
+  (#:values
+    compile-wasm-runtime->wasm-object
+    prim-entry-arity
+    prim-entry-name
+    wasm-runtime-prim-entries))
 
-;; WASI preview1 runtime and relocatable codegen layout definitions for the Intermediate-to-Wasm backend.
+;; Shared WASI preview1 runtime `.o` builder for YASPL Wasm binaries.
 ;;
-;; Produces relocatable Wasm runtime object functions (built with placeholder
-;; 5/10-byte padded immediates and `WasmRelocation` entries) that link cleanly
-;; against independently compiled per-module `.o` files via `(yaspl wasm-linker)`.
-;;
-;; Target Wasm requirements:
-;;   - Wasm 1.0 core + Tail Calls proposal (`return_call`, `return_call_indirect`)
-;;   - WASI `wasi_snapshot_preview1` imports (`fd_write`, `fd_read`, `proc_exit`,
-;;     `args_sizes_get`, `args_get`, `fd_close`, `fd_prestat_get`, `fd_prestat_dir_name`,
-;;     `path_open`, `path_unlink_file`, `path_create_directory`), placed at object-local
-;;     function indices 0..10 in the main-stub object (filesystem imports are unreferenced
-;;     by non-FS binaries and stripped by `wasm-linker`)
-;;   - Monotonic 8-byte-aligned bump allocator (`__yaspl_alloc`) using mutable
-;;     global `__yaspl_heap_ptr`, initialized in `_start` from the linker-provided
-;;     `__heap_base` symbol; plus mutable i32 globals `__yaspl_cwd_preopen_fd` and
-;;     `__yaspl_root_preopen_fd` (initialized to -2, lazily populated by `__yaspl_init_preopens`)
-;;   - Linker-visible runtime helpers `__yaspl_alloc`, `__yaspl_bytes_eq`, `__yaspl_cstr_len`,
-;;     and `__yaspl_init_preopens`, plus `_start` dispatching to `main_closure`
-;;
-;; Linear memory layout:
-;;   [0..3]    : scratch-argc-addr          (4 bytes, used by _start args_sizes_get)
-;;   [4..7]    : scratch-argv-buf-size-addr (4 bytes, used by _start args_sizes_get)
-;;   [8..11]   : scratch-iovec-buf-addr     (4 bytes, iovec.buf for fd_read/fd_write)
-;;   [12..15]  : scratch-iovec-len-addr     (4 bytes, iovec.len for fd_read/fd_write)
-;;   [16..19]  : scratch-nwritten-addr      (4 bytes, nwritten/nread/opened_fd out pointer;
-;;                                           also iovec[1].buf in panic)
-;;   [20..27]  : scratch-prestat-addr       (8 bytes, prestat struct: tag u8, name_len u32 at +4;
-;;                                           also iovec[1].len at [20..23] and nwritten at [24..27] in panic)
-;;   [28..31]  : scratch-prestat-name-addr  (4 bytes, prestat dir name buffer;
-;;                                           byte [28] also holds '\n' in panic and '.' in path-resolve-insts)
-;;   [1024..]  : `__heap_base` aligned static constants (placed by linker),
-;;               followed by the bump-allocated heap
+;; Emits:
+;;   - WASI imports 0..7: fd_write, fd_read, fd_close, fd_prestat_get,
+;;     fd_prestat_dir_name, path_open, path_unlink_file, path_create_directory
+;;   - Runtime helpers 8..11: __yaspl_alloc, __yaspl_bytes_eq,
+;;     __yaspl_cstr_len, __yaspl_init_preopens
+;;   - Primitive functions 12..69 + matching `<prim>_closure` data segments
+;;   - Mutable globals 0..2: __yaspl_heap_ptr, __yaspl_cwd_preopen_fd,
+;;     __yaspl_root_preopen_fd
 ;;
 ;; Object representations (64-bit i64 values; pointers occupy low 32 bits):
 ;;   - Bytes   : [0: bytes-variant-descriptor (i64), 8: len (i64), 16..16+len: byte data]
@@ -77,322 +38,233 @@
 ;;   - Closure : [0: trivial-closure-descriptor (i64), 8: table-idx (i64), 16..: free-vars (i64 each)]
 ;;
 ;; Platform conventions:
-;;   - `current_system_abi_int` returns 3 (`wasm-abi`).
+;;   - `current_system_abi_int` returns 3 (`wasm-abi-system-abi-int`).
 ;;   - Unsupported socket, permission, memory, and Mach primitives trap with `unreachable`.
 (types
-  ;; Metadata describing a primitive function implemented by the Wasm runtime.
-  (define-type PrimFunctionSpec
-    (prim-function-spec [name : TopLevelName] [arity : Int]))
+  (define-type PrimEntry
+    (prim-entry
+      [name : Bytes]
+      [arity : Int]
+      [builder : (RuntimeSymLayout Int -> WasmObjectFunction)]))
 
-  ;; Relocation symbol indices and object-local indices required to emit relocatable Wasm runtime
-  ;; object functions (`alloc`, `bytes_eq`, `cstr_len`, `init_preopens`, `_start`, and prims).
-  (define-type RuntimeRelocEnv
-    (runtime-reloc-env
-      [wasi-fd-write-sym-idx : Int]
-      [wasi-fd-read-sym-idx : Int]
-      [wasi-proc-exit-sym-idx : Int]
-      [wasi-args-sizes-get-sym-idx : Int]
-      [wasi-args-get-sym-idx : Int]
-      [wasi-fd-close-sym-idx : Int]
-      [wasi-fd-prestat-get-sym-idx : Int]
-      [wasi-fd-prestat-dir-name-sym-idx : Int]
-      [wasi-path-open-sym-idx : Int]
-      [wasi-path-unlink-file-sym-idx : Int]
-      [wasi-path-create-directory-sym-idx : Int]
-      [alloc-sym-idx : Int]
-      [alloc-func-idx : Int]
-      [cstr-len-sym-idx : Int]
-      [cstr-len-func-idx : Int]
-      [init-preopens-sym-idx : Int]
-      [init-preopens-func-idx : Int]
-      [heap-ptr-sym-idx : Int]
-      [cwd-preopen-fd-sym-idx : Int]
-      [root-preopen-fd-sym-idx : Int]
-      [heap-base-sym-idx : Int]
-      [bytes-desc-sym-idx : Int]
-      [make-bytes-sym-idx : Int]
-      [make-bytes-func-idx : Int]
-      [main-closure-sym-idx : Int])))
+  (define-type RuntimeSymLayout
+    (runtime-sym-layout
+      [heap-ptr-sym : Int]
+      [cwd-preopen-fd-sym : Int]
+      [root-preopen-fd-sym : Int]
+      [bytes-desc-sym : Int]))
 
-;; Linear memory scratch offsets
-(define (scratch-argc-addr) : Int 0)
-(define (scratch-argv-buf-size-addr) : Int 4)
-(define (scratch-iovec-buf-addr) : Int 8)
-(define (scratch-iovec-len-addr) : Int 12)
-(define (scratch-nwritten-addr) : Int 16)
-(define (scratch-iovec1-buf-addr) : Int (+ (scratch-iovec-buf-addr) 8))
-(define (scratch-iovec1-len-addr) : Int (+ (scratch-iovec-buf-addr) 12))
-(define (scratch-panic-nwritten-addr) : Int (+ (scratch-iovec-buf-addr) 16))
-(define (scratch-prestat-addr) : Int 20)
-(define (scratch-prestat-name-addr) : Int 28)
+  (define-type WasiImportSpec
+    (wasi-import-spec [name : Bytes] [type-idx : Int])))
 
-;; WASI import function indices (functions 0..10)
+;; Fixed WASI import indices in this object (func idx == sym idx: 0..7)
 (define (wasi-fd-write-idx) : Int 0)
 (define (wasi-fd-read-idx) : Int 1)
-(define (wasi-proc-exit-idx) : Int 2)
-(define (wasi-args-sizes-get-idx) : Int 3)
-(define (wasi-args-get-idx) : Int 4)
-(define (wasi-fd-close-idx) : Int 5)
-(define (wasi-fd-prestat-get-idx) : Int 6)
-(define (wasi-fd-prestat-dir-name-idx) : Int 7)
-(define (wasi-path-open-idx) : Int 8)
-(define (wasi-path-unlink-file-idx) : Int 9)
-(define (wasi-path-create-directory-idx) : Int 10)
+(define (wasi-fd-close-idx) : Int 2)
+(define (wasi-fd-prestat-get-idx) : Int 3)
+(define (wasi-fd-prestat-dir-name-idx) : Int 4)
+(define (wasi-path-open-idx) : Int 5)
+(define (wasi-path-unlink-file-idx) : Int 6)
+(define (wasi-path-create-directory-idx) : Int 7)
 
-;; Fixed Wasm type table indices (types 0..6), followed by Yaspl closure types at index 7 + arity
-(define (type-idx-4i32-i32) : Int 0)
-(define (type-idx-1i32-void) : Int 1)
-(define (type-idx-2i32-i32) : Int 2)
-(define (type-idx-1i32-i32) : Int 3)
-(define (type-idx-void-void) : Int 4)
-(define (type-idx-3i32-i32) : Int 5)
-(define (type-idx-path-open) : Int 6)
-(define (first-yaspl-type-idx) : Int 7)
+;; Fixed internal helper indices in this object (func idx == sym idx: 8..11)
+(define (rt-alloc-idx) : Int 8)
+(define (rt-bytes-eq-idx) : Int 9)
+(define (rt-cstr-len-idx) : Int 10)
+(define (rt-init-preopens-idx) : Int 11)
+(define (first-prim-func-idx) : Int 12)
 
-(define (type-idx-for-yaspl-arity [yaspl-arity : Int]) : Int
-  (+ (first-yaspl-type-idx) yaspl-arity))
-
-(define (wasm-runtime-fixed-types) : (List Type)
-  (varargs list
-    (function-type (varargs list (i32) (i32) (i32) (i32)) (varargs list (i32)))
-    (function-type (varargs list (i32)) (empty))
-    (function-type (varargs list (i32) (i32)) (varargs list (i32)))
-    (function-type (varargs list (i32)) (varargs list (i32)))
-    (function-type (empty) (empty))
-    (function-type (varargs list (i32) (i32) (i32)) (varargs list (i32)))
-    (function-type
-      (varargs list (i32) (i32) (i32) (i32) (i32) (i64) (i64) (i32) (i32))
-      (varargs list (i32)))))
-
-;; Internal global indices in the main-stub object
+;; Fixed global indices defined by this object (0..2)
 (define (heap-ptr-global-idx) : Int 0)
 (define (cwd-preopen-fd-global-idx) : Int 1)
 (define (root-preopen-fd-global-idx) : Int 2)
 
-(define (wasm-runtime-alloc-symbol-name) : Bytes #"__yaspl_alloc")
-(define (wasm-runtime-bytes-eq-symbol-name) : Bytes #"__yaspl_bytes_eq")
-(define (wasm-runtime-cstr-len-symbol-name) : Bytes #"__yaspl_cstr_len")
-(define (wasm-runtime-init-preopens-symbol-name) : Bytes #"__yaspl_init_preopens")
-(define (wasm-runtime-heap-ptr-symbol-name) : Bytes #"__yaspl_heap_ptr")
-(define (wasm-runtime-cwd-preopen-fd-symbol-name) : Bytes #"__yaspl_cwd_preopen_fd")
-(define (wasm-runtime-root-preopen-fd-symbol-name) : Bytes #"__yaspl_root_preopen_fd")
-(define (wasm-runtime-heap-base-symbol-name) : Bytes #"__heap_base")
-
-;; Returns the WASI preview1 function imports required by the runtime (placed at indices 0..10).
-(define (wasm-runtime-imports) : (List Import)
+(define (wasm-runtime-wasi-import-specs) : (List WasiImportSpec)
   (varargs list
-    (import #"wasi_snapshot_preview1" #"fd_write" (function-import (type-idx-4i32-i32)))
-    (import #"wasi_snapshot_preview1" #"fd_read" (function-import (type-idx-4i32-i32)))
-    (import #"wasi_snapshot_preview1" #"proc_exit" (function-import (type-idx-1i32-void)))
-    (import #"wasi_snapshot_preview1" #"args_sizes_get" (function-import (type-idx-2i32-i32)))
-    (import #"wasi_snapshot_preview1" #"args_get" (function-import (type-idx-2i32-i32)))
-    (import #"wasi_snapshot_preview1" #"fd_close" (function-import (type-idx-1i32-i32)))
-    (import #"wasi_snapshot_preview1" #"fd_prestat_get" (function-import (type-idx-2i32-i32)))
-    (import #"wasi_snapshot_preview1" #"fd_prestat_dir_name" (function-import (type-idx-3i32-i32)))
-    (import #"wasi_snapshot_preview1" #"path_open" (function-import (type-idx-path-open)))
-    (import #"wasi_snapshot_preview1" #"path_unlink_file" (function-import (type-idx-3i32-i32)))
-    (import #"wasi_snapshot_preview1" #"path_create_directory" (function-import (type-idx-3i32-i32)))))
+    (wasi-import-spec #"fd_write" (type-idx-4i32-i32))
+    (wasi-import-spec #"fd_read" (type-idx-4i32-i32))
+    (wasi-import-spec #"fd_close" (type-idx-1i32-i32))
+    (wasi-import-spec #"fd_prestat_get" (type-idx-2i32-i32))
+    (wasi-import-spec #"fd_prestat_dir_name" (type-idx-3i32-i32))
+    (wasi-import-spec #"path_open" (type-idx-path-open))
+    (wasi-import-spec #"path_unlink_file" (type-idx-3i32-i32))
+    (wasi-import-spec #"path_create_directory" (type-idx-3i32-i32))))
 
-;; Returns trivial closure constants for every primitive function implemented in the runtime.
-(define (wasm-runtime-constants) : (List ConstantDefinition)
-  (map
-    (lambda ([spec : PrimFunctionSpec]) : ConstantDefinition
-      (case spec
-        [(prim-function-spec (top-level-name m local) _arity)
-         (closure-constant
-           (top-level-name m (bytes-append (varargs list local #"_closure")))
-           (top-level-name m local))]))
-    (wasm-runtime-prim-specs)))
+;; Instruction combinators
 
-(define (wasm-runtime-prim-specs) : (List PrimFunctionSpec)
-  (varargs list
-    (prim-function-spec (prim-name #"u8") 1)
-    (prim-function-spec (prim-name #"s8") 1)
-    (prim-function-spec (prim-name #"u16") 1)
-    (prim-function-spec (prim-name #"s16") 1)
-    (prim-function-spec (prim-name #"u32") 1)
-    (prim-function-spec (prim-name #"s32") 1)
-    (prim-function-spec (prim-name #"u64") 1)
-    (prim-function-spec (prim-name #"s8_s64") 1)
-    (prim-function-spec (prim-name #"u8_s64") 1)
-    (prim-function-spec (prim-name #"s16_s64") 1)
-    (prim-function-spec (prim-name #"u16_s64") 1)
-    (prim-function-spec (prim-name #"s32_s64") 1)
-    (prim-function-spec (prim-name #"u32_s64") 1)
-    (prim-function-spec (prim-name #"u64_s64") 1)
-    (prim-function-spec (prim-name #"double_le_byte0") 1)
-    (prim-function-spec (prim-name #"double_le_byte1") 1)
-    (prim-function-spec (prim-name #"quad_le_byte0") 1)
-    (prim-function-spec (prim-name #"quad_le_byte1") 1)
-    (prim-function-spec (prim-name #"quad_le_byte2") 1)
-    (prim-function-spec (prim-name #"quad_le_byte3") 1)
-    (prim-function-spec (prim-name #"make_bytes") 1)
-    (prim-function-spec (prim-name #"write_bytes") 4)
-    (prim-function-spec (prim-name #"read_bytes") 4)
-    (prim-function-spec (prim-name #"try_read_bytes") 4)
-    (prim-function-spec (prim-name #"void") 0)
-    (prim-function-spec (prim-name #"panic") 1)
-    (prim-function-spec (prim-name #"get_variant_name") 1)
-    (prim-function-spec (prim-name #"get_variant_star_field_count") 1)
-    (prim-function-spec (prim-name #"get_variant_i64_field_count") 1)
-    (prim-function-spec (prim-name #"current_system_abi_int") 0)
-    (prim-function-spec (prim-name #"and") 2)
-    (prim-function-spec (prim-name #"or") 2)
-    (prim-function-spec (prim-name #"not") 1)
-    (prim-function-spec (prim-name #"open_input_file") 1)
-    (prim-function-spec (prim-name #"open_output_file") 1)
-    (prim-function-spec (prim-name #"close_port") 1)
-    (prim-function-spec (prim-name #"delete_file") 1)
-    (prim-function-spec (prim-name #"make_directory") 1)
-    (prim-function-spec (prim-name #"set_file_or_directory_permissions") 2)
-    (prim-function-spec (prim-name #"socket") 3)
-    (prim-function-spec (prim-name #"bind") 3)
-    (prim-function-spec (prim-name #"sendto") 6)
-    (prim-function-spec (prim-name #"socket_send_bytes") 4)
-    (prim-function-spec (prim-name #"recvfrom") 6)
-    (prim-function-spec (prim-name #"connect") 3)
-    (prim-function-spec (prim-name #"shutdown") 2)
-    (prim-function-spec (prim-name #"listen") 2)
-    (prim-function-spec (prim-name #"accept") 3)
-    (prim-function-spec (prim-name #"setsockopt") 5)
-    (prim-function-spec (prim-name #"ioctl") 3)
-    (prim-function-spec (prim-name #"mmap_anon") 0)
-    (prim-function-spec (prim-name #"get_frame_pointer") 0)
-    (prim-function-spec (prim-name #"read_memory") 3)
-    (prim-function-spec (prim-name #"mach_task_self") 0)
-    (prim-function-spec (prim-name #"mach_thread_self") 0)
-    (prim-function-spec (prim-name #"mach_reply_port") 0)
-    (prim-function-spec (prim-name #"mach_msg") 7)
-    (prim-function-spec (prim-name #"mach_port_mod_refs") 4)))
+(define (trap-if-insts [cond : (List Instruction)]) : (List Instruction)
+  (append cond (varargs list (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty)))))
 
-(define (object-function [type-idx : Int] [locals : (List ValueType)] [insts : (List Instruction)])
-  : WasmObjectFunction
-  (match-define (tuple2 body relocs) (encode-function-body/relocs locals insts))
-  (wasm-object-function type-idx body relocs))
+(define (trap-if-nonzero-insts) : (List Instruction)
+  (varargs list (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))))
 
-;; Builds relocatable object functions for the Wasm runtime:
-;; (list alloc, bytes_eq, cstr_len, init_preopens, _start, ...prim_funcs...).
-(define (wasm-runtime-object-functions [env : RuntimeRelocEnv]) : (List WasmObjectFunction)
-  (cons
-    (build-alloc-function env)
-    (cons
-      (build-bytes-eq-function)
-      (cons
-        (build-cstr-len-function)
-        (cons
-          (build-init-preopens-function env)
-          (cons
-            (build-start-function env)
-            (map
-              (lambda ([spec : PrimFunctionSpec]) : WasmObjectFunction
-                (build-prim-function env spec))
-              (wasm-runtime-prim-specs))))))))
+;; Validates 0 <= start <= end <= bytes_length(buf) and populates iovec[0] at scratch [8..15].
+;; Expects params: 0 = buf (Bytes), 2 = start (i64), 3 = end (i64).
+(define (slice-iovec-setup-insts) : (List Instruction)
+  (append
+    (trap-if-insts (varargs list (local-get-inst 2) (const-i64-inst 0) (lt-s-i64-inst)))
+    (append
+      (trap-if-insts (varargs list (local-get-inst 3) (local-get-inst 2) (lt-s-i64-inst)))
+      (append
+        (trap-if-insts
+          (varargs list
+            (local-get-inst 3)
+            (local-get-inst 0)
+            (wrap-i64-i32-inst)
+            (load-i64-inst 3 (yaspl-bytes-len-offset))
+            (gt-s-i64-inst)))
+        (varargs list
+          (const-i32-inst (scratch-iovec-buf-addr))
+          (local-get-inst 0)
+          (local-get-inst 2)
+          (add-i64-inst)
+          (const-i64-inst (yaspl-bytes-data-offset))
+          (add-i64-inst)
+          (wrap-i64-i32-inst)
+          (store-i32-inst 2 0)
+          (const-i32-inst (scratch-iovec-len-addr))
+          (local-get-inst 3)
+          (local-get-inst 2)
+          (sub-i64-inst)
+          (wrap-i64-i32-inst)
+          (store-i32-inst 2 0))))))
 
-(define (build-init-preopens-function [env : RuntimeRelocEnv]) : WasmObjectFunction
-  ;; locals: 0 = fd (i32), 1 = name_len / name_word (i32)
-  (object-function
-    (type-idx-void-void)
-    (varargs list (i32) (i32))
+;; Runtime helper functions (alloc, bytes_eq, cstr_len, init_preopens)
+
+(define (build-alloc-function [layout : RuntimeSymLayout]) : WasmObjectFunction
+  ;; params: 0 = size (i64)
+  ;; locals: 1 = aligned_size (i64), 2 = ptr (i64), 3 = new_end (i64),
+  ;;         4 = mem_bytes (i64), 5 = needed_pages (i32)
+  (match-define heap-ptr-sym (runtime-sym-layout-heap-ptr-sym layout))
+  (match-define max-mem (wasm-max-memory-bytes))
+  (encode-object-function
+    (type-idx-for-yaspl-arity 0)
+    (varargs list (i64) (i64) (i64) (i64) (i32))
+    (append
+      (trap-if-insts (varargs list (local-get-inst 0) (const-i64-inst 0) (lt-s-i64-inst)))
+      (append
+        (trap-if-insts (varargs list (local-get-inst 0) (const-i64-inst max-mem) (gt-s-i64-inst)))
+        (append
+          (varargs list
+            (local-get-inst 0)
+            (const-i64-inst 7)
+            (add-i64-inst)
+            (const-i64-inst (- 0 8))
+            (and-i64-inst)
+            (local-set-inst 1)
+            (reloc-global-get-inst heap-ptr-sym (heap-ptr-global-idx))
+            (local-tee-inst 2)
+            (const-i64-inst max-mem)
+            (ge-u-i64-inst))
+          (append
+            (trap-if-nonzero-insts)
+            (append
+              (varargs list
+                (local-get-inst 2)
+                (local-get-inst 1)
+                (add-i64-inst)
+                (local-tee-inst 3)
+                (const-i64-inst max-mem)
+                (gt-u-i64-inst))
+              (append
+                (trap-if-nonzero-insts)
+                (varargs list
+                  (local-get-inst 3)
+                  (memory-size-inst)
+                  (extend-i32-u-i64-inst)
+                  (const-i64-inst (wasm-page-size-shift))
+                  (shl-i64-inst)
+                  (local-tee-inst 4)
+                  (gt-u-i64-inst)
+                  (if-inst (empty-block-type)
+                    (varargs list
+                      (local-get-inst 3)
+                      (local-get-inst 4)
+                      (sub-i64-inst)
+                      (const-i64-inst (wasm-page-round-mask))
+                      (add-i64-inst)
+                      (const-i64-inst (wasm-page-size-shift))
+                      (shr-u-i64-inst)
+                      (wrap-i64-i32-inst)
+                      (local-tee-inst 5)
+                      (memory-grow-inst)
+                      (const-i32-inst (- 0 1))
+                      (eq-i32-inst)
+                      (if-inst (empty-block-type)
+                        (varargs list (unreachable-inst))
+                        (empty)))
+                    (empty))
+                  (local-get-inst 3)
+                  (reloc-global-set-inst heap-ptr-sym (heap-ptr-global-idx))
+                  (local-get-inst 2))))))))))
+
+(define (build-bytes-eq-function) : WasmObjectFunction
+  ;; params: 0 = a (i64), 1 = b (i64)
+  ;; locals: 2 = a_ptr (i32), 3 = b_ptr (i32), 4 = len32 (i32), 5 = idx (i32)
+  (encode-object-function
+    (type-idx-for-yaspl-arity 1)
+    (varargs list (i32) (i32) (i32) (i32))
     (varargs list
-      ;; If already initialized (__yaspl_cwd_preopen_fd != -2), return immediately.
-      (reloc-global-get-inst
-        (runtime-reloc-env-cwd-preopen-fd-sym-idx env)
-        (cwd-preopen-fd-global-idx))
-      (const-i32-inst (- 0 2))
-      (ne-i32-inst)
+      (local-get-inst 0)
+      (local-get-inst 1)
+      (eq-i64-inst)
       (if-inst (empty-block-type)
-        (varargs list (return-inst))
+        (varargs list
+          (const-i64-inst 1)
+          (return-inst))
         (empty))
-
-      ;; Mark preopen fds as -1 (not found) before scanning WASI preopens.
-      (const-i32-inst (- 0 1))
-      (reloc-global-set-inst
-        (runtime-reloc-env-cwd-preopen-fd-sym-idx env)
-        (cwd-preopen-fd-global-idx))
-      (const-i32-inst (- 0 1))
-      (reloc-global-set-inst
-        (runtime-reloc-env-root-preopen-fd-sym-idx env)
-        (root-preopen-fd-global-idx))
-
-      ;; Discover "." / ".\0" / "./" / "./\0" and "/" / "/\0" preopen file descriptors (starting at fd 3).
-      (const-i32-inst 3)
-      (local-set-inst 0)
+      (local-get-inst 0)
+      (wrap-i64-i32-inst)
+      (local-tee-inst 2)
+      (load-i64-inst 3 (yaspl-bytes-len-offset))
+      (local-get-inst 1)
+      (wrap-i64-i32-inst)
+      (local-tee-inst 3)
+      (load-i64-inst 3 (yaspl-bytes-len-offset))
+      (ne-i64-inst)
+      (if-inst (empty-block-type)
+        (varargs list
+          (const-i64-inst 0)
+          (return-inst))
+        (empty))
+      (local-get-inst 2)
+      (load-i64-inst 3 (yaspl-bytes-len-offset))
+      (wrap-i64-i32-inst)
+      (local-set-inst 4)
+      (const-i32-inst 0)
+      (local-set-inst 5)
       (block-inst (empty-block-type)
         (varargs list
           (loop-inst (empty-block-type)
             (varargs list
-              (local-get-inst 0)
-              (const-i32-inst (scratch-prestat-addr))
-              (reloc-call-inst
-                (runtime-reloc-env-wasi-fd-prestat-get-sym-idx env)
-                (wasi-fd-prestat-get-idx))
-              (const-i32-inst 0)
-              (ne-i32-inst)
+              (local-get-inst 5)
+              (local-get-inst 4)
+              (ge-u-i32-inst)
               (br-if-inst 1)
-              (const-i32-inst (scratch-prestat-addr))
-              (load8-u-i32-inst 0 0)
-              (eqz-i32-inst)
+              (local-get-inst 2)
+              (local-get-inst 5)
+              (add-i32-inst)
+              (load8-u-i32-inst 0 (yaspl-bytes-data-offset))
+              (local-get-inst 3)
+              (local-get-inst 5)
+              (add-i32-inst)
+              (load8-u-i32-inst 0 (yaspl-bytes-data-offset))
+              (ne-i32-inst)
               (if-inst (empty-block-type)
                 (varargs list
-                  (const-i32-inst (scratch-prestat-addr))
-                  (load-i32-inst 2 4)
-                  (local-tee-inst 1)
-                  (const-i32-inst 1)
-                  (sub-i32-inst)
-                  (const-i32-inst 3)
-                  (lt-u-i32-inst)
-                  (if-inst (empty-block-type)
-                    (varargs list
-                      (const-i32-inst (scratch-prestat-name-addr))
-                      (const-i32-inst 0)
-                      (store-i32-inst 2 0)
-                      (local-get-inst 0)
-                      (const-i32-inst (scratch-prestat-name-addr))
-                      (local-get-inst 1)
-                      (reloc-call-inst
-                        (runtime-reloc-env-wasi-fd-prestat-dir-name-sym-idx env)
-                        (wasi-fd-prestat-dir-name-idx))
-                      (eqz-i32-inst)
-                      (if-inst (empty-block-type)
-                        (varargs list
-                          (const-i32-inst (scratch-prestat-name-addr))
-                          (load-i32-inst 2 0)
-                          (local-tee-inst 1)
-                          (const-i32-inst #x2e) ;; "." / ".\0"
-                          (eq-i32-inst)
-                          (local-get-inst 1)
-                          (const-i32-inst #x2f2e) ;; "./" / "./\0"
-                          (eq-i32-inst)
-                          (or-i32-inst)
-                          (if-inst (empty-block-type)
-                            (varargs list
-                              (local-get-inst 0)
-                              (reloc-global-set-inst
-                                (runtime-reloc-env-cwd-preopen-fd-sym-idx env)
-                                (cwd-preopen-fd-global-idx)))
-                            (varargs list
-                              (local-get-inst 1)
-                              (const-i32-inst #x2f) ;; "/" / "/\0"
-                              (eq-i32-inst)
-                              (if-inst (empty-block-type)
-                                (varargs list
-                                  (local-get-inst 0)
-                                  (reloc-global-set-inst
-                                    (runtime-reloc-env-root-preopen-fd-sym-idx env)
-                                    (root-preopen-fd-global-idx)))
-                                (empty)))))
-                        (empty)))
-                    (empty)))
+                  (const-i64-inst 0)
+                  (return-inst))
                 (empty))
-              (local-get-inst 0)
+              (local-get-inst 5)
               (const-i32-inst 1)
               (add-i32-inst)
-              (local-set-inst 0)
-              (br-inst 0))))))))
+              (local-set-inst 5)
+              (br-inst 0)))))
+      (const-i64-inst 1))))
 
 (define (build-cstr-len-function) : WasmObjectFunction
   ;; params: 0 = ptr (i32), 1 = max_len (i32); local: 2 = idx (i32)
-  (object-function
+  (encode-object-function
     (type-idx-2i32-i32)
     (varargs list (i32))
     (varargs list
@@ -419,732 +291,629 @@
               (br-inst 0)))))
       (local-get-inst 2))))
 
-(define (build-alloc-function [env : RuntimeRelocEnv]) : WasmObjectFunction
-  ;; params: 0 = size (i64)
-  ;; locals: 1 = aligned_size (i64), 2 = ptr (i64), 3 = new_end (i64),
-  ;;         4 = mem_bytes (i64), 5 = needed_pages (i32)
-  (object-function
-    (type-idx-for-yaspl-arity 0)
-    (varargs list (i64) (i64) (i64) (i64) (i32))
+(define (build-init-preopens-function [layout : RuntimeSymLayout]) : WasmObjectFunction
+  ;; locals: 0 = fd (i32), 1 = name_len (i32)
+  (match-define cwd-sym (runtime-sym-layout-cwd-preopen-fd-sym layout))
+  (match-define root-sym (runtime-sym-layout-root-preopen-fd-sym layout))
+  (encode-object-function
+    (type-idx-void-void)
+    (varargs list (i32) (i32))
     (varargs list
-      ;; Trap if size < 0 or size > 4294967296 (4GB Wasm32 max)
-      (local-get-inst 0)
-      (const-i64-inst 0)
-      (lt-s-i64-inst)
-      (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-      (local-get-inst 0)
-      (const-i64-inst 4294967296)
-      (gt-s-i64-inst)
-      (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-
-      ;; aligned_size = (size + 7) & -8
-      (local-get-inst 0)
-      (const-i64-inst 7)
-      (add-i64-inst)
-      (const-i64-inst (- 0 8))
-      (and-i64-inst)
-      (local-set-inst 1)
-
-      ;; ptr = heap_ptr
-      (reloc-global-get-inst (runtime-reloc-env-heap-ptr-sym-idx env) (heap-ptr-global-idx))
-      (local-tee-inst 2)
-      ;; Trap if heap_ptr already reached 4 GiB (prevents alloc(0) wraparound to 0)
-      (const-i64-inst 4294967296)
-      (ge-u-i64-inst)
-      (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-
-      ;; new_end = ptr + aligned_size; trap if new_end exceeds 4 GiB
-      (local-get-inst 2)
-      (local-get-inst 1)
-      (add-i64-inst)
-      (local-tee-inst 3)
-      (const-i64-inst 4294967296)
-      (gt-u-i64-inst)
-      (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-
-      (local-get-inst 3)
-      ;; mem_bytes = i64(memory.size) << 16
-      (memory-size-inst)
-      (extend-i32-u-i64-inst)
-      (const-i64-inst 16)
-      (shl-i64-inst)
-      (local-tee-inst 4)
-
-      ;; if new_end > mem_bytes (unsigned)
-      (gt-u-i64-inst)
+      ;; If already initialized (__yaspl_cwd_preopen_fd != -2), return immediately.
+      (reloc-global-get-inst cwd-sym (cwd-preopen-fd-global-idx))
+      (const-i32-inst (wasi-preopen-uninitialized))
+      (ne-i32-inst)
       (if-inst (empty-block-type)
-        (varargs list
-          ;; needed_pages = i32((new_end - mem_bytes + 65535) >> 16)
-          (local-get-inst 3)
-          (local-get-inst 4)
-          (sub-i64-inst)
-          (const-i64-inst 65535)
-          (add-i64-inst)
-          (const-i64-inst 16)
-          (shr-u-i64-inst)
-          (wrap-i64-i32-inst)
-          (local-tee-inst 5)
-          (memory-grow-inst)
-          (const-i32-inst (- 0 1))
-          (eq-i32-inst)
-          (if-inst (empty-block-type)
-            (varargs list (unreachable-inst))
-            (empty)))
+        (varargs list (return-inst))
         (empty))
 
-      ;; heap_ptr = new_end
-      (local-get-inst 3)
-      (reloc-global-set-inst (runtime-reloc-env-heap-ptr-sym-idx env) (heap-ptr-global-idx))
-      ;; return ptr
-      (local-get-inst 2))))
+      ;; Mark preopen fds as -1 (not found) before scanning WASI preopens.
+      (const-i32-inst (wasi-preopen-not-found))
+      (reloc-global-set-inst cwd-sym (cwd-preopen-fd-global-idx))
+      (const-i32-inst (wasi-preopen-not-found))
+      (reloc-global-set-inst root-sym (root-preopen-fd-global-idx))
 
-(define (build-bytes-eq-function) : WasmObjectFunction
-  ;; params: 0 = a (i64), 1 = b (i64)
-  ;; locals: 2 = len (i64), 3 = idx (i64)
-  (object-function
-    (type-idx-for-yaspl-arity 1)
-    (varargs list (i64) (i64))
-    (varargs list
-      ;; len = a.len
-      (local-get-inst 0)
-      (wrap-i64-i32-inst)
-      (load-i64-inst 3 8)
-      (local-tee-inst 2)
-      ;; if a.len != b.len return 0
-      (local-get-inst 1)
-      (wrap-i64-i32-inst)
-      (load-i64-inst 3 8)
-      (ne-i64-inst)
-      (if-inst (empty-block-type)
-        (varargs list
-          (const-i64-inst 0)
-          (return-inst))
-        (empty))
-      ;; idx = 0
-      (const-i64-inst 0)
-      (local-set-inst 3)
+      ;; Discover "." / ".\0" / "./" / "./\0" and "/" / "/\0" preopen fds (starting at fd 3).
+      (const-i32-inst (wasi-first-preopen-fd))
+      (local-set-inst 0)
       (block-inst (empty-block-type)
         (varargs list
           (loop-inst (empty-block-type)
             (varargs list
-              (local-get-inst 3)
-              (local-get-inst 2)
-              (ge-s-i64-inst)
-              (br-if-inst 1)
               (local-get-inst 0)
-              (wrap-i64-i32-inst)
-              (local-get-inst 3)
-              (wrap-i64-i32-inst)
-              (add-i32-inst)
-              (load8-u-i64-inst 0 16)
-              (local-get-inst 1)
-              (wrap-i64-i32-inst)
-              (local-get-inst 3)
-              (wrap-i64-i32-inst)
-              (add-i32-inst)
-              (load8-u-i64-inst 0 16)
-              (ne-i64-inst)
+              (const-i32-inst (scratch-prestat-addr))
+              (reloc-call-inst (wasi-fd-prestat-get-idx) (wasi-fd-prestat-get-idx))
+              (br-if-inst 1)
+              (const-i32-inst (scratch-prestat-addr))
+              (load8-u-i32-inst 0 0)
+              (const-i32-inst (wasi-preotype-dir))
+              (eq-i32-inst)
               (if-inst (empty-block-type)
                 (varargs list
-                  (const-i64-inst 0)
-                  (return-inst))
+                  (const-i32-inst (scratch-prestat-addr))
+                  (load-i32-inst 2 (scratch-prestat-dir-name-len-offset))
+                  (local-tee-inst 1)
+                  (const-i32-inst 1)
+                  (sub-i32-inst)
+                  (const-i32-inst 3)
+                  (lt-u-i32-inst)
+                  (if-inst (empty-block-type)
+                    (varargs list
+                      (const-i32-inst (scratch-prestat-name-addr))
+                      (const-i32-inst 0)
+                      (store-i32-inst 2 0)
+                      (local-get-inst 0)
+                      (const-i32-inst (scratch-prestat-name-addr))
+                      (local-get-inst 1)
+                      (reloc-call-inst
+                        (wasi-fd-prestat-dir-name-idx)
+                        (wasi-fd-prestat-dir-name-idx))
+                      (eqz-i32-inst)
+                      (if-inst (empty-block-type)
+                        (varargs list
+                          (const-i32-inst (scratch-prestat-name-addr))
+                          (load-i32-inst 2 0)
+                          (local-tee-inst 1)
+                          (const-i32-inst #x2e) ;; "." / ".\0"
+                          (eq-i32-inst)
+                          (local-get-inst 1)
+                          (const-i32-inst #x2f2e) ;; "./" / "./\0"
+                          (eq-i32-inst)
+                          (or-i32-inst)
+                          (if-inst (empty-block-type)
+                            (varargs list
+                              (local-get-inst 0)
+                              (reloc-global-set-inst cwd-sym (cwd-preopen-fd-global-idx)))
+                            (varargs list
+                              (local-get-inst 1)
+                              (const-i32-inst #x2f) ;; "/" / "/\0"
+                              (eq-i32-inst)
+                              (if-inst (empty-block-type)
+                                (varargs list
+                                  (local-get-inst 0)
+                                  (reloc-global-set-inst root-sym (root-preopen-fd-global-idx)))
+                                (empty)))))
+                        (empty)))
+                    (empty)))
                 (empty))
-              (local-get-inst 3)
-              (const-i64-inst 1)
-              (add-i64-inst)
-              (local-set-inst 3)
-              (br-inst 0)))))
-      (const-i64-inst 1))))
-
-(define (build-start-function [env : RuntimeRelocEnv]) : WasmObjectFunction
-  ;; locals: 0 = argc (i64), 1 = argv_buf_size (i64), 2 = argv_ptr (i32),
-  ;;         3 = args_bytes (i64), 4 = main_clos (i64)
-  (object-function
-    (type-idx-void-void)
-    (varargs list (i64) (i64) (i32) (i64) (i64))
-    (varargs list
-      ;; Initialize __yaspl_heap_ptr to linker-computed __heap_base
-      (reloc-const-i64-memory-addr-inst (runtime-reloc-env-heap-base-sym-idx env) 0)
-      (reloc-global-set-inst (runtime-reloc-env-heap-ptr-sym-idx env) (heap-ptr-global-idx))
-
-      ;; if args_sizes_get(0, 4) != 0 trap
-      (const-i32-inst (scratch-argc-addr))
-      (const-i32-inst (scratch-argv-buf-size-addr))
-      (reloc-call-inst
-        (runtime-reloc-env-wasi-args-sizes-get-sym-idx env)
-        (wasi-args-sizes-get-idx))
-      (const-i32-inst 0)
-      (ne-i32-inst)
-      (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-
-      ;; argc = i64.extend_i32_u(load_i32(0))
-      (const-i32-inst (scratch-argc-addr))
-      (load-i32-inst 2 0)
-      (extend-i32-u-i64-inst)
-      (local-set-inst 0)
-
-      ;; argv_buf_size = i64.extend_i32_u(load_i32(4))
-      (const-i32-inst (scratch-argv-buf-size-addr))
-      (load-i32-inst 2 0)
-      (extend-i32-u-i64-inst)
-      (local-set-inst 1)
-
-      ;; argv_ptr = i32.wrap_i64(alloc(argc * 4))
-      (local-get-inst 0)
-      (const-i64-inst 4)
-      (mul-i64-inst)
-      (reloc-call-inst (runtime-reloc-env-alloc-sym-idx env) (runtime-reloc-env-alloc-func-idx env))
-      (wrap-i64-i32-inst)
-      (local-set-inst 2)
-
-      ;; args_bytes = make_bytes(argv_buf_size, 0)
-      (local-get-inst 1)
-      (const-i64-inst 0)
-      (reloc-call-inst
-        (runtime-reloc-env-make-bytes-sym-idx env)
-        (runtime-reloc-env-make-bytes-func-idx env))
-      (local-set-inst 3)
-
-      ;; if args_get(argv_ptr, i32.wrap_i64(args_bytes + 16)) != 0 trap
-      (local-get-inst 2)
-      (local-get-inst 3)
-      (const-i64-inst 16)
-      (add-i64-inst)
-      (wrap-i64-i32-inst)
-      (reloc-call-inst (runtime-reloc-env-wasi-args-get-sym-idx env) (wasi-args-get-idx))
-      (const-i32-inst 0)
-      (ne-i32-inst)
-      (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-
-      ;; Call main_closure(args_bytes, 0, 1, 2)
-      (local-get-inst 3)
-      (const-i64-inst 0)
-      (const-i64-inst 1)
-      (const-i64-inst 2)
-      (reloc-const-i64-memory-addr-inst (runtime-reloc-env-main-closure-sym-idx env) 0)
-      (local-tee-inst 4)
-      (local-get-inst 4)
-      (wrap-i64-i32-inst)
-      (load-i64-inst 3 8)
-      (wrap-i64-i32-inst)
-      (reloc-call-indirect-inst (type-idx-for-yaspl-arity 4) 0)
-
-      (wrap-i64-i32-inst)
-      (reloc-call-inst (runtime-reloc-env-wasi-proc-exit-sym-idx env) (wasi-proc-exit-idx))
-      (unreachable-inst))))
+              (local-get-inst 0)
+              (const-i32-inst 1)
+              (add-i32-inst)
+              (local-set-inst 0)
+              (br-inst 0))))))))
 
 (define (path-resolve-insts
-          [env : RuntimeRelocEnv]
+          [layout : RuntimeSymLayout]
           [ptr-loc : Int]
           [len-loc : Int]
           [dirfd-loc : Int]) : (List Instruction)
-  (varargs list
-    (reloc-call-inst
-      (runtime-reloc-env-init-preopens-sym-idx env)
-      (runtime-reloc-env-init-preopens-func-idx env))
-    (local-get-inst 0)
-    (wrap-i64-i32-inst)
-    (const-i32-inst 16)
-    (add-i32-inst)
-    (local-tee-inst ptr-loc)
-    (local-get-inst 0)
-    (wrap-i64-i32-inst)
-    (load-i64-inst 3 8)
-    (wrap-i64-i32-inst)
-    (reloc-call-inst (runtime-reloc-env-cstr-len-sym-idx env) (runtime-reloc-env-cstr-len-func-idx env))
-    (local-set-inst len-loc)
-    (local-get-inst len-loc)
-    (eqz-i32-inst)
-    (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-    (local-get-inst ptr-loc)
-    (load8-u-i32-inst 0 0)
-    (const-i32-inst 47) ;; '/'
-    (eq-i32-inst)
-    (if-inst (empty-block-type)
+  (match-define cwd-sym (runtime-sym-layout-cwd-preopen-fd-sym layout))
+  (match-define root-sym (runtime-sym-layout-root-preopen-fd-sym layout))
+  (append
+    (varargs list
+      (reloc-call-inst (rt-init-preopens-idx) (rt-init-preopens-idx))
+      (local-get-inst 0)
+      (wrap-i64-i32-inst)
+      (const-i32-inst (yaspl-bytes-data-offset))
+      (add-i32-inst)
+      (local-tee-inst ptr-loc)
+      (local-get-inst 0)
+      (wrap-i64-i32-inst)
+      (load-i64-inst 3 (yaspl-bytes-len-offset))
+      (wrap-i64-i32-inst)
+      (reloc-call-inst (rt-cstr-len-idx) (rt-cstr-len-idx))
+      (local-set-inst len-loc))
+    (append
+      (trap-if-insts (varargs list (local-get-inst len-loc) (eqz-i32-inst)))
+      (append
+        (varargs list
+          (local-get-inst ptr-loc)
+          (load8-u-i32-inst 0 0)
+          (const-i32-inst (ascii-slash))
+          (eq-i32-inst)
+          (if-inst (empty-block-type)
+            (varargs list
+              (reloc-global-get-inst root-sym (root-preopen-fd-global-idx))
+              (local-set-inst dirfd-loc)
+              (block-inst (empty-block-type)
+                (varargs list
+                  (loop-inst (empty-block-type)
+                    (varargs list
+                      (local-get-inst len-loc)
+                      (eqz-i32-inst)
+                      (br-if-inst 1)
+                      (local-get-inst ptr-loc)
+                      (load8-u-i32-inst 0 0)
+                      (const-i32-inst (ascii-slash))
+                      (ne-i32-inst)
+                      (br-if-inst 1)
+                      (local-get-inst ptr-loc)
+                      (const-i32-inst 1)
+                      (add-i32-inst)
+                      (local-set-inst ptr-loc)
+                      (local-get-inst len-loc)
+                      (const-i32-inst 1)
+                      (sub-i32-inst)
+                      (local-set-inst len-loc)
+                      (br-inst 0)))))
+              (local-get-inst len-loc)
+              (eqz-i32-inst)
+              (if-inst (empty-block-type)
+                (varargs list
+                  (const-i32-inst (scratch-prestat-name-addr))
+                  (const-i32-inst (ascii-dot))
+                  (store8-i32-inst 0 0)
+                  (const-i32-inst (scratch-prestat-name-addr))
+                  (local-set-inst ptr-loc)
+                  (const-i32-inst 1)
+                  (local-set-inst len-loc))
+                (empty)))
+            (varargs list
+              (reloc-global-get-inst cwd-sym (cwd-preopen-fd-global-idx))
+              (local-set-inst dirfd-loc))))
+        (trap-if-insts (varargs list (local-get-inst dirfd-loc) (const-i32-inst 0) (lt-s-i32-inst)))))))
+
+;; Primitive function builders
+
+(define (build-simple-prim [insts : (List Instruction)]) : (RuntimeSymLayout Int -> WasmObjectFunction)
+  (lambda ([_layout : RuntimeSymLayout] [type-idx : Int]) : WasmObjectFunction
+    (encode-object-function type-idx (empty) insts)))
+
+(define (build-mask-prim [mask : Int]) : (RuntimeSymLayout Int -> WasmObjectFunction)
+  (build-simple-prim (varargs list (local-get-inst 0) (const-i64-inst mask) (and-i64-inst))))
+
+(define (build-sext-prim [shift : Int]) : (RuntimeSymLayout Int -> WasmObjectFunction)
+  (build-simple-prim
+    (varargs list
+      (local-get-inst 0)
+      (const-i64-inst shift)
+      (shl-i64-inst)
+      (const-i64-inst shift)
+      (shr-s-i64-inst))))
+
+(define (build-u-clamp-prim [tail : (List Instruction)]) : (RuntimeSymLayout Int -> WasmObjectFunction)
+  (build-simple-prim
+    (append
+      (trap-if-insts (varargs list (local-get-inst 0) (const-i64-inst 0) (lt-s-i64-inst)))
+      tail)))
+
+(define (build-identity-cast-prim) : (RuntimeSymLayout Int -> WasmObjectFunction)
+  (build-simple-prim (varargs list (local-get-inst 0))))
+
+(define (build-byte-extract-prim [shift : Int]) : (RuntimeSymLayout Int -> WasmObjectFunction)
+  (if (= shift 0)
+      (build-mask-prim #xFF)
+      (build-simple-prim
+        (varargs list
+          (local-get-inst 0)
+          (const-i64-inst shift)
+          (shr-u-i64-inst)
+          (const-i64-inst #xFF)
+          (and-i64-inst)))))
+
+(define (build-const-prim [val : Int]) : (RuntimeSymLayout Int -> WasmObjectFunction)
+  (build-simple-prim (varargs list (const-i64-inst val))))
+
+(define (build-unreachable-prim) : (RuntimeSymLayout Int -> WasmObjectFunction)
+  (build-simple-prim (varargs list (unreachable-inst))))
+
+(define (build-variant-desc-field-prim [offset : Int]) : (RuntimeSymLayout Int -> WasmObjectFunction)
+  (build-simple-prim
+    (varargs list
+      (local-get-inst 0)
+      (wrap-i64-i32-inst)
+      (load-i64-inst 3 0)
+      (const-i64-inst (yaspl-variant-tag-mask))
+      (and-i64-inst)
+      (wrap-i64-i32-inst)
+      (load-i64-inst 3 offset))))
+
+(define (build-make-bytes-prim [layout : RuntimeSymLayout] [type-idx : Int]) : WasmObjectFunction
+  ;; params: 0 = len (i64), 1 = _clos; local 2 = ptr (i64)
+  (encode-object-function
+    type-idx
+    (varargs list (i64))
+    (append
+      (trap-if-insts (varargs list (local-get-inst 0) (const-i64-inst 0) (lt-s-i64-inst)))
       (varargs list
-        (reloc-global-get-inst
-          (runtime-reloc-env-root-preopen-fd-sym-idx env)
-          (root-preopen-fd-global-idx))
-        (local-set-inst dirfd-loc)
-        (block-inst (empty-block-type)
-          (varargs list
-            (loop-inst (empty-block-type)
+        (local-get-inst 0)
+        (const-i64-inst (yaspl-bytes-data-offset))
+        (add-i64-inst)
+        (reloc-call-inst (rt-alloc-idx) (rt-alloc-idx))
+        (local-tee-inst 2)
+        (wrap-i64-i32-inst)
+        (reloc-const-i64-memory-addr-inst (runtime-sym-layout-bytes-desc-sym layout) 0)
+        (store-i64-inst 3 0)
+        (local-get-inst 2)
+        (wrap-i64-i32-inst)
+        (local-get-inst 0)
+        (store-i64-inst 3 (yaspl-bytes-len-offset))
+        (local-get-inst 2)))))
+
+(define (build-fd-io-prim [wasi-idx : Int] [trap-on-err? : Boolean])
+  : (RuntimeSymLayout Int -> WasmObjectFunction)
+  ;; params: 0 = buf, 1 = fd, 2 = start, 3 = end, 4 = _clos
+  (lambda ([_layout : RuntimeSymLayout] [type-idx : Int]) : WasmObjectFunction
+    (match-define call-setup : (List Instruction)
+      (append
+        (slice-iovec-setup-insts)
+        (varargs list
+          (local-get-inst 1)
+          (wrap-i64-i32-inst)
+          (const-i32-inst (scratch-iovec-buf-addr))
+          (const-i32-inst 1)
+          (const-i32-inst (scratch-nwritten-addr))
+          (reloc-call-inst wasi-idx wasi-idx))))
+    (if trap-on-err?
+        (encode-object-function
+          type-idx
+          (empty)
+          (append
+            call-setup
+            (append
+              (trap-if-nonzero-insts)
               (varargs list
-                (local-get-inst len-loc)
-                (eqz-i32-inst)
-                (br-if-inst 1)
-                (local-get-inst ptr-loc)
-                (load8-u-i32-inst 0 0)
-                (const-i32-inst 47)
-                (ne-i32-inst)
-                (br-if-inst 1)
-                (local-get-inst ptr-loc)
-                (const-i32-inst 1)
-                (add-i32-inst)
-                (local-set-inst ptr-loc)
-                (local-get-inst len-loc)
-                (const-i32-inst 1)
-                (sub-i32-inst)
-                (local-set-inst len-loc)
-                (br-inst 0)))))
-        (local-get-inst len-loc)
-        (eqz-i32-inst)
-        (if-inst (empty-block-type)
-          (varargs list
-            (const-i32-inst (scratch-prestat-name-addr))
-            (const-i32-inst 46) ;; '.'
-            (store8-i32-inst 0 0)
-            (const-i32-inst (scratch-prestat-name-addr))
-            (local-set-inst ptr-loc)
-            (const-i32-inst 1)
-            (local-set-inst len-loc))
-          (empty)))
+                (const-i32-inst (scratch-nwritten-addr))
+                (load-i32-inst 2 0)
+                (extend-i32-u-i64-inst)))))
+        (encode-object-function
+          type-idx
+          (varargs list (i32))
+          (append
+            call-setup
+            (varargs list
+              (local-tee-inst 5)
+              (if-inst (value-block-type (i64))
+                (varargs list
+                  (const-i64-inst 0)
+                  (local-get-inst 5)
+                  (extend-i32-u-i64-inst)
+                  (sub-i64-inst))
+                (varargs list
+                  (const-i32-inst (scratch-nwritten-addr))
+                  (load-i32-inst 2 0)
+                  (extend-i32-u-i64-inst)))))))))
+
+(define (build-panic-prim [_layout : RuntimeSymLayout] [type-idx : Int]) : WasmObjectFunction
+  ;; params: 0 = msg (Bytes), 1 = _clos
+  ;; Writes msg and trailing '\n' via 2-iovec fd_write(stderr, ...), then traps.
+  (encode-object-function
+    type-idx
+    (empty)
+    (varargs list
+      (const-i32-inst (scratch-prestat-name-addr))
+      (const-i32-inst (ascii-newline))
+      (store8-i32-inst 0 0)
+      (const-i32-inst (scratch-iovec-buf-addr))
+      (local-get-inst 0)
+      (const-i64-inst (yaspl-bytes-data-offset))
+      (add-i64-inst)
+      (wrap-i64-i32-inst)
+      (store-i32-inst 2 0)
+      (const-i32-inst (scratch-iovec-len-addr))
+      (local-get-inst 0)
+      (wrap-i64-i32-inst)
+      (load-i64-inst 3 (yaspl-bytes-len-offset))
+      (wrap-i64-i32-inst)
+      (store-i32-inst 2 0)
+      ;; Second iovec at [16..23] points to newline byte at scratch 28.
+      (const-i32-inst (scratch-iovec1-buf-addr))
+      (const-i32-inst (scratch-prestat-name-addr))
+      (store-i32-inst 2 0)
+      (const-i32-inst (scratch-iovec1-len-addr))
+      (const-i32-inst 1)
+      (store-i32-inst 2 0)
+      (const-i32-inst (wasi-fd-stderr))
+      (const-i32-inst (scratch-iovec-buf-addr))
+      (const-i32-inst 2)
+      (const-i32-inst (scratch-panic-nwritten-addr))
+      (reloc-call-inst (wasi-fd-write-idx) (wasi-fd-write-idx))
+      (drop-inst)
+      (unreachable-inst))))
+
+(define (build-close-port-prim [_layout : RuntimeSymLayout] [type-idx : Int]) : WasmObjectFunction
+  ;; params: 0 = fd, 1 = _clos
+  (encode-object-function
+    type-idx
+    (empty)
+    (append
       (varargs list
-        (reloc-global-get-inst
-          (runtime-reloc-env-cwd-preopen-fd-sym-idx env)
-          (cwd-preopen-fd-global-idx))
-        (local-set-inst dirfd-loc)))
-    (local-get-inst dirfd-loc)
-    (const-i32-inst 0)
-    (lt-s-i32-inst)
-    (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))))
+        (local-get-inst 0)
+        (wrap-i64-i32-inst)
+        (reloc-call-inst (wasi-fd-close-idx) (wasi-fd-close-idx)))
+      (append
+        (trap-if-nonzero-insts)
+        (varargs list (const-i64-inst 0))))))
 
-(define (build-prim-function [env : RuntimeRelocEnv] [spec : PrimFunctionSpec]) : WasmObjectFunction
-  (match-define (prim-function-spec (top-level-name _ local) arity) spec)
-  (match-define type-idx (type-idx-for-yaspl-arity arity))
-  (cond
-    [(bytes=? local #"u8")
-     (object-function type-idx (empty)
-       (varargs list (local-get-inst 0) (const-i64-inst 255) (and-i64-inst)))]
-    [(bytes=? local #"s8")
-     (object-function type-idx (empty)
-       (varargs list
-         (local-get-inst 0) (const-i64-inst 56) (shl-i64-inst)
-         (const-i64-inst 56) (shr-s-i64-inst)))]
-    [(bytes=? local #"u16")
-     (object-function type-idx (empty)
-       (varargs list (local-get-inst 0) (const-i64-inst 65535) (and-i64-inst)))]
-    [(bytes=? local #"s16")
-     (object-function type-idx (empty)
-       (varargs list
-         (local-get-inst 0) (const-i64-inst 48) (shl-i64-inst)
-         (const-i64-inst 48) (shr-s-i64-inst)))]
-    [(bytes=? local #"u32")
-     (object-function type-idx (empty)
-       (varargs list
-         (local-get-inst 0)
-         (const-i64-inst 0)
-         (lt-s-i64-inst)
-         (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-         (local-get-inst 0)
-         (const-i64-inst 4294967295)
-         (and-i64-inst)))]
-    [(bytes=? local #"s32")
-     (object-function type-idx (empty)
-       (varargs list
-         (local-get-inst 0) (const-i64-inst 32) (shl-i64-inst)
-         (const-i64-inst 32) (shr-s-i64-inst)))]
-    [(bytes=? local #"u64")
-     (object-function type-idx (empty)
-       (varargs list
-         (local-get-inst 0)
-         (const-i64-inst 0)
-         (lt-s-i64-inst)
-         (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-         (local-get-inst 0)))]
-    [(bytes=? local #"u64_s64")
-     (object-function type-idx (empty)
-       (varargs list
-         (local-get-inst 0)
-         (const-i64-inst 0)
-         (lt-s-i64-inst)
-         (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-         (local-get-inst 0)))]
-    [(or (bytes=? local #"s8_s64")
-         (or (bytes=? local #"u8_s64")
-             (or (bytes=? local #"s16_s64")
-                 (or (bytes=? local #"u16_s64")
-                     (or (bytes=? local #"s32_s64")
-                         (bytes=? local #"u32_s64"))))))
-     (object-function type-idx (empty) (varargs list (local-get-inst 0)))]
-    [(or (bytes=? local #"double_le_byte0") (bytes=? local #"quad_le_byte0"))
-     (object-function type-idx (empty)
-       (varargs list (local-get-inst 0) (const-i64-inst 255) (and-i64-inst)))]
-    [(or (bytes=? local #"double_le_byte1") (bytes=? local #"quad_le_byte1"))
-     (object-function type-idx (empty)
-       (varargs list
-         (local-get-inst 0) (const-i64-inst 8) (shr-u-i64-inst)
-         (const-i64-inst 255) (and-i64-inst)))]
-    [(bytes=? local #"quad_le_byte2")
-     (object-function type-idx (empty)
-       (varargs list
-         (local-get-inst 0) (const-i64-inst 16) (shr-u-i64-inst)
-         (const-i64-inst 255) (and-i64-inst)))]
-    [(bytes=? local #"quad_le_byte3")
-     (object-function type-idx (empty)
-       (varargs list
-         (local-get-inst 0) (const-i64-inst 24) (shr-u-i64-inst)
-         (const-i64-inst 255) (and-i64-inst)))]
-    [(bytes=? local #"make_bytes")
-     ;; params: 0 = len, 1 = _clos; local 2 = ptr (i64)
-     (object-function type-idx (varargs list (i64))
-       (varargs list
-         (local-get-inst 0)
-         (const-i64-inst 0)
-         (lt-s-i64-inst)
-         (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-         (local-get-inst 0)
-         (const-i64-inst 16)
-         (add-i64-inst)
-         (reloc-call-inst (runtime-reloc-env-alloc-sym-idx env) (runtime-reloc-env-alloc-func-idx env))
-         (local-tee-inst 2)
-         (wrap-i64-i32-inst)
-         (reloc-const-i64-memory-addr-inst (runtime-reloc-env-bytes-desc-sym-idx env) 0)
-         (store-i64-inst 3 0)
-         (local-get-inst 2)
-         (wrap-i64-i32-inst)
-         (local-get-inst 0)
-         (store-i64-inst 3 8)
-         (local-get-inst 2)))]
-    [(bytes=? local #"write_bytes")
-     ;; params: 0 = buf, 1 = fd, 2 = start, 3 = end, 4 = _clos
-     (object-function type-idx (empty)
-       (varargs list
-         ;; Check 0 <= start <= end <= bytes_length(buf)
-         (local-get-inst 2)
-         (const-i64-inst 0)
-         (lt-s-i64-inst)
-         (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-         (local-get-inst 3)
-         (local-get-inst 2)
-         (lt-s-i64-inst)
-         (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-         (local-get-inst 3)
-         (local-get-inst 0)
-         (wrap-i64-i32-inst)
-         (load-i64-inst 3 8)
-         (gt-s-i64-inst)
-         (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-         ;; iovec.buf = i32(buf + 16 + start)
-         (const-i32-inst (scratch-iovec-buf-addr))
-         (local-get-inst 0)
-         (local-get-inst 2)
-         (add-i64-inst)
-         (const-i64-inst 16)
-         (add-i64-inst)
-         (wrap-i64-i32-inst)
-         (store-i32-inst 2 0)
-         ;; iovec.len = i32(end - start)
-         (const-i32-inst (scratch-iovec-len-addr))
-         (local-get-inst 3)
-         (local-get-inst 2)
-         (sub-i64-inst)
-         (wrap-i64-i32-inst)
-         (store-i32-inst 2 0)
-         ;; fd_write(i32(fd), iovec_addr, 1, nwritten_addr)
-         (local-get-inst 1)
-         (wrap-i64-i32-inst)
-         (const-i32-inst (scratch-iovec-buf-addr))
-         (const-i32-inst 1)
-         (const-i32-inst (scratch-nwritten-addr))
-         (reloc-call-inst (runtime-reloc-env-wasi-fd-write-sym-idx env) (wasi-fd-write-idx))
-         (const-i32-inst 0)
-         (ne-i32-inst)
-         (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-         (const-i32-inst (scratch-nwritten-addr))
-         (load-i32-inst 2 0)
-         (extend-i32-u-i64-inst)))]
-    [(bytes=? local #"read_bytes")
-     ;; params: 0 = buf, 1 = fd, 2 = start, 3 = end, 4 = _clos
-     (object-function type-idx (empty)
-       (varargs list
-         ;; Check 0 <= start <= end <= bytes_length(buf)
-         (local-get-inst 2)
-         (const-i64-inst 0)
-         (lt-s-i64-inst)
-         (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-         (local-get-inst 3)
-         (local-get-inst 2)
-         (lt-s-i64-inst)
-         (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-         (local-get-inst 3)
-         (local-get-inst 0)
-         (wrap-i64-i32-inst)
-         (load-i64-inst 3 8)
-         (gt-s-i64-inst)
-         (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-         ;; iovec.buf = i32(buf + 16 + start)
-         (const-i32-inst (scratch-iovec-buf-addr))
-         (local-get-inst 0)
-         (local-get-inst 2)
-         (add-i64-inst)
-         (const-i64-inst 16)
-         (add-i64-inst)
-         (wrap-i64-i32-inst)
-         (store-i32-inst 2 0)
-         ;; iovec.len = i32(end - start)
-         (const-i32-inst (scratch-iovec-len-addr))
-         (local-get-inst 3)
-         (local-get-inst 2)
-         (sub-i64-inst)
-         (wrap-i64-i32-inst)
-         (store-i32-inst 2 0)
-         ;; fd_read(i32(fd), iovec_addr, 1, nwritten_addr)
-         (local-get-inst 1)
-         (wrap-i64-i32-inst)
-         (const-i32-inst (scratch-iovec-buf-addr))
-         (const-i32-inst 1)
-         (const-i32-inst (scratch-nwritten-addr))
-         (reloc-call-inst (runtime-reloc-env-wasi-fd-read-sym-idx env) (wasi-fd-read-idx))
-         (const-i32-inst 0)
-         (ne-i32-inst)
-         (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-         (const-i32-inst (scratch-nwritten-addr))
-         (load-i32-inst 2 0)
-         (extend-i32-u-i64-inst)))]
-    [(bytes=? local #"try_read_bytes")
-     ;; params: 0 = buf, 1 = fd, 2 = start, 3 = end, 4 = _clos; local 5 = errno (i32)
-     (object-function type-idx (varargs list (i32))
-       (varargs list
-         ;; Check 0 <= start <= end <= bytes_length(buf)
-         (local-get-inst 2)
-         (const-i64-inst 0)
-         (lt-s-i64-inst)
-         (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-         (local-get-inst 3)
-         (local-get-inst 2)
-         (lt-s-i64-inst)
-         (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-         (local-get-inst 3)
-         (local-get-inst 0)
-         (wrap-i64-i32-inst)
-         (load-i64-inst 3 8)
-         (gt-s-i64-inst)
-         (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-         ;; iovec.buf = i32(buf + 16 + start)
-         (const-i32-inst (scratch-iovec-buf-addr))
-         (local-get-inst 0)
-         (local-get-inst 2)
-         (add-i64-inst)
-         (const-i64-inst 16)
-         (add-i64-inst)
-         (wrap-i64-i32-inst)
-         (store-i32-inst 2 0)
-         ;; iovec.len = i32(end - start)
-         (const-i32-inst (scratch-iovec-len-addr))
-         (local-get-inst 3)
-         (local-get-inst 2)
-         (sub-i64-inst)
-         (wrap-i64-i32-inst)
-         (store-i32-inst 2 0)
-         ;; errno = fd_read(i32(fd), iovec_addr, 1, nwritten_addr)
-         (local-get-inst 1)
-         (wrap-i64-i32-inst)
-         (const-i32-inst (scratch-iovec-buf-addr))
-         (const-i32-inst 1)
-         (const-i32-inst (scratch-nwritten-addr))
-         (reloc-call-inst (runtime-reloc-env-wasi-fd-read-sym-idx env) (wasi-fd-read-idx))
-         (local-tee-inst 5)
-         (const-i32-inst 0)
-         (ne-i32-inst)
-         (if-inst (value-block-type (i64))
-           (varargs list
-             (const-i64-inst 0)
-             (local-get-inst 5)
-             (extend-i32-u-i64-inst)
-             (sub-i64-inst))
-           (varargs list
-             (const-i32-inst (scratch-nwritten-addr))
-             (load-i32-inst 2 0)
-             (extend-i32-u-i64-inst)))))]
-    [(bytes=? local #"void")
-     (object-function type-idx (empty) (varargs list (const-i64-inst 0)))]
-    [(bytes=? local #"panic")
-     ;; params: 0 = msg (Bytes), 1 = _clos
-     (object-function type-idx (empty)
-       (varargs list
-         (const-i32-inst (scratch-prestat-name-addr))
-         (const-i32-inst 10) ;; '\n'
-         (store8-i32-inst 0 0)
-         (const-i32-inst (scratch-iovec-buf-addr))
-         (local-get-inst 0)
-         (const-i64-inst 16)
-         (add-i64-inst)
-         (wrap-i64-i32-inst)
-         (store-i32-inst 2 0)
-         (const-i32-inst (scratch-iovec-len-addr))
-         (local-get-inst 0)
-         (wrap-i64-i32-inst)
-         (load-i64-inst 3 8)
-         (wrap-i64-i32-inst)
-         (store-i32-inst 2 0)
-         ;; Second iovec at [16..23] points to newline byte at scratch 28.
-         (const-i32-inst (scratch-iovec1-buf-addr))
-         (const-i32-inst (scratch-prestat-name-addr))
-         (store-i32-inst 2 0)
-         (const-i32-inst (scratch-iovec1-len-addr))
-         (const-i32-inst 1)
-         (store-i32-inst 2 0)
-         (const-i32-inst 2)
-         (const-i32-inst (scratch-iovec-buf-addr))
-         (const-i32-inst 2)
-         (const-i32-inst (scratch-panic-nwritten-addr))
-         (reloc-call-inst (runtime-reloc-env-wasi-fd-write-sym-idx env) (wasi-fd-write-idx))
-         (drop-inst)
-         (unreachable-inst)))]
-    [(bytes=? local #"get_variant_name")
-     (object-function type-idx (empty)
-       (varargs list
-         (local-get-inst 0)
-         (wrap-i64-i32-inst)
-         (load-i64-inst 3 0)
-         (const-i64-inst (- 0 256))
-         (and-i64-inst)
-         (wrap-i64-i32-inst)
-         (load-i64-inst 3 0)))]
-    [(bytes=? local #"get_variant_star_field_count")
-     (object-function type-idx (empty)
-       (varargs list
-         (local-get-inst 0)
-         (wrap-i64-i32-inst)
-         (load-i64-inst 3 0)
-         (const-i64-inst (- 0 256))
-         (and-i64-inst)
-         (wrap-i64-i32-inst)
-         (load-i64-inst 3 8)))]
-    [(bytes=? local #"get_variant_i64_field_count")
-     (object-function type-idx (empty)
-       (varargs list
-         (local-get-inst 0)
-         (wrap-i64-i32-inst)
-         (load-i64-inst 3 0)
-         (const-i64-inst (- 0 256))
-         (and-i64-inst)
-         (wrap-i64-i32-inst)
-         (load-i64-inst 3 16)))]
-    [(bytes=? local #"current_system_abi_int")
-     (object-function type-idx (empty) (varargs list (const-i64-inst 3)))]
-    [(bytes=? local #"and")
-     (object-function type-idx (empty)
-       (varargs list (local-get-inst 0) (local-get-inst 1) (and-i64-inst)))]
-    [(bytes=? local #"or")
-     (object-function type-idx (empty)
-       (varargs list (local-get-inst 0) (local-get-inst 1) (or-i64-inst)))]
-    [(bytes=? local #"not")
-     (object-function type-idx (empty)
-       (varargs list (local-get-inst 0) (const-i64-inst 1) (xor-i64-inst)))]
-    [(bytes=? local #"close_port")
-     ;; params: 0 = fd, 1 = _clos
-     (object-function type-idx (empty)
-       (varargs list
-         (local-get-inst 0)
-         (wrap-i64-i32-inst)
-         (reloc-call-inst (runtime-reloc-env-wasi-fd-close-sym-idx env) (wasi-fd-close-idx))
-         (const-i32-inst 0)
-         (ne-i32-inst)
-         (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-         (const-i64-inst 0)))]
-    [(bytes=? local #"open_input_file")
-     ;; params: 0 = path (Bytes), 1 = _clos; locals: 2 = ptr (i32), 3 = len (i32), 4 = dirfd (i32)
-     (object-function type-idx (varargs list (i32) (i32) (i32))
-       (append
-         (path-resolve-insts env 2 3 4)
-         (varargs list
-           (local-get-inst 4)
-           (const-i32-inst 1)
-           (local-get-inst 2)
-           (local-get-inst 3)
-           (const-i32-inst 0)
-           (const-i64-inst 2)
-           (const-i64-inst 0)
-           (const-i32-inst 0)
-           (const-i32-inst (scratch-nwritten-addr))
-           (reloc-call-inst (runtime-reloc-env-wasi-path-open-sym-idx env) (wasi-path-open-idx))
-           (const-i32-inst 0)
-           (ne-i32-inst)
-           (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-           (const-i32-inst (scratch-nwritten-addr))
-           (load-i32-inst 2 0)
-           (extend-i32-u-i64-inst))))]
-    [(bytes=? local #"open_output_file")
-     ;; params: 0 = path (Bytes), 1 = _clos; locals: 2 = ptr (i32), 3 = len (i32), 4 = dirfd (i32)
-     (object-function type-idx (varargs list (i32) (i32) (i32))
-       (append
-         (path-resolve-insts env 2 3 4)
-         (varargs list
-           (local-get-inst 4)
-           (const-i32-inst 1)
-           (local-get-inst 2)
-           (local-get-inst 3)
-           (const-i32-inst 5)
-           (const-i64-inst 64)
-           (const-i64-inst 0)
-           (const-i32-inst 0)
-           (const-i32-inst (scratch-nwritten-addr))
-           (reloc-call-inst (runtime-reloc-env-wasi-path-open-sym-idx env) (wasi-path-open-idx))
-           (const-i32-inst 0)
-           (ne-i32-inst)
-           (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-           (const-i32-inst (scratch-nwritten-addr))
-           (load-i32-inst 2 0)
-           (extend-i32-u-i64-inst))))]
-    [(bytes=? local #"delete_file")
-     ;; params: 0 = path (Bytes), 1 = _clos; locals: 2 = ptr (i32), 3 = len (i32), 4 = dirfd (i32)
-     (object-function type-idx (varargs list (i32) (i32) (i32))
-       (append
-         (path-resolve-insts env 2 3 4)
-         (varargs list
-           (local-get-inst 4)
-           (local-get-inst 2)
-           (local-get-inst 3)
-           (reloc-call-inst
-             (runtime-reloc-env-wasi-path-unlink-file-sym-idx env)
-             (wasi-path-unlink-file-idx))
-           (const-i32-inst 0)
-           (ne-i32-inst)
-           (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-           (const-i64-inst 0))))]
-    [(bytes=? local #"make_directory")
-     ;; params: 0 = path (Bytes), 1 = _clos; locals: 2 = ptr (i32), 3 = len (i32), 4 = dirfd (i32)
-     (object-function type-idx (varargs list (i32) (i32) (i32))
-       (append
-         (path-resolve-insts env 2 3 4)
-         (varargs list
-           (local-get-inst 4)
-           (local-get-inst 2)
-           (local-get-inst 3)
-           (reloc-call-inst
-             (runtime-reloc-env-wasi-path-create-directory-sym-idx env)
-             (wasi-path-create-directory-idx))
-           (const-i32-inst 0)
-           (ne-i32-inst)
-           (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-           (const-i64-inst 0))))]
-    [(unsupported-prim? local)
-     (object-function type-idx (empty) (varargs list (unreachable-inst)))]
-    [else
-     (panic (bytes-append (varargs list #"Unknown prim function: " local)))]))
+(define (build-path-open-prim [oflags : Int] [rights-base : Int])
+  : (RuntimeSymLayout Int -> WasmObjectFunction)
+  ;; params: 0 = path (Bytes), 1 = _clos; locals: 2 = ptr (i32), 3 = len (i32), 4 = dirfd (i32)
+  (lambda ([layout : RuntimeSymLayout] [type-idx : Int]) : WasmObjectFunction
+    (encode-object-function
+      type-idx
+      (varargs list (i32) (i32) (i32))
+      (append
+        (path-resolve-insts layout 2 3 4)
+        (append
+          (varargs list
+            (local-get-inst 4)
+            (const-i32-inst (wasi-lookupflag-symlink-follow))
+            (local-get-inst 2)
+            (local-get-inst 3)
+            (const-i32-inst oflags)
+            (const-i64-inst rights-base)
+            (const-i64-inst 0)
+            (const-i32-inst 0)
+            (const-i32-inst (scratch-nwritten-addr))
+            (reloc-call-inst (wasi-path-open-idx) (wasi-path-open-idx)))
+          (append
+            (trap-if-nonzero-insts)
+            (varargs list
+              (const-i32-inst (scratch-nwritten-addr))
+              (load-i32-inst 2 0)
+              (extend-i32-u-i64-inst))))))))
 
-(define (unsupported-prim? [local : Bytes]) : Boolean
-  (case local
-    [#"set_file_or_directory_permissions" #t]
-    [#"socket" #t]
-    [#"bind" #t]
-    [#"sendto" #t]
-    [#"socket_send_bytes" #t]
-    [#"recvfrom" #t]
-    [#"connect" #t]
-    [#"shutdown" #t]
-    [#"listen" #t]
-    [#"accept" #t]
-    [#"setsockopt" #t]
-    [#"ioctl" #t]
-    [#"mmap_anon" #t]
-    [#"get_frame_pointer" #t]
-    [#"read_memory" #t]
-    [#"mach_task_self" #t]
-    [#"mach_thread_self" #t]
-    [#"mach_reply_port" #t]
-    [#"mach_msg" #t]
-    [#"mach_port_mod_refs" #t]
-    [_ #f]))
+(define (build-path-void-prim [wasi-idx : Int]) : (RuntimeSymLayout Int -> WasmObjectFunction)
+  ;; params: 0 = path (Bytes), 1 = _clos; locals: 2 = ptr (i32), 3 = len (i32), 4 = dirfd (i32)
+  (lambda ([layout : RuntimeSymLayout] [type-idx : Int]) : WasmObjectFunction
+    (encode-object-function
+      type-idx
+      (varargs list (i32) (i32) (i32))
+      (append
+        (path-resolve-insts layout 2 3 4)
+        (append
+          (varargs list
+            (local-get-inst 4)
+            (local-get-inst 2)
+            (local-get-inst 3)
+            (reloc-call-inst wasi-idx wasi-idx))
+          (append
+            (trap-if-nonzero-insts)
+            (varargs list (const-i64-inst 0))))))))
+
+;; Unified manifest of all 58 primitive functions implemented by the Wasm runtime.
+(define (wasm-runtime-prim-entries) : (List PrimEntry)
+  (varargs list
+    (prim-entry #"u8" 1 (build-mask-prim #xFF))
+    (prim-entry #"s8" 1 (build-sext-prim 56))
+    (prim-entry #"u16" 1 (build-mask-prim #xFFFF))
+    (prim-entry #"s16" 1 (build-sext-prim 48))
+    (prim-entry #"u32" 1
+      (build-u-clamp-prim
+        (varargs list (local-get-inst 0) (const-i64-inst #xFFFFFFFF) (and-i64-inst))))
+    (prim-entry #"s32" 1 (build-sext-prim 32))
+    (prim-entry #"u64" 1 (build-u-clamp-prim (varargs list (local-get-inst 0))))
+    (prim-entry #"s8_s64" 1 (build-identity-cast-prim))
+    (prim-entry #"u8_s64" 1 (build-identity-cast-prim))
+    (prim-entry #"s16_s64" 1 (build-identity-cast-prim))
+    (prim-entry #"u16_s64" 1 (build-identity-cast-prim))
+    (prim-entry #"s32_s64" 1 (build-identity-cast-prim))
+    (prim-entry #"u32_s64" 1 (build-identity-cast-prim))
+    (prim-entry #"u64_s64" 1 (build-u-clamp-prim (varargs list (local-get-inst 0))))
+    (prim-entry #"double_le_byte0" 1 (build-byte-extract-prim 0))
+    (prim-entry #"double_le_byte1" 1 (build-byte-extract-prim 8))
+    (prim-entry #"quad_le_byte0" 1 (build-byte-extract-prim 0))
+    (prim-entry #"quad_le_byte1" 1 (build-byte-extract-prim 8))
+    (prim-entry #"quad_le_byte2" 1 (build-byte-extract-prim 16))
+    (prim-entry #"quad_le_byte3" 1 (build-byte-extract-prim 24))
+    (prim-entry #"make_bytes" 1 build-make-bytes-prim)
+    (prim-entry #"write_bytes" 4 (build-fd-io-prim (wasi-fd-write-idx) #t))
+    (prim-entry #"read_bytes" 4 (build-fd-io-prim (wasi-fd-read-idx) #t))
+    (prim-entry #"try_read_bytes" 4 (build-fd-io-prim (wasi-fd-read-idx) #f))
+    (prim-entry #"void" 0 (build-const-prim 0))
+    (prim-entry #"panic" 1 build-panic-prim)
+    (prim-entry #"get_variant_name" 1
+      (build-variant-desc-field-prim (yaspl-descriptor-name-offset)))
+    (prim-entry #"get_variant_star_field_count" 1
+      (build-variant-desc-field-prim (yaspl-descriptor-star-count-offset)))
+    (prim-entry #"get_variant_i64_field_count" 1
+      (build-variant-desc-field-prim (yaspl-descriptor-i64-count-offset)))
+    (prim-entry #"current_system_abi_int" 0 (build-const-prim (wasm-abi-system-abi-int)))
+    (prim-entry #"and" 2
+      (build-simple-prim (varargs list (local-get-inst 0) (local-get-inst 1) (and-i64-inst))))
+    (prim-entry #"or" 2
+      (build-simple-prim (varargs list (local-get-inst 0) (local-get-inst 1) (or-i64-inst))))
+    (prim-entry #"not" 1
+      (build-simple-prim (varargs list (local-get-inst 0) (const-i64-inst 1) (xor-i64-inst))))
+    (prim-entry #"open_input_file" 1
+      (build-path-open-prim (wasi-oflag-none) (wasi-right-fd-read)))
+    (prim-entry #"open_output_file" 1
+      (build-path-open-prim
+        (bitwise-ior (wasi-oflag-creat) (wasi-oflag-excl))
+        (wasi-right-fd-write)))
+    (prim-entry #"close_port" 1 build-close-port-prim)
+    (prim-entry #"delete_file" 1 (build-path-void-prim (wasi-path-unlink-file-idx)))
+    (prim-entry #"make_directory" 1 (build-path-void-prim (wasi-path-create-directory-idx)))
+    (prim-entry #"set_file_or_directory_permissions" 2 (build-unreachable-prim))
+    (prim-entry #"socket" 3 (build-unreachable-prim))
+    (prim-entry #"bind" 3 (build-unreachable-prim))
+    (prim-entry #"sendto" 6 (build-unreachable-prim))
+    (prim-entry #"socket_send_bytes" 4 (build-unreachable-prim))
+    (prim-entry #"recvfrom" 6 (build-unreachable-prim))
+    (prim-entry #"connect" 3 (build-unreachable-prim))
+    (prim-entry #"shutdown" 2 (build-unreachable-prim))
+    (prim-entry #"listen" 2 (build-unreachable-prim))
+    (prim-entry #"accept" 3 (build-unreachable-prim))
+    (prim-entry #"setsockopt" 5 (build-unreachable-prim))
+    (prim-entry #"ioctl" 3 (build-unreachable-prim))
+    (prim-entry #"mmap_anon" 0 (build-unreachable-prim))
+    (prim-entry #"get_frame_pointer" 0 (build-unreachable-prim))
+    (prim-entry #"read_memory" 3 (build-unreachable-prim))
+    (prim-entry #"mach_task_self" 0 (build-unreachable-prim))
+    (prim-entry #"mach_thread_self" 0 (build-unreachable-prim))
+    (prim-entry #"mach_reply_port" 0 (build-unreachable-prim))
+    (prim-entry #"mach_msg" 7 (build-unreachable-prim))
+    (prim-entry #"mach_port_mod_refs" 4 (build-unreachable-prim))))
+
+;; Standalone relocatable runtime `.o` assembly
+
+(define (prim-closure-top-level-name [local : Bytes]) : TopLevelName
+  (top-level-name (prim-mod) (bytes-append (varargs list local #"_closure"))))
+
+(define (build-wasi-import-syms
+          [specs : (List WasiImportSpec)]
+          [idx : Int]) : (List WasmSymbol)
+  (case specs
+    [(empty) (empty)]
+    [(cons (wasi-import-spec name _) rest)
+     (cons
+       (wasm-func-symbol (wasm-sym-undefined) idx name)
+       (build-wasi-import-syms rest (+ idx 1)))]))
+
+(define (build-prim-func-syms
+          [entries : (List PrimEntry)]
+          [idx : Int]) : (List WasmSymbol)
+  (case entries
+    [(empty) (empty)]
+    [(cons (prim-entry name _ _) rest)
+     (cons
+       (wasm-func-symbol
+         (wasm-sym-binding-global)
+         idx
+         (mangle-top-level-name (prim-name name)))
+       (build-prim-func-syms rest (+ idx 1)))]))
+
+(define (build-prim-closure-segments
+          [entries : (List PrimEntry)]
+          [func-idx : Int]
+          [triv-closure-desc-sym : Int]) : (List WasmObjectDataSegment)
+  (case entries
+    [(empty) (empty)]
+    [(cons (prim-entry name _ _) rest)
+     (match-define mangled-clos (mangle-top-level-name (prim-closure-top-level-name name)))
+     (cons
+       (wasm-object-data-segment
+         (bytes-append (varargs list #".rodata." mangled-clos))
+         3
+         0
+         (make-bytes 16)
+         (varargs list
+           (wasm-relocation (r-wasm-memory-addr-i64) 0 triv-closure-desc-sym 0)
+           (wasm-relocation (r-wasm-table-index-i64) 8 func-idx 0)))
+       (build-prim-closure-segments rest (+ func-idx 1) triv-closure-desc-sym))]))
+
+(define (build-prim-closure-syms
+          [entries : (List PrimEntry)]
+          [seg-idx : Int]) : (List WasmSymbol)
+  (case entries
+    [(empty) (empty)]
+    [(cons (prim-entry name _ _) rest)
+     (match-define mangled-clos (mangle-top-level-name (prim-closure-top-level-name name)))
+     (cons
+       (wasm-data-symbol
+         (wasm-sym-binding-global)
+         mangled-clos
+         (just (wasm-data-symbol-def seg-idx 0 16)))
+       (build-prim-closure-syms rest (+ seg-idx 1)))]))
+
+(define (max-prim-arity [entries : (List PrimEntry)] [acc : Int]) : Int
+  (case entries
+    [(empty) acc]
+    [(cons (prim-entry _ arity _) rest)
+     (max-prim-arity rest (if (> arity acc) arity acc))]))
+
+(define (compile-wasm-runtime->wasm-object) : WasmObject
+  (match-define entries (wasm-runtime-prim-entries))
+  (match-define max-arity (max-prim-arity entries 1))
+
+  (match-define wasi-specs (wasm-runtime-wasi-import-specs))
+  (match-define wasi-mod (wasm-wasi-module-name))
+  (match-define imports : (List Import)
+    (append
+      (wasm-env-memory-and-table-imports)
+      (map
+        (lambda ([s : WasiImportSpec]) : Import
+          (match-define (wasi-import-spec name tidx) s)
+          (import wasi-mod name (function-import tidx)))
+        wasi-specs)))
+
+  (match-define next-sym (+ (first-prim-func-idx) (length entries)))
+  (match-define heap-ptr-sym next-sym)
+  (match-define cwd-preopen-fd-sym (+ next-sym 1))
+  (match-define root-preopen-fd-sym (+ next-sym 2))
+  (match-define bytes-desc-sym (+ next-sym 3))
+  (match-define triv-closure-desc-sym (+ next-sym 4))
+  (match-define layout
+    (runtime-sym-layout
+      heap-ptr-sym
+      cwd-preopen-fd-sym
+      root-preopen-fd-sym
+      bytes-desc-sym))
+
+  (match-define funcs : (List WasmObjectFunction)
+    (append
+      (varargs list
+        (build-alloc-function layout)
+        (build-bytes-eq-function)
+        (build-cstr-len-function)
+        (build-init-preopens-function layout))
+      (map
+        (lambda ([e : PrimEntry]) : WasmObjectFunction
+          (match-define (prim-entry _ arity builder) e)
+          (builder layout (type-idx-for-yaspl-arity arity)))
+        entries)))
+
+  (match-define globals : (List Global)
+    (varargs list
+      (global (global-type #t (i64)) (varargs list (const-i64-inst 0)))
+      (global (global-type #t (i32)) (varargs list (const-i32-inst (wasi-preopen-uninitialized))))
+      (global (global-type #t (i32)) (varargs list (const-i32-inst (wasi-preopen-uninitialized))))))
+
+  (match-define segs
+    (build-prim-closure-segments entries (first-prim-func-idx) triv-closure-desc-sym))
+
+  (match-define syms : (List WasmSymbol)
+    (append
+      (build-wasi-import-syms wasi-specs 0)
+      (append
+        (varargs list
+          (wasm-func-symbol
+            (wasm-sym-binding-global)
+            (rt-alloc-idx)
+            (wasm-runtime-alloc-symbol-name))
+          (wasm-func-symbol
+            (wasm-sym-binding-global)
+            (rt-bytes-eq-idx)
+            (wasm-runtime-bytes-eq-symbol-name))
+          (wasm-func-symbol
+            (wasm-sym-binding-global)
+            (rt-cstr-len-idx)
+            (wasm-runtime-cstr-len-symbol-name))
+          (wasm-func-symbol
+            (wasm-sym-binding-global)
+            (rt-init-preopens-idx)
+            (wasm-runtime-init-preopens-symbol-name)))
+        (append
+          (build-prim-func-syms entries (first-prim-func-idx))
+          (append
+            (varargs list
+              (wasm-global-symbol
+                (wasm-sym-binding-global)
+                (heap-ptr-global-idx)
+                (wasm-runtime-heap-ptr-symbol-name))
+              (wasm-global-symbol
+                (wasm-sym-binding-global)
+                (cwd-preopen-fd-global-idx)
+                (wasm-runtime-cwd-preopen-fd-symbol-name))
+              (wasm-global-symbol
+                (wasm-sym-binding-global)
+                (root-preopen-fd-global-idx)
+                (wasm-runtime-root-preopen-fd-symbol-name))
+              (wasm-data-symbol
+                (wasm-sym-undefined)
+                (mangle-top-level-name (bytes-variant-descriptor-name))
+                (nothing))
+              (wasm-data-symbol
+                (wasm-sym-undefined)
+                (mangle-top-level-name (trivial-closure-variant-descriptor-name))
+                (nothing)))
+            (build-prim-closure-syms entries 0))))))
+
+  (wasm-object
+    (build-types-for-max-arity max-arity)
+    imports
+    funcs
+    globals
+    segs
+    syms
+    (varargs list (wasm-target-feature (feature-used) #"tail-call"))))
