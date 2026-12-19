@@ -1,4 +1,4 @@
-load("//libraries:yaspl.bzl", "yaspl_provider")
+load("//libraries:yaspl.bzl", "extract_module_name", "yaspl_provider")
 
 def _lib_impl(ctx):
   if (len(ctx.files.srcs) != 1):
@@ -15,9 +15,9 @@ def _lib_impl(ctx):
 
   args = ctx.actions.args()
   args.add(toolchain.platform)
-  args.add(output_object.path)
-  args.add(output_signature.path)
-  args.add(src_file.path)
+  args.add(output_object)
+  args.add(output_signature)
+  args.add(src_file)
   args.add_all(ctx.files.signatures)
   args.add_all(dep_signatures)
 
@@ -25,29 +25,27 @@ def _lib_impl(ctx):
   ctx.actions.run(
     inputs = ctx.files.srcs + ctx.files.signatures + dep_signatures,
     outputs = [output_object, output_signature],
+    mnemonic = "CoreCompile",
     executable = ctx.executable._compiler,
     arguments = [args],
   )
 
-  ctx.actions.run_shell(
-    inputs = ctx.files.srcs,
-    outputs = [output_module_name],
-    command = 'echo "$(head -n 1 %s | sed -e "s/#:module //")" > %s'
-       % (src_file.path, output_module_name.path),
-  )
+  extract_module_name(ctx, src_file, output_module_name)
 
 
   return [
     DefaultInfo(
-      files = depset([output_object, output_signature])
+      files = depset([output_object])
     ),
     yaspl_provider(
+      source_file = src_file,
+      module_name_file = output_module_name,
       signature = output_signature,
+      input_signatures = ctx.files.signatures + dep_signatures,
       transitive_objects = depset(
         direct = [output_object],
         transitive = [dep[yaspl_provider].transitive_objects for dep in ctx.attr.deps],
       ),
-      module_name_file = output_module_name
     )
   ]
 

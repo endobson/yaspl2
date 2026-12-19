@@ -41,6 +41,40 @@ exec "$NODE_BIN" --disable-warning=ExperimentalWarning "$SCRIPT"{extra_args} "$@
     ),
   )
 
+def collect_data_runfiles(ctx, data, files = []):
+  runfiles = ctx.runfiles(
+    files = files,
+    transitive_files = depset(transitive = [d[DefaultInfo].files for d in data]),
+  )
+  return runfiles.merge_all([d[DefaultInfo].default_runfiles for d in data])
+
+def extract_module_name(ctx, src_file, output_module_name):
+  ctx.actions.run_shell(
+    inputs = [src_file],
+    outputs = [output_module_name],
+    mnemonic = "ExtractModuleName",
+    command = 'set -euo pipefail; grep -m 1 "^#:module " "$1" | sed -e "s/^#:module //" > "$2"',
+    arguments = [src_file.path, output_module_name.path],
+  )
+
+def package_wasm_binary(ctx, toolchain, linked_output, data=[]):
+  write_node_launcher(ctx, toolchain.node, toolchain.wasm_runner, [linked_output])
+  runfiles = collect_data_runfiles(
+    ctx,
+    data,
+    files = [linked_output, toolchain.wasm_runner] + toolchain.node_files,
+  )
+  return [
+    DefaultInfo(
+      executable = ctx.outputs.executable,
+      files = depset([ctx.outputs.executable]),
+      runfiles = runfiles,
+    ),
+    OutputGroupInfo(
+      wasm = depset([linked_output]),
+    ),
+  ]
+
 def _lib_impl(ctx):
   if (len(ctx.files.srcs) != 1):
     fail("Only one source is supported", "srcs")
@@ -68,12 +102,7 @@ def _lib_impl(ctx):
     arguments = [args],
   )
 
-  ctx.actions.run_shell(
-    inputs = ctx.files.srcs,
-    outputs = [output_module_name],
-    command = 'set -euo pipefail; grep -m 1 "^#:module " "$1" | sed -e "s/^#:module //" > "$2"',
-    arguments = [src_file.path, output_module_name.path],
-  )
+  extract_module_name(ctx, src_file, output_module_name)
 
   return [
     yaspl_provider(
@@ -163,26 +192,13 @@ def _bin_impl(ctx):
   )
 
   if is_wasm:
-    write_node_launcher(ctx, toolchain.node, toolchain.wasm_runner, [linked_output])
-
-    return [
-      DefaultInfo(
-        executable = ctx.outputs.executable,
-        files = depset([ctx.outputs.executable]),
-        runfiles = ctx.runfiles(
-          files = [linked_output, toolchain.wasm_runner] + toolchain.node_files,
-          transitive_files = depset(transitive = [d.files for d in ctx.attr.data]),
-        ),
-      ),
-      OutputGroupInfo(
-        wasm = depset([linked_output]),
-      ),
-    ]
+    return package_wasm_binary(ctx, toolchain, linked_output, ctx.attr.data)
 
   return [
     DefaultInfo(
+      executable = ctx.outputs.executable,
       files = depset([ctx.outputs.executable]),
-      runfiles = ctx.runfiles(transitive_files = depset(transitive = [d.files for d in ctx.attr.data]))
+      runfiles = collect_data_runfiles(ctx, ctx.attr.data),
     ),
   ]
 
@@ -383,7 +399,7 @@ def yaspl_test(name, srcs=[], deps=[], size="medium", tags=[], data=[], args=[],
     target_compatible_with = target_compatible_with,
   )
 
-def yaspl_binary(name, srcs=[], deps=[], target_compatible_with=[]):
+def yaspl_binary(name, srcs=[], deps=[], data=[], target_compatible_with=[]):
   # TODO claim lib suffix here
   yaspl_library(
     name = name + "_mainlib",
@@ -395,6 +411,7 @@ def yaspl_binary(name, srcs=[], deps=[], target_compatible_with=[]):
   yaspl_prim_binary(
     name = name,
     deps = [name + "_mainlib"],
+    data = data,
     target_compatible_with = target_compatible_with,
   )
 
@@ -402,12 +419,11 @@ def _node_test_impl(ctx):
   node_info = ctx.toolchains["@rules_nodejs//nodejs:toolchain_type"].nodeinfo
   write_node_launcher(ctx, node_info.node, ctx.file.script)
 
-  runfiles = ctx.runfiles(
+  runfiles = collect_data_runfiles(
+    ctx,
+    ctx.attr.data,
     files = [ctx.file.script] + list(node_info.tool_files),
-    transitive_files = depset(transitive = [d.files for d in ctx.attr.data]),
   )
-  for d in ctx.attr.data:
-    runfiles = runfiles.merge(d[DefaultInfo].default_runfiles)
 
   return [DefaultInfo(executable = ctx.outputs.executable, runfiles = runfiles)]
 
