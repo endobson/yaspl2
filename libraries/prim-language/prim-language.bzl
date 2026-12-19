@@ -1,61 +1,65 @@
-load("//libraries:yaspl.bzl", "write_node_launcher")
+load("//libraries:yaspl.bzl", "collect_data_runfiles", "package_wasm_binary")
 
 def _sh_quote(s):
   return "'" + s.replace("'", "'\"'\"'") + "'"
 
+_bootstrap_linker = attr.label(
+  default=Label("//prebuilt:linker"),
+  executable=True,
+  allow_files=True,
+  cfg="exec",
+)
+
 def _bin_impl(ctx):
   if (len(ctx.files.srcs) != 1):
     fail("Must have exactly one source file.", "srcs")
+  src_file = ctx.files.srcs[0]
 
   output_object = ctx.actions.declare_file("%s.o" % ctx.attr.name)
 
   toolchain = ctx.toolchains["//libraries/prim-language:prim_language_toolchain"]
 
+  compile_args = ctx.actions.args()
+  compile_args.add(toolchain.platform)
+  compile_args.add(src_file)
+  compile_args.add(output_object)
+
   ctx.actions.run(
     inputs = ctx.files.srcs,
     outputs = [output_object],
+    mnemonic = "PrimCompile",
     executable = ctx.executable._compiler,
-    arguments = [
-      toolchain.platform,
-      ctx.files.srcs[0].path,
-      output_object.path,
-    ]
+    arguments = [compile_args],
   )
 
   is_wasm = toolchain.backend == "wasm"
   linked_output = ctx.actions.declare_file("%s.wasm" % ctx.attr.name) if is_wasm else ctx.outputs.executable
 
+  input_objects = depset(
+    direct = [output_object],
+    transitive = [d[DefaultInfo].files for d in ctx.attr.deps],
+  )
+  link_args = ctx.actions.args()
+  link_args.add(toolchain.platform)
+  link_args.add(linked_output)
+  link_args.add_all(input_objects)
+
   ctx.actions.run(
-    inputs = [output_object],
+    inputs = input_objects,
     outputs = [linked_output],
-    executable = ctx.executable._linker,
-    arguments = [
-      toolchain.platform,
-      linked_output.path,
-      output_object.path,
-    ]
+    mnemonic = "PrimLink",
+    executable = toolchain.linker,
+    arguments = [link_args],
   )
 
   if is_wasm:
-    write_node_launcher(ctx, toolchain.node, toolchain.wasm_runner, [linked_output])
-
-    return [
-      DefaultInfo(
-        executable = ctx.outputs.executable,
-        files = depset([ctx.outputs.executable]),
-        runfiles = ctx.runfiles(
-          files = [linked_output, toolchain.wasm_runner] + toolchain.node_files,
-        ),
-      ),
-      OutputGroupInfo(
-        wasm = depset([linked_output]),
-      ),
-    ]
+    return package_wasm_binary(ctx, toolchain, linked_output, ctx.attr.data)
 
   return [
     DefaultInfo(
       executable = ctx.outputs.executable,
       files = depset([ctx.outputs.executable]),
+      runfiles = collect_data_runfiles(ctx, ctx.attr.data),
     ),
   ]
 
@@ -69,13 +73,14 @@ prim_binary = rule(
       mandatory=True,
       allow_empty=False,
     ),
+    "deps": attr.label_list(
+      allow_files=[".o"],
+    ),
+    "data": attr.label_list(
+      allow_files=True,
+    ),
     "_compiler": attr.label(
       default=Label("//libraries/prim-language:prim-language-compiler"),
-      executable=True,
-      cfg="exec",
-    ),
-    "_linker": attr.label(
-      default=Label("//libraries:linker"),
       executable=True,
       cfg="exec",
     ),
@@ -85,20 +90,23 @@ prim_binary = rule(
 def _lib_impl(ctx):
   if (len(ctx.files.srcs) != 1):
     fail("Must have exactly one source file.", "srcs")
+  src_file = ctx.files.srcs[0]
 
   output_object = ctx.actions.declare_file("%s.o" % ctx.attr.name)
 
   toolchain = ctx.toolchains["//libraries/prim-language:prim_language_toolchain"]
 
+  args = ctx.actions.args()
+  args.add(toolchain.platform)
+  args.add(src_file)
+  args.add(output_object)
+
   ctx.actions.run(
     inputs = ctx.files.srcs,
     outputs = [output_object],
+    mnemonic = "PrimCompile",
     executable = ctx.executable._compiler,
-    arguments = [
-      toolchain.platform,
-      ctx.files.srcs[0].path,
-      output_object.path,
-    ]
+    arguments = [args],
   )
 
   return [
@@ -114,7 +122,7 @@ prim_library = rule(
     "srcs": attr.label_list(
       allow_files=[".prim"],
       mandatory=True,
-      allow_empty=True
+      allow_empty=False,
     ),
     "_compiler": attr.label(
       default=Label("//prebuilt:prim_language_library_compiler"),
@@ -151,8 +159,12 @@ def _binary_test_impl(ctx):
       "fi\n" +
       'if ! cmp -s "$TMP_OUT" "$EXP_OUT"\n' +
       "then\n" +
-      '  printf \'Expected output: "%s"\\n\' "$EXPECTED_OUTPUT"\n' +
-      '  printf \'Got output: "%s"\\n\' "$(cat "$TMP_OUT")"\n' +
+      '  printf \'Expected output (%s bytes): "\' "$(wc -c < "$EXP_OUT" | tr -d \' \')"\n' +
+      '  cat "$EXP_OUT"\n' +
+      '  printf \'"\\n\'\n' +
+      '  printf \'Got output (%s bytes): "\' "$(wc -c < "$TMP_OUT" | tr -d \' \')"\n' +
+      '  cat "$TMP_OUT"\n' +
+      '  printf \'"\\n\'\n' +
       "  PASSED=1\n" +
       "fi\n" +
       "exit $PASSED\n",
@@ -185,6 +197,7 @@ def _prim_language_toolchain_impl(ctx):
     platform_common.ToolchainInfo(
       backend = "x86_64",
       platform = ctx.attr.platform,
+      linker = ctx.attr.linker[DefaultInfo].files_to_run,
     ),
   ]
 
@@ -192,6 +205,7 @@ prim_language_toolchain = rule(
   implementation = _prim_language_toolchain_impl,
   attrs = {
     'platform': attr.string(),
+    'linker': _bootstrap_linker,
   }
 )
 
@@ -201,6 +215,7 @@ def _prim_language_wasm_toolchain_impl(ctx):
     platform_common.ToolchainInfo(
       backend = "wasm",
       platform = "wasm",
+      linker = ctx.attr.linker[DefaultInfo].files_to_run,
       wasm_runner = ctx.file.wasm_runner,
       node = node_info.node,
       node_files = list(node_info.tool_files),
@@ -211,6 +226,7 @@ prim_language_wasm_toolchain = rule(
   implementation = _prim_language_wasm_toolchain_impl,
   toolchains = ["@rules_nodejs//nodejs:toolchain_type"],
   attrs = {
+    "linker": _bootstrap_linker,
     "wasm_runner": attr.label(
       default = Label("//libraries/yaspl:wasi-runner.mjs"),
       allow_single_file = True,
