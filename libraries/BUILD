@@ -64,7 +64,7 @@ yaspl_bootstrap_binary(
     deps = [
         ":io",
         ":linker_lib",
-        ":machine-code-writer",
+        ":system-abi",
         "//libraries/data:bytes",
         "//libraries/data:list",
         "//libraries/data:maybe",
@@ -422,6 +422,9 @@ yaspl_bootstrap_library(
 yaspl_bootstrap_library(
     name = "system-abi",
     srcs = ["system-abi.yaspl"],
+    deps = [
+        "//libraries/data:maybe",
+    ],
 )
 
 yaspl_test(
@@ -452,7 +455,6 @@ yaspl_bootstrap_library(
         ":module-signature-serialization",
         ":panic",
         ":system-abi",
-        "//libraries/data:maybe",
         "//libraries/formats:elf-writer",
         "//libraries/formats:mach-o-writer",
         "//libraries/formats:pe-writer",

@@ -15,7 +15,7 @@
   (tuples)
 }
 (export
-  (#:types PrimFunctionSpec RuntimeRelocEnv WasmStartTarget)
+  (#:types PrimFunctionSpec RuntimeRelocEnv)
   (#:values prim-function-spec
             prim-function-spec-arity
             prim-function-spec-name
@@ -33,9 +33,7 @@
             wasm-runtime-init-preopens-symbol-name
             wasm-runtime-object-functions
             wasm-runtime-prim-specs
-            wasm-runtime-root-preopen-fd-symbol-name
-            wasm-start-by-closure
-            wasm-start-by-func))
+            wasm-runtime-root-preopen-fd-symbol-name))
 
 ;; WASI preview1 runtime and relocatable codegen layout definitions for the Intermediate-to-Wasm backend.
 ;;
@@ -55,7 +53,7 @@
 ;;     `__heap_base` symbol; plus mutable i32 globals `__yaspl_cwd_preopen_fd` and
 ;;     `__yaspl_root_preopen_fd` (initialized to -2, lazily populated by `__yaspl_init_preopens`)
 ;;   - Linker-visible runtime helpers `__yaspl_alloc`, `__yaspl_bytes_eq`, `__yaspl_cstr_len`,
-;;     and `__yaspl_init_preopens`, plus `_start` dispatching to `main` via `WasmStartTarget`
+;;     and `__yaspl_init_preopens`, plus `_start` dispatching to `main_closure`
 ;;
 ;; Linear memory layout:
 ;;   [0..3]    : scratch-argc-addr          (4 bytes, used by _start args_sizes_get)
@@ -86,12 +84,6 @@
   (define-type PrimFunctionSpec
     (prim-function-spec [name : TopLevelName] [arity : Int]))
 
-  ;; Entrypoint dispatch mode for `_start`: either via a closure constant address
-  ;; (`main_closure` for linked binaries) or via a direct call to `main`.
-  (define-type WasmStartTarget
-    (wasm-start-by-closure [main-closure-sym-idx : Int])
-    (wasm-start-by-func [main-func-sym-idx : Int] [main-func-idx : Int]))
-
   ;; Relocation symbol indices and object-local indices required to emit relocatable Wasm runtime
   ;; object functions (`alloc`, `bytes_eq`, `cstr_len`, `init_preopens`, `_start`, and prims).
   (define-type RuntimeRelocEnv
@@ -120,7 +112,7 @@
       [bytes-desc-sym-idx : Int]
       [make-bytes-sym-idx : Int]
       [make-bytes-func-idx : Int]
-      [start-target : WasmStartTarget])))
+      [main-closure-sym-idx : Int])))
 
 ;; Linear memory scratch offsets
 (define (scratch-argc-addr) : Int 0)
@@ -567,92 +559,79 @@
 (define (build-start-function [env : RuntimeRelocEnv]) : WasmObjectFunction
   ;; locals: 0 = argc (i64), 1 = argv_buf_size (i64), 2 = argv_ptr (i32),
   ;;         3 = args_bytes (i64), 4 = main_clos (i64)
-  (match-define call-main-insts : (List Instruction)
-    (case (runtime-reloc-env-start-target env)
-      [(wasm-start-by-closure clos-sym-idx)
-       (varargs list
-         (local-get-inst 3)
-         (const-i64-inst 0)
-         (const-i64-inst 1)
-         (const-i64-inst 2)
-         (reloc-const-i64-memory-addr-inst clos-sym-idx 0)
-         (local-tee-inst 4)
-         (local-get-inst 4)
-         (wrap-i64-i32-inst)
-         (load-i64-inst 3 8)
-         (wrap-i64-i32-inst)
-         (reloc-call-indirect-inst (type-idx-for-yaspl-arity 4) 0))]
-      [(wasm-start-by-func main-func-sym-idx main-func-idx)
-       (varargs list
-         (local-get-inst 3)
-         (const-i64-inst 0)
-         (const-i64-inst 1)
-         (const-i64-inst 2)
-         (const-i64-inst 0)
-         (reloc-call-inst main-func-sym-idx main-func-idx))]))
   (object-function
     (type-idx-void-void)
     (varargs list (i64) (i64) (i32) (i64) (i64))
-    (append
-      (varargs list
-        ;; Initialize __yaspl_heap_ptr to linker-computed __heap_base
-        (reloc-const-i64-memory-addr-inst (runtime-reloc-env-heap-base-sym-idx env) 0)
-        (reloc-global-set-inst (runtime-reloc-env-heap-ptr-sym-idx env) (heap-ptr-global-idx))
+    (varargs list
+      ;; Initialize __yaspl_heap_ptr to linker-computed __heap_base
+      (reloc-const-i64-memory-addr-inst (runtime-reloc-env-heap-base-sym-idx env) 0)
+      (reloc-global-set-inst (runtime-reloc-env-heap-ptr-sym-idx env) (heap-ptr-global-idx))
 
-        ;; if args_sizes_get(0, 4) != 0 trap
-        (const-i32-inst (scratch-argc-addr))
-        (const-i32-inst (scratch-argv-buf-size-addr))
-        (reloc-call-inst
-          (runtime-reloc-env-wasi-args-sizes-get-sym-idx env)
-          (wasi-args-sizes-get-idx))
-        (const-i32-inst 0)
-        (ne-i32-inst)
-        (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
+      ;; if args_sizes_get(0, 4) != 0 trap
+      (const-i32-inst (scratch-argc-addr))
+      (const-i32-inst (scratch-argv-buf-size-addr))
+      (reloc-call-inst
+        (runtime-reloc-env-wasi-args-sizes-get-sym-idx env)
+        (wasi-args-sizes-get-idx))
+      (const-i32-inst 0)
+      (ne-i32-inst)
+      (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
 
-        ;; argc = i64.extend_i32_u(load_i32(0))
-        (const-i32-inst (scratch-argc-addr))
-        (load-i32-inst 2 0)
-        (extend-i32-u-i64-inst)
-        (local-set-inst 0)
+      ;; argc = i64.extend_i32_u(load_i32(0))
+      (const-i32-inst (scratch-argc-addr))
+      (load-i32-inst 2 0)
+      (extend-i32-u-i64-inst)
+      (local-set-inst 0)
 
-        ;; argv_buf_size = i64.extend_i32_u(load_i32(4))
-        (const-i32-inst (scratch-argv-buf-size-addr))
-        (load-i32-inst 2 0)
-        (extend-i32-u-i64-inst)
-        (local-set-inst 1)
+      ;; argv_buf_size = i64.extend_i32_u(load_i32(4))
+      (const-i32-inst (scratch-argv-buf-size-addr))
+      (load-i32-inst 2 0)
+      (extend-i32-u-i64-inst)
+      (local-set-inst 1)
 
-        ;; argv_ptr = i32.wrap_i64(alloc(argc * 4))
-        (local-get-inst 0)
-        (const-i64-inst 4)
-        (mul-i64-inst)
-        (reloc-call-inst (runtime-reloc-env-alloc-sym-idx env) (runtime-reloc-env-alloc-func-idx env))
-        (wrap-i64-i32-inst)
-        (local-set-inst 2)
+      ;; argv_ptr = i32.wrap_i64(alloc(argc * 4))
+      (local-get-inst 0)
+      (const-i64-inst 4)
+      (mul-i64-inst)
+      (reloc-call-inst (runtime-reloc-env-alloc-sym-idx env) (runtime-reloc-env-alloc-func-idx env))
+      (wrap-i64-i32-inst)
+      (local-set-inst 2)
 
-        ;; args_bytes = make_bytes(argv_buf_size, 0)
-        (local-get-inst 1)
-        (const-i64-inst 0)
-        (reloc-call-inst
-          (runtime-reloc-env-make-bytes-sym-idx env)
-          (runtime-reloc-env-make-bytes-func-idx env))
-        (local-set-inst 3)
+      ;; args_bytes = make_bytes(argv_buf_size, 0)
+      (local-get-inst 1)
+      (const-i64-inst 0)
+      (reloc-call-inst
+        (runtime-reloc-env-make-bytes-sym-idx env)
+        (runtime-reloc-env-make-bytes-func-idx env))
+      (local-set-inst 3)
 
-        ;; if args_get(argv_ptr, i32.wrap_i64(args_bytes + 16)) != 0 trap
-        (local-get-inst 2)
-        (local-get-inst 3)
-        (const-i64-inst 16)
-        (add-i64-inst)
-        (wrap-i64-i32-inst)
-        (reloc-call-inst (runtime-reloc-env-wasi-args-get-sym-idx env) (wasi-args-get-idx))
-        (const-i32-inst 0)
-        (ne-i32-inst)
-        (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty)))
-      (append
-        call-main-insts
-        (varargs list
-          (wrap-i64-i32-inst)
-          (reloc-call-inst (runtime-reloc-env-wasi-proc-exit-sym-idx env) (wasi-proc-exit-idx))
-          (unreachable-inst))))))
+      ;; if args_get(argv_ptr, i32.wrap_i64(args_bytes + 16)) != 0 trap
+      (local-get-inst 2)
+      (local-get-inst 3)
+      (const-i64-inst 16)
+      (add-i64-inst)
+      (wrap-i64-i32-inst)
+      (reloc-call-inst (runtime-reloc-env-wasi-args-get-sym-idx env) (wasi-args-get-idx))
+      (const-i32-inst 0)
+      (ne-i32-inst)
+      (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
+
+      ;; Call main_closure(args_bytes, 0, 1, 2)
+      (local-get-inst 3)
+      (const-i64-inst 0)
+      (const-i64-inst 1)
+      (const-i64-inst 2)
+      (reloc-const-i64-memory-addr-inst (runtime-reloc-env-main-closure-sym-idx env) 0)
+      (local-tee-inst 4)
+      (local-get-inst 4)
+      (wrap-i64-i32-inst)
+      (load-i64-inst 3 8)
+      (wrap-i64-i32-inst)
+      (reloc-call-indirect-inst (type-idx-for-yaspl-arity 4) 0)
+
+      (wrap-i64-i32-inst)
+      (reloc-call-inst (runtime-reloc-env-wasi-proc-exit-sym-idx env) (wasi-proc-exit-idx))
+      (unreachable-inst))))
 
 (define (path-resolve-insts
           [env : RuntimeRelocEnv]

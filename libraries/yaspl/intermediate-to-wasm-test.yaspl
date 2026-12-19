@@ -54,15 +54,29 @@
 (define (empty-mod-exports) : Exports
   (exports (empty) (empty) (empty) (empty)))
 
+(define (has-main-func? [defs : (List FunctionDefinition)]) : Boolean
+  (case (findf
+          (lambda ([def : FunctionDefinition]) : Boolean
+            (case def
+              [(function-definition name _ _ _ _ _)
+               (top-level-name=? name (tname #"main"))]))
+          defs)
+    [(just _) #t]
+    [(nothing) #f]))
+
 (define (make-test-module
           [defs : (List FunctionDefinition)]
           [consts : (List ConstantDefinition)]) : Module
+  (match-define all-consts
+    (if (has-main-func? defs)
+        (cons (closure-constant (tname #"main_closure") (tname #"main")) consts)
+        consts))
   (module
     (test-mod)
     (empty-imports)
     (empty-mod-exports)
     defs
-    consts
+    all-consts
     (make-dict top-level-name-cmp)))
 
 ;; 1. Arithmetic, comparisons, booleans, if, begin, let, no-op-cast
@@ -769,6 +783,13 @@
     [(left err) (panic err)]
     [(right bs) bs]))
 
+(define (compile-test-module->wasm-bytes [mod : Module]) : Bytes
+  (match-define mod-obj (compile-module->wasm-object mod))
+  (match-define stub-obj (compile-main-stub->wasm-object (tname #"main_closure")))
+  (case (link-wasm-objects (varargs list mod-obj stub-obj))
+    [(left err) (panic err)]
+    [(right bs) bs]))
+
 (define (compile-multi-module-wasm-bytes) : Bytes
   (match-define main-clos
     (top-level-name (mod-name (varargs list #"mod_b")) #"main_closure"))
@@ -915,9 +936,7 @@
     (varargs list (bytes-constant c-msg #"boom"))))
 
 (define (check-non-fs-strips-fs-imports) : (Maybe FailedAssertion)
-  (match-define bs
-    (compile-intermediate-modules->wasm-bytes
-      (varargs list (non-fs-test-module)) (test-mod) #"main"))
+  (match-define bs (compile-test-module->wasm-bytes (non-fs-test-module)))
   (case (parse-wasm-sections bs)
     [(left err) (just (failure err))]
     [(right secs)
@@ -938,9 +957,7 @@
                 (lambda () (expect-equal/int (u8->s64 (bytes-ref global-payload 0)) 1)))))])])]))
 
 (define (check-fs-open-retains-only-needed-imports) : (Maybe FailedAssertion)
-  (match-define bs
-    (compile-intermediate-modules->wasm-bytes
-      (varargs list (fs-open-test-module)) (test-mod) #"main"))
+  (match-define bs (compile-test-module->wasm-bytes (fs-open-test-module)))
   (case (parse-wasm-sections bs)
     [(left err) (just (failure err))]
     [(right secs)
@@ -960,8 +977,7 @@
                 (lambda () (expect-equal/int (u8->s64 (bytes-ref global-payload 0)) 3)))))])])]))
 
 (define (check-dce) : (Maybe FailedAssertion)
-  (match-define bs
-    (compile-intermediate-modules->wasm-bytes (varargs list (dce-test-module)) (test-mod) #"main"))
+  (match-define bs (compile-test-module->wasm-bytes (dce-test-module)))
   (case (expect-equal/boolean (bytes-contains? bs #"WASM_DCE_KEEP_MARKER_123456") #t)
     [(just err) (just err)]
     [(nothing)
@@ -1081,27 +1097,6 @@
           (expect-undef-data-sym syms #"__heap_base")
           (expect-undef-data-sym syms #"ymod_U_b_main_U_closure"))))]))
 
-(define (check-multi-module-direct-func-link) : (Maybe FailedAssertion)
-  (match-define main-fn
-    (top-level-name (mod-name (varargs list #"mod_b")) #"main"))
-  (match-define obj-a-bytes (serialize-wasm-object/panic (compile-module->wasm-object (multi-mod-a))))
-  (match-define obj-b-bytes (serialize-wasm-object/panic (compile-module->wasm-object (multi-mod-b))))
-  (match-define stub-bytes
-    (serialize-wasm-object/panic (compile-main-stub->wasm-object/direct-func main-fn)))
-  (case (link-wasm-object-files (varargs list obj-a-bytes obj-b-bytes stub-bytes))
-    [(left err) (just (failure err))]
-    [(right bs)
-     (case (parse-wasm-sections bs)
-       [(left err) (just (failure err))]
-       [(right secs)
-        ((and-check
-           (varargs list
-             (lambda () (expect-equal/boolean (bytes-contains? bs #"hello-wasm") #t))
-             (lambda ()
-               (case (find-wasm-section secs 7)
-                 [(nothing) (just (failure #"Missing export section"))]
-                 [(just exp) (expect-equal/boolean (bytes-contains? exp #"_start") #t)])))))])]))
-
 (define (check-empty-module-object-and-link) : (Maybe FailedAssertion)
   (match-define empty-mod (make-test-module (empty) (empty)))
   (case (roundtrip-wasm-object (compile-module->wasm-object empty-mod))
@@ -1152,7 +1147,7 @@
      (match-define imps (wasm-object-imports obj))
      (match-define mod-bytes (serialize-wasm-object/panic obj))
      (match-define stub-bytes
-       (serialize-wasm-object/panic (compile-main-stub->wasm-object/direct-func (tname #"main"))))
+       (serialize-wasm-object/panic (compile-main-stub->wasm-object (tname #"main_closure"))))
      ((and-check
         (varargs list
           (lambda () (expect-equal/boolean (has-env-import? imps #"__yaspl_bytes_eq") #t))
@@ -1189,49 +1184,49 @@
 (define (compile-case-bytes [name : Bytes]) : (Maybe Bytes)
   (cond
     [(bytes=? name #"arith")
-     (just (compile-intermediate-modules->wasm-bytes (varargs list (arith-test-module)) (test-mod) #"main"))]
+     (just (compile-test-module->wasm-bytes (arith-test-module)))]
     [(bytes=? name #"join")
-     (just (compile-intermediate-modules->wasm-bytes (varargs list (join-test-module)) (test-mod) #"main"))]
+     (just (compile-test-module->wasm-bytes (join-test-module)))]
     [(bytes=? name #"bytes")
-     (just (compile-intermediate-modules->wasm-bytes (varargs list (bytes-test-module)) (test-mod) #"main"))]
+     (just (compile-test-module->wasm-bytes (bytes-test-module)))]
     [(bytes=? name #"adt")
-     (just (compile-intermediate-modules->wasm-bytes (varargs list (adt-test-module)) (test-mod) #"main"))]
+     (just (compile-test-module->wasm-bytes (adt-test-module)))]
     [(bytes=? name #"closures")
-     (just (compile-intermediate-modules->wasm-bytes (varargs list (closures-test-module)) (test-mod) #"main"))]
+     (just (compile-test-module->wasm-bytes (closures-test-module)))]
     [(bytes=? name #"tailrec")
-     (just (compile-intermediate-modules->wasm-bytes (varargs list (tailrec-test-module)) (test-mod) #"main"))]
+     (just (compile-test-module->wasm-bytes (tailrec-test-module)))]
     [(bytes=? name #"wasi_io")
-     (just (compile-intermediate-modules->wasm-bytes (varargs list (wasi-io-test-module)) (test-mod) #"main"))]
+     (just (compile-test-module->wasm-bytes (wasi-io-test-module)))]
     [(bytes=? name #"io_prims")
-     (just (compile-intermediate-modules->wasm-bytes (varargs list (io-prims-test-module)) (test-mod) #"main"))]
+     (just (compile-test-module->wasm-bytes (io-prims-test-module)))]
     [(bytes=? name #"call6")
-     (just (compile-intermediate-modules->wasm-bytes (varargs list (call6-closure-test-module)) (test-mod) #"main"))]
+     (just (compile-test-module->wasm-bytes (call6-closure-test-module)))]
     [(bytes=? name #"trap_neg_make_bytes")
-     (just (compile-intermediate-modules->wasm-bytes (varargs list (trap-neg-make-bytes-test-module)) (test-mod) #"main"))]
+     (just (compile-test-module->wasm-bytes (trap-neg-make-bytes-test-module)))]
     [(bytes=? name #"trap_4gib_make_bytes")
-     (just (compile-intermediate-modules->wasm-bytes (varargs list (trap-4gib-make-bytes-test-module)) (test-mod) #"main"))]
+     (just (compile-test-module->wasm-bytes (trap-4gib-make-bytes-test-module)))]
     [(bytes=? name #"trap_oob_write_bytes")
-     (just (compile-intermediate-modules->wasm-bytes (varargs list (trap-oob-write-bytes-test-module)) (test-mod) #"main"))]
+     (just (compile-test-module->wasm-bytes (trap-oob-write-bytes-test-module)))]
     [(bytes=? name #"trap_oob_bytes_ref")
-     (just (compile-intermediate-modules->wasm-bytes (varargs list (trap-oob-bytes-ref-test-module)) (test-mod) #"main"))]
+     (just (compile-test-module->wasm-bytes (trap-oob-bytes-ref-test-module)))]
     [(bytes=? name #"multi_module")
      (just (compile-multi-module-wasm-bytes))]
     [(bytes=? name #"abi")
-     (just (compile-intermediate-modules->wasm-bytes (varargs list (abi-test-module)) (test-mod) #"main"))]
+     (just (compile-test-module->wasm-bytes (abi-test-module)))]
     [(bytes=? name #"try_read_err")
-     (just (compile-intermediate-modules->wasm-bytes (varargs list (try-read-err-test-module)) (test-mod) #"main"))]
+     (just (compile-test-module->wasm-bytes (try-read-err-test-module)))]
     [(bytes=? name #"cli_io")
-     (just (compile-intermediate-modules->wasm-bytes (varargs list (cli-io-test-module)) (test-mod) #"main"))]
+     (just (compile-test-module->wasm-bytes (cli-io-test-module)))]
     [(bytes=? name #"dce")
-     (just (compile-intermediate-modules->wasm-bytes (varargs list (dce-test-module)) (test-mod) #"main"))]
+     (just (compile-test-module->wasm-bytes (dce-test-module)))]
     [(bytes=? name #"panic_nl")
-     (just (compile-intermediate-modules->wasm-bytes (varargs list (panic-nl-test-module)) (test-mod) #"main"))]
+     (just (compile-test-module->wasm-bytes (panic-nl-test-module)))]
     [(bytes=? name #"fs_open")
-     (just (compile-intermediate-modules->wasm-bytes (varargs list (fs-open-test-module)) (test-mod) #"main"))]
+     (just (compile-test-module->wasm-bytes (fs-open-test-module)))]
     [(bytes=? name #"open_root")
-     (just (compile-intermediate-modules->wasm-bytes (varargs list (fs-open-path-test-module #"/")) (test-mod) #"main"))]
+     (just (compile-test-module->wasm-bytes (fs-open-path-test-module #"/")))]
     [(bytes=? name #"open_root_multi")
-     (just (compile-intermediate-modules->wasm-bytes (varargs list (fs-open-path-test-module #"///")) (test-mod) #"main"))]
+     (just (compile-test-module->wasm-bytes (fs-open-path-test-module #"///")))]
     [else (nothing)]))
 
 (define (check-wasm-header [name : Bytes]) : (-> (Maybe FailedAssertion))
@@ -1281,7 +1276,6 @@
          (test-case #"multi_mod_a object roundtrip and symbols" check-multi-mod-a-object)
          (test-case #"multi_mod_b object roundtrip and imports" check-multi-mod-b-object)
          (test-case #"main_stub object exports _start and runtime syms" check-main-stub-object)
-         (test-case #"multi_module direct func stub linking" check-multi-module-direct-func-link)
          (test-case #"empty module object roundtrip and linking" check-empty-module-object-and-link)
          (test-case #"bytes_case imports __yaspl_bytes_eq without alloc" check-bytes-case-imports-bytes-eq)
          (test-case #"linked multi_module contains expected sections" check-multi-module-sections)

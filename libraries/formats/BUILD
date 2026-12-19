@@ -195,6 +195,7 @@ yaspl_bootstrap_library(
 
 yaspl_test(
     name = "web-assembly-object-test",
+    size = "small",
     srcs = ["web-assembly-object-test.yaspl"],
     deps = [
         ":web-assembly",
@@ -211,6 +212,7 @@ yaspl_test(
 
 yaspl_test(
     name = "web-assembly-test",
+    size = "small",
     srcs = ["web-assembly-test.yaspl"],
     deps = [
         ":web-assembly",
