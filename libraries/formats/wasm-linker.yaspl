@@ -1,0 +1,64 @@
+#:module (formats wasm-linker)
+#:import {
+  (data index-tree)
+  (either)
+  (formats wasm-linker-emit)
+  (formats wasm-linker-gc)
+  (formats wasm-linker-index)
+  (formats wasm-linker-types)
+  (formats web-assembly-object)
+  (list)
+  (prim)
+}
+(export
+  (#:values link-wasm-object-files link-wasm-objects))
+
+;; Static linker for relocatable WebAssembly `.o` object files (`Linking.md` v2).
+;;
+;; Links a list of relocatable `WasmObject` inputs (or serialized `.o` byte buffers)
+;; into an executable/instantiable Wasm binary module:
+;;   - Phase 1 (`(formats wasm-linker-index)`): indexes objects into `IndexTree`s and
+;;     validates imports, global initializers, segment bounds, `target_features`,
+;;     and environment memory/table limits.
+;;   - Phase 2 (`(formats wasm-linker-index)`): validates symbol flags, builds the
+;;     global symbol table, rejects weak/common/exported-data/reserved `__heap_base`
+;;     definitions, and collects exported / `WASM_SYM_NO_STRIP` roots.
+;;   - Phase 3 (`(formats wasm-linker-gc)`): runs relocation-driven reachability GC
+;;     and type deduplication while memoizing resolved symbols.
+;;   - Phase 4 & 5 (`(formats wasm-linker-emit)`): assigns final indices, packs live
+;;     segments by descending alignment (omitting pure `.bss` / zero segments and
+;;     splitting large gaps), omits empty Table sections, patches relocations in place,
+;;     and emits the linked `.wasm` binary.
+(types)
+
+;; Deserializes a list of `.o` byte buffers and statically links them into a Wasm module.
+(define (link-wasm-object-files [file-bytes : (List Bytes)]) : (Either Bytes Bytes)
+  (case (map/failure deserialize-wasm-object file-bytes)
+    [(left err) (left err)]
+    [(right objs) (link-wasm-objects objs)]))
+
+;; Statically links a list of deserialized `WasmObject`s into a Wasm binary module.
+(define (link-wasm-objects [objs : (List WasmObject)]) : (Either Bytes Bytes)
+  (case (index-all-objects objs 0)
+    [(left err) (left err)]
+    [(right indexed-objs)
+     (case (validate-and-merge-features objs (index-tree-size indexed-objs))
+       [(left err) (left err)]
+       [(right merged-features)
+        (case (collect-env-limits indexed-objs)
+          [(left err) (left err)]
+          [(right env-lim)
+           (case (collect-all-symbols indexed-objs)
+             [(left err) (left err)]
+             [(right syms)
+              (case (run-linker-gc indexed-objs syms)
+                [(left err) (left err)]
+                [(right gc)
+                 (case (compute-linked-layout indexed-objs env-lim syms gc)
+                   [(left err) (left err)]
+                   [(right layout)
+                    (emit-linked-wasm
+                      indexed-objs
+                      (collected-symbols-defs syms)
+                      merged-features
+                      layout)])])])])])]))

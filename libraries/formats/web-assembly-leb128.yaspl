@@ -1,0 +1,475 @@
+#:module (formats web-assembly-leb128)
+#:import {
+  (bytes)
+  (data lifted-primitives)
+  (either)
+  (join-list)
+  (list)
+  (maybe)
+  (numbers)
+  (prim)
+  (tuples)
+}
+(export
+  (#:values wasm-magic-header
+            normalize-i64
+            unsigned-leb128-length signed-leb128-length
+            unsigned-leb128-bytes signed-leb128-bytes
+            unsigned-leb128 signed-leb128
+            unsigned-leb128/5 signed-leb128/5
+            unsigned-leb128/10 signed-leb128/10
+            bytes-set!/uleb128-5 bytes-set!/sleb128-5
+            bytes-set!/uleb128-10 bytes-set!/sleb128-10
+            bytes-set!/i32-le bytes/i32-le
+            read-unsigned-leb128 read-signed-leb128
+            read-u32-leb128 read-s32-leb128
+            encode-name encode-vector size-prefixed
+            read-byte-u8 read-name read-vec read-exact-vec))
+
+;; Binary wire primitives for WebAssembly modules and relocatable objects:
+;; magic header, variable-length and padded fixed-width LEB128 encoders/decoders,
+;; in-place patchers, length-prefixed vector/name framing, and bounded readers.
+(types)
+
+;; Canonical 8-byte WebAssembly binary magic number and version 1 header.
+(define (wasm-magic-header) : Bytes
+  #"\x00asm\x01\x00\x00\x00")
+
+;; Normalize an integer into signed 64-bit two's-complement range `[-2^63, 2^63 - 1]`
+;; so unsigned 64-bit literals `>= 2^63` encode valid 64-bit SLEB128 under both
+;; Racket's arbitrary-precision bootstrap `Int` and native/Wasm 64-bit `Int`.
+(define (normalize-i64 [v : Int]) : Int
+  (match-define max-s64 #x7FFFFFFFFFFFFFFF)
+  (match-define low63 (bitwise-and v max-s64))
+  (match-define sign-bit (bitwise-and (logical-shift-right v 63) 1))
+  (if (= sign-bit 0)
+      low63
+      (- (- low63 max-s64) 1)))
+
+(define (signed-leb128-step-neg [v : Int]) : Int
+  (bitwise-ior (logical-shift-right v 7)
+               (logical-shift-left (- 0 1) 57)))
+
+;; Exact encoded byte length of `unsigned-leb128` for a non-negative Int.
+(define (unsigned-leb128-length [v : Int]) : Int
+  (unsigned-leb128-length* v 1))
+
+(define (unsigned-leb128-length* [v : Int] [acc : Int]) : Int
+  (if (< v #x80)
+      acc
+      (unsigned-leb128-length* (quotient v #x80) (+ acc 1))))
+
+;; Exact encoded byte length of `signed-leb128` for a signed 64-bit Int.
+(define (signed-leb128-length [v : Int]) : Int
+  (signed-leb128-length* (normalize-i64 v) 1))
+
+(define (signed-leb128-length* [v : Int] [acc : Int]) : Int
+  (cond
+    [(and (<= 0 v) (< v #x40)) acc]
+    [(and (<= (- 0 #x40) v) (< v 0)) acc]
+    [(< v 0)
+     (signed-leb128-length* (signed-leb128-step-neg v) (+ acc 1))]
+    [else
+     (signed-leb128-length* (quotient v #x80) (+ acc 1))]))
+
+(define (write-unsigned-leb128! [buf : Bytes] [idx : Int] [v : Int]) : Void
+  (if (< v #x80)
+      (bytes-set! buf idx (u8 v))
+      (begin
+        (bytes-set! buf idx (u8 (+ #x80 (remainder v #x80))))
+        (write-unsigned-leb128! buf (+ idx 1) (quotient v #x80)))))
+
+;; Encode a non-negative Int as minimal unsigned LEB128 into a single `Bytes` buffer.
+(define (unsigned-leb128-bytes [v : Int]) : Bytes
+  (if (< v #x80)
+      (bytes/1 (u8 v))
+      (let ([buf (make-bytes (unsigned-leb128-length v))])
+        (begin
+          (write-unsigned-leb128! buf 0 v)
+          buf))))
+
+(define (write-signed-leb128! [buf : Bytes] [idx : Int] [v : Int]) : Void
+  (cond
+    [(and (<= 0 v) (< v #x40))
+     (bytes-set! buf idx (u8 v))]
+    [(and (<= (- 0 #x40) v) (< v 0))
+     (bytes-set! buf idx (u8 (+ #x80 v)))]
+    [(< v 0)
+     (let ([low7 (bitwise-and v #x7F)])
+       (begin
+         (bytes-set! buf idx (u8 (+ #x80 low7)))
+         (write-signed-leb128! buf (+ idx 1) (signed-leb128-step-neg v))))]
+    [else
+     (begin
+       (bytes-set! buf idx (u8 (+ #x80 (remainder v #x80))))
+       (write-signed-leb128! buf (+ idx 1) (quotient v #x80)))]))
+
+;; Encode a signed 64-bit Int as minimal signed LEB128 into a single `Bytes` buffer.
+(define (signed-leb128-bytes [v : Int]) : Bytes
+  (let ([nv (normalize-i64 v)])
+    (cond
+      [(and (<= 0 nv) (< nv #x40))
+       (bytes/1 (u8 nv))]
+      [(and (<= (- 0 #x40) nv) (< nv 0))
+       (bytes/1 (u8 (+ #x80 nv)))]
+      [else
+       (let ([buf (make-bytes (signed-leb128-length* nv 1))])
+         (begin
+           (write-signed-leb128! buf 0 nv)
+           buf))])))
+
+;; Encode a non-negative Int as unsigned LEB128.
+(define (unsigned-leb128 [v : Int]) : (JoinList Bytes)
+  (single-jl (unsigned-leb128-bytes v)))
+
+;; Encode a signed 64-bit Int as signed LEB128.
+(define (signed-leb128 [v : Int]) : (JoinList Bytes)
+  (single-jl (signed-leb128-bytes v)))
+
+;; Patch a u32 in `[0, #xFFFFFFFF]` as a 5-byte padded unsigned LEB128 at `offset`.
+;; Returns #f without writing if `v` is out of range.
+(define (bytes-set!/uleb128-5 [buf : Bytes] [offset : Int] [v : Int]) : Boolean
+  (if (or (< v 0) (> v #xFFFFFFFF))
+      #f
+      (begin
+        (bytes-set! buf offset       (u8 (bitwise-ior #x80 (bitwise-and v #x7F))))
+        (bytes-set! buf (+ offset 1) (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 7) #x7F))))
+        (bytes-set! buf (+ offset 2) (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 14) #x7F))))
+        (bytes-set! buf (+ offset 3) (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 21) #x7F))))
+        (bytes-set! buf (+ offset 4) (u8 (bitwise-and (logical-shift-right v 28) #x0F)))
+        #t)))
+
+;; Encode a u32 in `[0, #xFFFFFFFF]` as a padded 5-byte unsigned LEB128.
+(define (unsigned-leb128/5 [v : Int]) : (Maybe Bytes)
+  (let ([buf (make-bytes 5)])
+    (if (bytes-set!/uleb128-5 buf 0 v)
+        (just buf)
+        (nothing))))
+
+;; Patch an s32 in `[-#x80000000, #x7FFFFFFF]` as a 5-byte padded signed LEB128 at `offset`.
+;; Returns #f without writing if `v` is out of range.
+(define (bytes-set!/sleb128-5 [buf : Bytes] [offset : Int] [v : Int]) : Boolean
+  (if (or (< v (- 0 #x80000000)) (> v #x7FFFFFFF))
+      #f
+      (let ([b4-raw (bitwise-and (logical-shift-right v 28) #x0F)])
+        (let ([b4 (if (< v 0) (bitwise-ior #x70 b4-raw) b4-raw)])
+          (begin
+            (bytes-set! buf offset       (u8 (bitwise-ior #x80 (bitwise-and v #x7F))))
+            (bytes-set! buf (+ offset 1) (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 7) #x7F))))
+            (bytes-set! buf (+ offset 2) (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 14) #x7F))))
+            (bytes-set! buf (+ offset 3) (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 21) #x7F))))
+            (bytes-set! buf (+ offset 4) (u8 b4))
+            #t)))))
+
+;; Encode an s32 in `[-#x80000000, #x7FFFFFFF]` as a padded 5-byte signed LEB128.
+(define (signed-leb128/5 [v : Int]) : (Maybe Bytes)
+  (let ([buf (make-bytes 5)])
+    (if (bytes-set!/sleb128-5 buf 0 v)
+        (just buf)
+        (nothing))))
+
+;; Patch a non-negative Int in `[0, #x7FFFFFFFFFFFFFFF]` as a 10-byte padded unsigned LEB128.
+;; Returns #f without writing if `v` is out of range.
+(define (bytes-set!/uleb128-10 [buf : Bytes] [offset : Int] [v : Int]) : Boolean
+  (if (or (< v 0) (> v #x7FFFFFFFFFFFFFFF))
+      #f
+      (begin
+        (bytes-set! buf offset       (u8 (bitwise-ior #x80 (bitwise-and v #x7F))))
+        (bytes-set! buf (+ offset 1) (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 7) #x7F))))
+        (bytes-set! buf (+ offset 2) (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 14) #x7F))))
+        (bytes-set! buf (+ offset 3) (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 21) #x7F))))
+        (bytes-set! buf (+ offset 4) (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 28) #x7F))))
+        (bytes-set! buf (+ offset 5) (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 35) #x7F))))
+        (bytes-set! buf (+ offset 6) (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 42) #x7F))))
+        (bytes-set! buf (+ offset 7) (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 49) #x7F))))
+        (bytes-set! buf (+ offset 8) (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right v 56) #x7F))))
+        (bytes-set! buf (+ offset 9) (u8 0))
+        #t)))
+
+;; Encode a non-negative Int in `[0, #x7FFFFFFFFFFFFFFF]` as a padded 10-byte unsigned LEB128.
+(define (unsigned-leb128/10 [v : Int]) : (Maybe Bytes)
+  (let ([buf (make-bytes 10)])
+    (if (bytes-set!/uleb128-10 buf 0 v)
+        (just buf)
+        (nothing))))
+
+;; Patch any 64-bit signed/unsigned Int (normalized modulo 2^64) as a 10-byte padded signed LEB128.
+(define (bytes-set!/sleb128-10 [buf : Bytes] [offset : Int] [v : Int]) : Void
+  (match-define nv (normalize-i64 v))
+  (begin
+    (bytes-set! buf offset       (u8 (bitwise-ior #x80 (bitwise-and nv #x7F))))
+    (bytes-set! buf (+ offset 1) (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right nv 7) #x7F))))
+    (bytes-set! buf (+ offset 2) (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right nv 14) #x7F))))
+    (bytes-set! buf (+ offset 3) (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right nv 21) #x7F))))
+    (bytes-set! buf (+ offset 4) (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right nv 28) #x7F))))
+    (bytes-set! buf (+ offset 5) (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right nv 35) #x7F))))
+    (bytes-set! buf (+ offset 6) (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right nv 42) #x7F))))
+    (bytes-set! buf (+ offset 7) (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right nv 49) #x7F))))
+    (bytes-set! buf (+ offset 8) (u8 (bitwise-ior #x80 (bitwise-and (logical-shift-right nv 56) #x7F))))
+    (bytes-set! buf (+ offset 9) (u8 (if (< nv 0) #x7F #x00)))))
+
+;; Encode any 64-bit signed Int as a padded 10-byte signed LEB128.
+(define (signed-leb128/10 [v : Int]) : Bytes
+  (let ([buf (make-bytes 10)])
+    (begin
+      (bytes-set!/sleb128-10 buf 0 v)
+      buf)))
+
+;; Patch an Int in `[-#x80000000, #xFFFFFFFF]` as 4 little-endian bytes at `offset`.
+;; Returns #f without writing if `v` is out of range.
+(define (bytes-set!/i32-le [buf : Bytes] [offset : Int] [v : Int]) : Boolean
+  (if (or (< v (- 0 #x80000000)) (> v #xFFFFFFFF))
+      #f
+      (begin
+        (bytes-set! buf offset       (u8 (bitwise-and v #xFF)))
+        (bytes-set! buf (+ offset 1) (u8 (bitwise-and (logical-shift-right v 8) #xFF)))
+        (bytes-set! buf (+ offset 2) (u8 (bitwise-and (logical-shift-right v 16) #xFF)))
+        (bytes-set! buf (+ offset 3) (u8 (bitwise-and (logical-shift-right v 24) #xFF)))
+        #t)))
+
+;; Encode an Int in `[-#x80000000, #xFFFFFFFF]` as 4 little-endian bytes.
+(define (bytes/i32-le [v : Int]) : (Maybe Bytes)
+  (let ([buf (make-bytes 4)])
+    (if (bytes-set!/i32-le buf 0 v)
+        (just buf)
+        (nothing))))
+
+;; Decode an unsigned LEB128 integer in `[0, #x7FFFFFFFFFFFFFFF]` starting at `pos`,
+;; without reading at or past `(min limit (bytes-length buf))`.
+;; Returns `(tuple2 value next-pos)`.
+(define (read-unsigned-leb128 [buf : Bytes] [pos : Int] [limit : Int])
+  : (Either Bytes (Tuple2 LiftedInt LiftedInt))
+  (read-unsigned-leb128* buf pos (min limit (bytes-length buf)) 0 0 0))
+
+(define (read-unsigned-leb128*
+          [buf : Bytes]
+          [pos : Int]
+          [limit : Int]
+          [shift : Int]
+          [count : Int]
+          [acc : Int])
+  : (Either Bytes (Tuple2 LiftedInt LiftedInt))
+  (if (or (< pos 0) (>= pos limit))
+      (left #"Unexpected EOF reading unsigned LEB128")
+      (let ([b (u8->s64 (bytes-ref buf pos))])
+        (cond
+          [(and (= count 9) (not (= b 0)))
+           (left #"Unsigned LEB128 overflow")]
+          [(< b #x80)
+           (right
+             (tuple2
+               (lifted-int (bitwise-ior acc (logical-shift-left b shift)))
+               (lifted-int (+ pos 1))))]
+          [else
+           (let ([low7 (bitwise-and b #x7F)])
+             (read-unsigned-leb128*
+               buf
+               (+ pos 1)
+               limit
+               (+ shift 7)
+               (+ count 1)
+               (bitwise-ior acc (logical-shift-left low7 shift))))]))))
+
+;; Decode a 64-bit signed LEB128 integer starting at `pos`, without reading at
+;; or past `(min limit (bytes-length buf))`.
+;; Returns `(tuple2 value next-pos)`.
+(define (read-signed-leb128 [buf : Bytes] [pos : Int] [limit : Int])
+  : (Either Bytes (Tuple2 LiftedInt LiftedInt))
+  (read-signed-leb128* buf pos (min limit (bytes-length buf)) 0 0 0))
+
+(define (read-signed-leb128*
+          [buf : Bytes]
+          [pos : Int]
+          [limit : Int]
+          [shift : Int]
+          [count : Int]
+          [acc : Int])
+  : (Either Bytes (Tuple2 LiftedInt LiftedInt))
+  (if (or (< pos 0) (>= pos limit))
+      (left #"Unexpected EOF reading signed LEB128")
+      (let ([b (u8->s64 (bytes-ref buf pos))])
+        (let ([low7 (bitwise-and b #x7F)])
+          (if (= count 9)
+              (cond
+                [(>= b #x80)
+                 (left #"Signed LEB128 overflow")]
+                [(= b 0)
+                 (right (tuple2 (lifted-int acc) (lifted-int (+ pos 1))))]
+                [(= b #x7F)
+                 (right
+                   (tuple2
+                     (lifted-int (bitwise-ior acc (logical-shift-left (- 0 1) 63)))
+                     (lifted-int (+ pos 1))))]
+                [else
+                 (left #"Signed LEB128 overflow")])
+              (let ([next-acc (bitwise-ior acc (logical-shift-left low7 shift))])
+                (if (< b #x80)
+                    (let ([next-shift (+ shift 7)])
+                      (let ([final-val
+                              (if (not (= (bitwise-and b #x40) 0))
+                                  (bitwise-ior next-acc (logical-shift-left (- 0 1) next-shift))
+                                  next-acc)])
+                        (right (tuple2 (lifted-int final-val) (lifted-int (+ pos 1))))))
+                    (read-signed-leb128*
+                      buf (+ pos 1) limit (+ shift 7) (+ count 1) next-acc))))))))
+
+;; Decode a 32-bit unsigned LEB128 integer starting at `pos`, without reading at
+;; or past `(min limit (bytes-length buf))`. Enforces the 5-byte Wasm binary
+;; spec limit and zero unused high bits on the 5th byte (`b <= #x0F`).
+;; Returns `(tuple2 value next-pos)`.
+(define (read-u32-leb128 [buf : Bytes] [pos : Int] [limit : Int])
+  : (Either Bytes (Tuple2 LiftedInt LiftedInt))
+  (read-u32-leb128* buf pos (min limit (bytes-length buf)) 0 0 0))
+
+(define (read-u32-leb128*
+          [buf : Bytes]
+          [pos : Int]
+          [limit : Int]
+          [shift : Int]
+          [count : Int]
+          [acc : Int])
+  : (Either Bytes (Tuple2 LiftedInt LiftedInt))
+  (if (or (< pos 0) (>= pos limit))
+      (left #"Unexpected EOF reading u32 LEB128")
+      (let ([b (u8->s64 (bytes-ref buf pos))])
+        (cond
+          [(= count 4)
+           (if (> b #x0F)
+               (left #"Unsigned LEB128 overflow for u32")
+               (right
+                 (tuple2
+                   (lifted-int (bitwise-ior acc (logical-shift-left b shift)))
+                   (lifted-int (+ pos 1)))))]
+          [(< b #x80)
+           (right
+             (tuple2
+               (lifted-int (bitwise-ior acc (logical-shift-left b shift)))
+               (lifted-int (+ pos 1))))]
+          [else
+           (let ([low7 (bitwise-and b #x7F)])
+             (read-u32-leb128*
+               buf
+               (+ pos 1)
+               limit
+               (+ shift 7)
+               (+ count 1)
+               (bitwise-ior acc (logical-shift-left low7 shift))))]))))
+
+;; Decode a 32-bit signed LEB128 integer starting at `pos`, without reading at
+;; or past `(min limit (bytes-length buf))`. Enforces the 5-byte Wasm binary
+;; spec limit and sign-extension of bit 31 in unused high bits on the 5th byte.
+;; Returns `(tuple2 value next-pos)`.
+(define (read-s32-leb128 [buf : Bytes] [pos : Int] [limit : Int])
+  : (Either Bytes (Tuple2 LiftedInt LiftedInt))
+  (read-s32-leb128* buf pos (min limit (bytes-length buf)) 0 0 0))
+
+(define (read-s32-leb128*
+          [buf : Bytes]
+          [pos : Int]
+          [limit : Int]
+          [shift : Int]
+          [count : Int]
+          [acc : Int])
+  : (Either Bytes (Tuple2 LiftedInt LiftedInt))
+  (if (or (< pos 0) (>= pos limit))
+      (left #"Unexpected EOF reading s32 LEB128")
+      (let ([b (u8->s64 (bytes-ref buf pos))])
+        (let ([low7 (bitwise-and b #x7F)])
+          (if (= count 4)
+              (cond
+                [(>= b #x80)
+                 (left #"Signed LEB128 overflow for s32")]
+                [(<= b #x07)
+                 (right
+                   (tuple2
+                     (lifted-int (bitwise-ior acc (logical-shift-left b 28)))
+                     (lifted-int (+ pos 1))))]
+                [(>= b #x78)
+                 (let ([val (bitwise-ior
+                              (bitwise-ior acc (logical-shift-left (bitwise-and b #x0F) 28))
+                              (logical-shift-left (- 0 1) 32))])
+                   (right (tuple2 (lifted-int val) (lifted-int (+ pos 1)))))]
+                [else
+                 (left #"Signed LEB128 overflow for s32")])
+              (let ([next-acc (bitwise-ior acc (logical-shift-left low7 shift))])
+                (if (< b #x80)
+                    (let ([next-shift (+ shift 7)])
+                      (let ([final-val
+                              (if (not (= (bitwise-and b #x40) 0))
+                                  (bitwise-ior next-acc (logical-shift-left (- 0 1) next-shift))
+                                  next-acc)])
+                        (right (tuple2 (lifted-int final-val) (lifted-int (+ pos 1))))))
+                    (read-s32-leb128*
+                      buf (+ pos 1) limit (+ shift 7) (+ count 1) next-acc))))))))
+
+;; Encode a length-prefixed UTF-8/byte name.
+(define (encode-name [name : Bytes]) : (JoinList Bytes)
+  (append-jl (unsigned-leb128 (bytes-length name)) (single-jl name)))
+
+;; Encode a count-prefixed WebAssembly vector.
+(define [A] (encode-vector [vec : (List A)] [f : (A -> (JoinList Bytes))]) : (JoinList Bytes)
+  (append-jl (unsigned-leb128 (length vec)) (concat-map-jl/list f vec)))
+
+;; Prepend a uleb128 byte length header before `v`.
+(define (size-prefixed [v : (JoinList Bytes)]) : (JoinList Bytes)
+  (append-jl (unsigned-leb128 (sum-jl bytes-length v)) v))
+
+;; Read one unsigned byte in `[0, 255]` from `buf` within `[0, limit)`.
+(define (read-byte-u8 [buf : Bytes] [pos : Int] [limit : Int])
+  : (Either Bytes (Tuple2 LiftedInt LiftedInt))
+  (let ([clamped (min limit (bytes-length buf))])
+    (if (or (< pos 0) (>= pos clamped))
+        (left #"Unexpected EOF reading byte")
+        (right (tuple2 (lifted-int (u8->s64 (bytes-ref buf pos))) (lifted-int (+ pos 1)))))))
+
+;; Read a uleb128-length-prefixed byte string from `buf` within `[0, limit)`.
+(define (read-name [buf : Bytes] [pos : Int] [limit : Int])
+  : (Either Bytes (Tuple2 Bytes LiftedInt))
+  (let ([clamped (min limit (bytes-length buf))])
+    (case (read-u32-leb128 buf pos clamped)
+      [(left err) (left err)]
+      [(right (tuple2 (lifted-int len) (lifted-int next)))
+       (if (> len (- clamped next))
+           (left #"Unexpected EOF reading name")
+           (right (tuple2 (subbytes buf next (+ next len)) (lifted-int (+ next len)))))])))
+
+;; Read a count-prefixed vector of elements using element parser `f`.
+(define [A] (read-vec
+              [f : (Bytes Int Int -> (Either Bytes (Tuple2 A LiftedInt)))]
+              [buf : Bytes]
+              [pos : Int]
+              [limit : Int]) : (Either Bytes (Tuple2 (List A) LiftedInt))
+  (let ([clamped (min limit (bytes-length buf))])
+    (case (read-u32-leb128 buf pos clamped)
+      [(left err) (left err)]
+      [(right (tuple2 (lifted-int count) (lifted-int next)))
+       (read-vec/loop f buf next clamped count (empty))])))
+
+(define [A] (read-vec/loop
+              [f : (Bytes Int Int -> (Either Bytes (Tuple2 A LiftedInt)))]
+              [buf : Bytes]
+              [pos : Int]
+              [limit : Int]
+              [rem : Int]
+              [rev-acc : (List A)]) : (Either Bytes (Tuple2 (List A) LiftedInt))
+  (if (= rem 0)
+      (right (tuple2 (reverse rev-acc) (lifted-int pos)))
+      (case (f buf pos limit)
+        [(left err) (left err)]
+        [(right (tuple2 elem (lifted-int next)))
+         (read-vec/loop f buf next limit (- rem 1) (cons elem rev-acc))])))
+
+;; Read a count-prefixed vector that must consume all bytes up to `limit`,
+;; returning `(left trailing-err)` if any trailing bytes remain.
+(define [A] (read-exact-vec
+              [f : (Bytes Int Int -> (Either Bytes (Tuple2 A LiftedInt)))]
+              [buf : Bytes]
+              [pos : Int]
+              [limit : Int]
+              [trailing-err : Bytes]) : (Either Bytes (List A))
+  (case (read-vec f buf pos limit)
+    [(left err) (left err)]
+    [(right (tuple2 items (lifted-int end-pos)))
+     (if (= end-pos limit)
+         (right items)
+         (left trailing-err))]))
