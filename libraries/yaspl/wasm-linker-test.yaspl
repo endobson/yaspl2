@@ -589,8 +589,8 @@
            (varargs list
              ;; Table honored min=2 -> min=2, max=2
              (lambda () (expect-equal/bytes table-sec #"\x01\x70\x01\x02\x02"))
-             ;; Memory honored min=3
-             (lambda () (expect-equal/bytes mem-sec #"\x01\x00\x03"))
+             ;; Memory honored min=3 and max=4
+             (lambda () (expect-equal/bytes mem-sec #"\x01\x01\x03\x04"))
              ;; Merged custom "target_features": sign-ext, simd128, tail-call in ascending order
              (lambda ()
                (expect-equal/bytes feat-sec
@@ -619,15 +619,21 @@
       (wasm-data-symbol (wasm-sym-binding-global) data-name (just (wasm-data-symbol-def 0 0 1))))
     (empty)))
 
-(define (make-global-init-obj [imports : (List Import)] [init : (List Instruction)]) : WasmObject
+(define (make-typed-global-init-obj
+          [imports : (List Import)]
+          [ty : ValueType]
+          [init : (List Instruction)]) : WasmObject
   (wasm-object
     (empty)
     imports
     (empty)
-    (varargs list (global (global-type #f (i32)) init))
+    (varargs list (global (global-type #f ty) init))
     (empty)
     (varargs list (wasm-global-symbol (wasm-sym-no-strip) (length imports) #"g0"))
     (empty)))
+
+(define (make-global-init-obj [imports : (List Import)] [init : (List Instruction)]) : WasmObject
+  (make-typed-global-init-obj imports (i32) init))
 
 (define (test-symbol-and-limit-errors) : (List TestCase)
   (match-define t0 (function-type (empty) (empty)))
@@ -1066,8 +1072,221 @@
       (test-case #"out-of-bounds data symbol slice"
         (expect-link-fails
           (link-wasm-objects (varargs list obj-oob-data-sym))
-          #"Data symbol offset/size exceeds segment length")))
+          #"Data symbol offset/size exceeds segment length"))
+      (test-case #"multi-instruction global init rejected"
+        (expect-link-fails
+          (link-wasm-objects
+            (varargs list (make-global-init-obj (empty) (varargs list (const-i32-inst 1) (const-i32-inst 2)))))
+          #"Global initializer expression must contain exactly one instruction"))
+      (test-case #"global init i32.const for i64 global rejected"
+        (expect-link-fails
+          (link-wasm-objects
+            (varargs list (make-typed-global-init-obj (empty) (i64) (varargs list (const-i32-inst 1)))))
+          #"i32.const initializer does not match global value type"))
+      (test-case #"global init i64.const for i32 global rejected"
+        (expect-link-fails
+          (link-wasm-objects
+            (varargs list (make-typed-global-init-obj (empty) (i32) (varargs list (const-i64-inst 1)))))
+          #"i64.const initializer does not match global value type"))
+      (test-case #"global init mismatched global.get type rejected"
+        (expect-link-fails
+          (link-wasm-objects
+            (varargs list
+              (make-typed-global-init-obj
+                (varargs list (import #"host" #"h64" (global-import (global-type #f (i64)))))
+                (i32)
+                (varargs list (global-get-inst 0)))))
+          #"Global initializer global.get type does not match global value type"))
+      (test-case #"user-defined data __heap_base rejected"
+        (expect-link-fails
+          (link-wasm-objects
+            (varargs list
+              (wasm-object
+                (empty)
+                (empty)
+                (empty)
+                (empty)
+                (varargs list (wasm-object-data-segment #".data" 0 0 #"x" (empty)))
+                (varargs list
+                  (wasm-data-symbol (wasm-sym-binding-global) #"__heap_base"
+                    (just (wasm-data-symbol-def 0 0 1))))
+                (empty))))
+          #"Cannot define reserved linker symbol: __heap_base"))
+      (test-case #"user-defined func __heap_base rejected"
+        (expect-link-fails
+          (link-wasm-objects
+            (varargs list
+              (wasm-object
+                (varargs list t0)
+                (empty)
+                (varargs list (make-fn 0 (empty) (varargs list (nop-inst))))
+                (empty)
+                (empty)
+                (varargs list (wasm-func-symbol (wasm-sym-binding-global) 0 #"__heap_base"))
+                (empty))))
+          #"Cannot define reserved linker symbol: __heap_base"))
+      (test-case #"exported data symbol rejected"
+        (expect-link-fails
+          (link-wasm-objects
+            (varargs list
+              (wasm-object
+                (empty)
+                (empty)
+                (empty)
+                (empty)
+                (varargs list (wasm-object-data-segment #".data" 0 0 #"x" (empty)))
+                (varargs list
+                  (wasm-data-symbol (wasm-sym-exported) #"exp_data"
+                    (just (wasm-data-symbol-def 0 0 1))))
+                (empty))))
+          #"Exported data symbols are not supported"))
+      (test-case #"non-zero data segment flags rejected"
+        (expect-link-fails
+          (link-wasm-objects
+            (varargs list
+              (wasm-object
+                (empty)
+                (empty)
+                (empty)
+                (empty)
+                (varargs list (wasm-object-data-segment #".data" 0 1 #"x" (empty)))
+                (varargs list
+                  (wasm-data-symbol (wasm-sym-no-strip) #"d0" (just (wasm-data-symbol-def 0 0 1))))
+                (empty))))
+          #"Unsupported non-zero data segment flags in object"))
+      (test-case #"unsupported high symbol flag bit #x100 rejected"
+        (expect-link-fails
+          (link-wasm-objects
+            (varargs list
+              (wasm-object
+                (varargs list t0)
+                (empty)
+                (varargs list (make-fn 0 (empty) (varargs list (nop-inst))))
+                (empty)
+                (empty)
+                (varargs list (wasm-func-symbol #x100 0 #"tls_fn"))
+                (empty))))
+          #"Unsupported symbol flag bits"))
+      (test-case #"unsupported high symbol flag bit #x200 rejected"
+        (expect-link-fails
+          (link-wasm-objects
+            (varargs list
+              (wasm-object
+                (varargs list t0)
+                (empty)
+                (varargs list (make-fn 0 (empty) (varargs list (nop-inst))))
+                (empty)
+                (empty)
+                (varargs list (wasm-func-symbol #x200 0 #"abs_fn"))
+                (empty))))
+          #"Unsupported symbol flag bits"))
+      (test-case #"unsupported symbol flag bit #x08 rejected"
+        (expect-link-fails
+          (link-wasm-objects
+            (varargs list
+              (wasm-object
+                (varargs list t0)
+                (empty)
+                (varargs list (make-fn 0 (empty) (varargs list (nop-inst))))
+                (empty)
+                (empty)
+                (varargs list (wasm-func-symbol #x08 0 #"bad_bit_fn"))
+                (empty))))
+          #"Unsupported symbol flag bits"))
+      (test-case #"cross-object memory min exceeds max rejected"
+        (expect-link-fails
+          (link-wasm-objects
+            (varargs list
+              (wasm-object
+                (empty)
+                (varargs list (import #"env" #"__linear_memory" (memory-import (limits-min 5))))
+                (empty) (empty) (empty) (empty) (empty))
+              (wasm-object
+                (empty)
+                (varargs list (import #"env" #"__linear_memory" (memory-import (limits-min-max 1 4))))
+                (empty) (empty) (empty) (empty) (empty))))
+          #"Linked memory initial pages exceed object memory max limit"))
+      (test-case #"user-defined global __heap_base rejected"
+        (expect-link-fails
+          (link-wasm-objects
+            (varargs list
+              (wasm-object
+                (empty)
+                (empty)
+                (empty)
+                (varargs list (global (global-type #f (i32)) (varargs list (const-i32-inst 0))))
+                (empty)
+                (varargs list (wasm-global-symbol (wasm-sym-binding-global) 0 #"__heap_base"))
+                (empty))))
+          #"Cannot define reserved linker symbol: __heap_base"))
+      (test-case #"local exported data symbol rejected"
+        (expect-link-fails
+          (link-wasm-objects
+            (varargs list
+              (wasm-object
+                (empty)
+                (empty)
+                (empty)
+                (empty)
+                (varargs list (wasm-object-data-segment #".data" 0 0 #"x" (empty)))
+                (varargs list
+                  (wasm-data-symbol (bitwise-ior (wasm-sym-binding-local) (wasm-sym-exported))
+                    #"loc_exp_data"
+                    (just (wasm-data-symbol-def 0 0 1))))
+                (empty))))
+          #"Exported data symbols are not supported")))
     (test-symbol-and-limit-errors)))
+
+(define (test-memory-limits-no-max) : (Maybe FailedAssertion)
+  (match-define t0 (function-type (empty) (empty)))
+  (match-define obj
+    (wasm-object
+      (varargs list t0)
+      (varargs list (import #"env" #"__linear_memory" (memory-import (limits-min 3))))
+      (varargs list (make-fn 0 (empty) (varargs list (nop-inst))))
+      (empty)
+      (empty)
+      (varargs list (wasm-func-symbol (wasm-sym-exported) 0 #"_start"))
+      (empty)))
+  (case (link-wasm-objects (varargs list obj))
+    [(left err) (just (failure err))]
+    [(right wasm-bytes)
+     (case (parse-wasm-sections wasm-bytes)
+       [(left err) (just (failure err))]
+       [(right secs)
+        (case (find-wasm-section secs 5)
+          [(nothing) (just (failure #"Missing Memory section"))]
+          [(just mem-sec) (expect-equal/bytes mem-sec #"\x01\x00\x03")])])]))
+
+(define (test-memory-limits-tighten-max) : (Maybe FailedAssertion)
+  (match-define t0 (function-type (empty) (empty)))
+  (match-define obj-a
+    (wasm-object
+      (varargs list t0)
+      (varargs list (import #"env" #"__linear_memory" (memory-import (limits-min-max 2 8))))
+      (varargs list (make-fn 0 (empty) (varargs list (nop-inst))))
+      (empty)
+      (empty)
+      (varargs list (wasm-func-symbol (wasm-sym-exported) 0 #"_start"))
+      (empty)))
+  (match-define obj-b
+    (wasm-object
+      (empty)
+      (varargs list (import #"env" #"__linear_memory" (memory-import (limits-min-max 3 4))))
+      (empty)
+      (empty)
+      (empty)
+      (empty)
+      (empty)))
+  (case (link-wasm-objects (varargs list obj-a obj-b))
+    [(left err) (just (failure err))]
+    [(right wasm-bytes)
+     (case (parse-wasm-sections wasm-bytes)
+       [(left err) (just (failure err))]
+       [(right secs)
+        (case (find-wasm-section secs 5)
+          [(nothing) (just (failure #"Missing Memory section"))]
+          [(just mem-sec) (expect-equal/bytes mem-sec #"\x01\x01\x03\x04")])])]))
 
 (define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
   (yunit/main stderr
@@ -1086,5 +1305,9 @@
         (test-case #"host import not hijacked by same-named global symbol"
           test-host-import-not-hijacked)
         (test-case #"target_features merge and env limits"
-          test-target-features-and-env-limits))
+          test-target-features-and-env-limits)
+        (test-case #"memory limits without max omit max bound"
+          test-memory-limits-no-max)
+        (test-case #"memory limits tighten to minimum declared max"
+          test-memory-limits-tighten-max))
       (test-linker-errors))))
