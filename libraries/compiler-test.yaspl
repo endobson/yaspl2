@@ -1,0 +1,115 @@
+#:module (compiler-test)
+#:import {
+  (bytes)
+  (compiler)
+  (data source-location)
+  (dict)
+  (either)
+  (list)
+  (maybe)
+  (module-name)
+  (module-signature)
+  (prim)
+  (sexp-parser)
+  (top-level-name)
+  (yaspl conversions source-language-parser)
+  (yaspl frontend errors)
+  (yaspl languages source-language)
+  (yunit)
+}
+(export
+  (#:values main))
+(types)
+
+(define (parse-test-module [src : Bytes]) : (Either Bytes Module)
+  (case (parse-sexps (sourced-bytes (unnamed-source) src))
+    [(left (sexp-error msg _)) (left msg)]
+    [(right sexps)
+     (case (parse-module sexps)
+       [(left (source-parse-error msg _)) (left msg)]
+       [(right mod) (right mod)])]))
+
+(define (make-empty-sig [name : ModName]) : ModuleSignature
+  (module-signature
+    name
+    (ann (Dict Bytes ValueSignature) (make-dict bytes-cmp))
+    (ann (Dict Bytes PatternSignature) (make-dict bytes-cmp))
+    (ann (Dict Bytes TypeSignature) (make-dict bytes-cmp))
+    (ann (Dict Bytes StaticSignature) (make-dict bytes-cmp))
+    (ann (Dict TopLevelName TopLevelSignature) (make-dict top-level-name-cmp))))
+
+(define (empty-module-src [name : Bytes]) : Bytes
+  (bytes-append
+    (varargs list
+      #"#:module (" name #") #:import { (prim) } (export) (types)")))
+
+(define (test-single-module-dup-sig) : (Maybe FailedAssertion)
+  (case (parse-test-module (empty-module-src #"mod-a"))
+    [(left err) (just (failure err))]
+    [(right mod)
+     (match-define dup-sig (make-empty-sig (mod-name (varargs list #"dup-dep"))))
+     (case (compile-single-module->intermediate mod (varargs list dup-sig dup-sig))
+       [(right _) (just (failure #"Expected duplicate signature error"))]
+       [(left err)
+        (expect-equal/bytes
+          (module-compilation-error->bytes err)
+          #"Duplicate signature for module: (dup-dep)")])]))
+
+(define (test-single-module-dup-prim-sig) : (Maybe FailedAssertion)
+  (case (parse-test-module (empty-module-src #"mod-a"))
+    [(left err) (just (failure err))]
+    [(right mod)
+     (match-define prim-sig (make-empty-sig (mod-name (varargs list #"prim"))))
+     (case (compile-single-module mod (varargs list prim-sig))
+       [(right _) (just (failure #"Expected duplicate prim signature error"))]
+       [(left err)
+        (expect-equal/bytes
+          (module-compilation-error->bytes err)
+          #"Duplicate signature for module: (prim)")])]))
+
+(define (test-compile-modules-dup-mod) : (Maybe FailedAssertion)
+  (case (parse-test-module (empty-module-src #"dup-mod"))
+    [(left err) (just (failure err))]
+    [(right mod)
+     (case (compile-modules (varargs list mod mod))
+       [(right _) (just (failure #"Expected duplicate module error"))]
+       [(left err)
+        (expect-equal/bytes
+          (module-compilation-error->bytes err)
+          #"Errors validating module: (dup-mod)\n\n<unknown>:1:10: Module \"(dup-mod)\" already exists.")])]))
+
+(define (test-compile-modules-dup-prim) : (Maybe FailedAssertion)
+  (case (parse-test-module (empty-module-src #"prim"))
+    [(left err) (just (failure err))]
+    [(right mod)
+     (case (compile-modules (varargs list mod))
+       [(right _) (just (failure #"Expected duplicate prim module error"))]
+       [(left err)
+        (expect-equal/bytes
+          (module-compilation-error->bytes err)
+          #"Errors validating module: (prim)\n\n<unknown>:1:10: Module \"(prim)\" already exists.")])]))
+
+(define (test-compile-modules-distinct) : (Maybe FailedAssertion)
+  (case (parse-test-module (empty-module-src #"mod-a"))
+    [(left err) (just (failure err))]
+    [(right mod-a)
+     (case (parse-test-module (empty-module-src #"mod-b"))
+       [(left err) (just (failure err))]
+       [(right mod-b)
+        (case (compile-modules (varargs list mod-a mod-b))
+          [(left err) (just (failure (module-compilation-error->bytes err)))]
+          [(right _) (nothing)])])]))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (yunit/main stderr
+    (varargs list
+      (test-case #"compile-single-module->intermediate rejects duplicate dep sig"
+                 test-single-module-dup-sig)
+      (test-case #"compile-single-module rejects duplicate prim sig"
+                 test-single-module-dup-prim-sig)
+      (test-case #"compile-modules rejects duplicate module name"
+                 test-compile-modules-dup-mod)
+      (test-case #"compile-modules rejects module named prim"
+                 test-compile-modules-dup-prim)
+      (test-case #"compile-modules accepts distinct valid modules"
+                 test-compile-modules-distinct))))

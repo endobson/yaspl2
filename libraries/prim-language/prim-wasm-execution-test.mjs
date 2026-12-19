@@ -298,6 +298,15 @@ const WRITE_EDGE_AND_ERRNO_SRC = `
     (if (>= (syscall write 1 b_oob 4) 0) (then (return 9)) (else))
     (if (>= (syscall write 1 b_straddle 4) 0) (then (return 10)) (else))
     (if (>= (syscall write 1 b_oob 0) 0) (then (return 11)) (else))
+    (if (!= (syscall write #x100000001 bb 3) (- 0 8)) (then (return 12)) (else))
+    (if (!= (syscall write 1 bb (- 0 1)) (- 0 28)) (then (return 13)) (else))
+    (if (!= (syscall write 1 bb #x100000001) (- 0 28)) (then (return 14)) (else))
+    (def b_wrap (cast (refine-pointer (array int8)) (cast int64->pointer #x100000000)))
+    (if (!= (syscall write 1 b_wrap 3) (- 0 28)) (then (return 15)) (else))
+    (if (!= (syscall write (- 0 1) bb 3) (- 0 8)) (then (return 16)) (else))
+    (if (!= (syscall write #x100000000 bb 3) (- 0 8)) (then (return 17)) (else))
+    (if (!= (syscall write 1 bb #x100000000) (- 0 28)) (then (return 18)) (else))
+    (if (!= (syscall write 1 b_wrap 0) (- 0 28)) (then (return 19)) (else))
     (return 0)))
 `;
 
@@ -473,6 +482,25 @@ try {
   for (const [name, src, expectedSubstr] of CLI_TRAP_CASES) {
     const { bytes } = compileAndLinkPrim(name, src);
     await runTrapBytesCase(name, bytes, expectedSubstr);
+  }
+
+  // Unsupported ABI rejection (fail-fast without panicking)
+  const dummySrc = path.join(tmpDir, 'dummy_yasplos.prim');
+  const dummyOut = path.join(tmpDir, 'dummy_yasplos.o');
+  fs.writeFileSync(dummySrc, '(module dummy (types) (define (main [argc : int64]) : int64 (return argc)))', 'utf8');
+  for (const [label, exe] of [
+    ['prim-language-compiler', compiler],
+    ['prim-language-library-compiler', libCompiler],
+  ]) {
+    const res = spawnSync(exe, ['yasplos', dummySrc, dummyOut], { encoding: 'utf8' });
+    assert.equal(res.error, undefined, `Failed to spawn ${label}: ${res.error}`);
+    assert.equal(res.signal, null, `${label} killed by signal: ${res.signal}`);
+    assert.equal(res.status, 1, `[${label}] expected exit 1 for yasplos, got ${res.status}`);
+    assert.ok(
+      res.stderr.includes('yasplos-abi is not supported'),
+      `[${label}] unexpected stderr for yasplos: ${JSON.stringify(res.stderr)}`,
+    );
+    console.log(`PASS [${label} rejects yasplos]: exit=${res.status}`);
   }
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
