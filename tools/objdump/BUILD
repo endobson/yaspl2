@@ -9,7 +9,6 @@ yaspl_binary(
     srcs = ["objdump.yaspl"],
     deps = [
         "//libraries:io",
-        "//libraries:machine-code-writer",
         "//libraries:system-abi",
         "//libraries/data:bytes",
         "//libraries/data:either",

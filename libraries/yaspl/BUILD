@@ -120,51 +120,6 @@ yaspl_bootstrap_library(
     ],
 )
 
-yaspl_library(
-    name = "intermediate-object-serialization",
-    srcs = ["intermediate-object-serialization.yaspl"],
-    deps = [
-        ":math-operations",
-        ":var",
-        "//libraries:intermediate-expression",
-        "//libraries:intermediate-language",
-        "//libraries:module-name",
-        "//libraries:prim-types",
-        "//libraries:top-level-name",
-        "//libraries:variant-info",
-        "//libraries/data:bytes",
-        "//libraries/data:either",
-        "//libraries/data:join-list",
-        "//libraries/data:lifted-primitives",
-        "//libraries/data:list",
-        "//libraries/data:maybe",
-        "//libraries/data:tuples",
-    ],
-)
-
-yaspl_test(
-    name = "intermediate-object-serialization-test",
-    size = "small",
-    srcs = ["intermediate-object-serialization-test.yaspl"],
-    deps = [
-        ":intermediate-object-serialization",
-        ":math-operations",
-        ":var",
-        "//libraries:intermediate-expression",
-        "//libraries:intermediate-language",
-        "//libraries:module-name",
-        "//libraries:prim-types",
-        "//libraries:top-level-name",
-        "//libraries:variant-info",
-        "//libraries:yunit",
-        "//libraries/data:bytes",
-        "//libraries/data:either",
-        "//libraries/data:lifted-primitives",
-        "//libraries/data:list",
-        "//libraries/data:maybe",
-    ],
-)
-
 yaspl_bootstrap_library(
     name = "intermediate-to-wasm",
     srcs = ["intermediate-to-wasm.yaspl"],
@@ -172,7 +127,6 @@ yaspl_bootstrap_library(
         ":mangle-names",
         ":math-operations",
         ":var",
-        ":wasm-linker",
         ":wasm-runtime",
         "//libraries:intermediate-expression",
         "//libraries:intermediate-language",
@@ -184,7 +138,6 @@ yaspl_bootstrap_library(
         "//libraries:variant-info",
         "//libraries/data:bytes",
         "//libraries/data:dict",
-        "//libraries/data:either",
         "//libraries/data:join-list",
         "//libraries/data:lifted-primitives",
         "//libraries/data:list",

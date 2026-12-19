@@ -3,7 +3,6 @@
   (bytes)
   (data lifted-primitives)
   (dict)
-  (either)
   (formats web-assembly)
   (formats web-assembly-object)
   (intermediate-expression)
@@ -40,24 +39,19 @@
   (yaspl mangle-names)
   (yaspl math-operations)
   (yaspl var)
-  (yaspl wasm-linker)
   (yaspl wasm-runtime)
 }
 (export
   (#:values
-    compile-intermediate-modules->wasm-bytes
     compile-main-stub->wasm-object
-    compile-main-stub->wasm-object/direct-func
     compile-module->wasm-object))
 
 ;; Lowering from YASPL Intermediate Language to relocatable WebAssembly `.o` objects.
 ;;
 ;; Compiles individual YASPL intermediate modules (`compile-module->wasm-object`) and the
-;; shared WASI runtime / `_start` stub (`compile-main-stub->wasm-object` and
-;; `compile-main-stub->wasm-object/direct-func`) into independent `WasmObject` values with
-;; placeholder padded immediates and standard `"linking"` v2 relocations.
-;; `compile-intermediate-modules->wasm-bytes` compiles each module independently and links
-;; the resulting objects via `(yaspl wasm-linker)`.
+;; shared WASI runtime / `_start` stub (`compile-main-stub->wasm-object`) into independent
+;; `WasmObject` values with placeholder padded immediates and standard `"linking"` v2
+;; relocations.
 ;;
 ;; Symbol & relocation conventions:
 ;;   - Top-level functions and constants use YASPL mangled symbol names (`mangle-top-level-name`).
@@ -68,10 +62,6 @@
 ;;     `"env"` imports and relocation entries.
 ;;   - Variant descriptors are emitted in 256-byte aligned data segments (`p2align = 8`).
 (types
-  (define-type MainStubTarget
-    (main-stub-closure [name : TopLevelName])
-    (main-stub-direct-func [name : TopLevelName]))
-
   (define-type FuncRef
     (func-ref [func-idx : Int] [sym-idx : Int]))
 
@@ -116,26 +106,6 @@
 ;; Compiles a single intermediate `Module` into a standalone relocatable `WasmObject`.
 (define (compile-module->wasm-object [mod : i:Module]) : WasmObject
   (compile-parts->wasm-object (module-constants mod) (module-definitions mod)))
-
-;; Compiles the WASI preview1 runtime and `_start` stub invoking `main-closure-name` indirectly.
-(define (compile-main-stub->wasm-object [main-closure-name : TopLevelName]) : WasmObject
-  (compile-main-stub->wasm-object* (main-stub-closure main-closure-name)))
-
-;; Compiles the WASI preview1 runtime and `_start` stub calling `main-func-name` directly.
-(define (compile-main-stub->wasm-object/direct-func [main-func-name : TopLevelName]) : WasmObject
-  (compile-main-stub->wasm-object* (main-stub-direct-func main-func-name)))
-
-;; Compiles a list of intermediate modules to per-module objects and links them with a direct main stub.
-(define (compile-intermediate-modules->wasm-bytes
-          [mods : (List i:Module)]
-          [main-mod : ModName]
-          [main-name : Bytes]) : Bytes
-  (match-define mod-objs (map compile-module->wasm-object mods))
-  (match-define stub-obj
-    (compile-main-stub->wasm-object/direct-func (top-level-name main-mod main-name)))
-  (case (link-wasm-objects (append mod-objs (varargs list stub-obj)))
-    [(left err) (panic err)]
-    [(right bs) bs]))
 
 (define (require-func-ref [mref : (Maybe FuncRef)] [label : Bytes]) : FuncRef
   (case mref
@@ -672,7 +642,8 @@
          (+ ns 1)))
      (emit-prim-spec-func-syms rest next-st)]))
 
-(define (compile-main-stub->wasm-object* [target : MainStubTarget]) : WasmObject
+;; Compiles the WASI preview1 runtime and `_start` stub invoking `main-closure-name` indirectly.
+(define (compile-main-stub->wasm-object [main-closure-name : TopLevelName]) : WasmObject
   (match-define prim-mod (prim-intermediate-module))
   (match-define prim-mod-funcs (module-definitions prim-mod))
   (match-define prim-mod-consts (module-constants prim-mod))
@@ -716,11 +687,7 @@
       prim-specs
       scan2))
   (match-define scan4
-    (case target
-      [(main-stub-closure clos-name)
-       (scan-add-const-ref clos-name def-consts scan3)]
-      [(main-stub-direct-func fn-name)
-       (scan-add-func-ref fn-name (just (lifted-int 4)) def-funcs scan3)]))
+    (scan-add-const-ref main-closure-name def-consts scan3))
 
   (match-define (ref-scan max-arity _needs-alloc _needs-bytes-eq ext-funcs rev-ext-funcs _ rev-ext-consts)
     scan4)
@@ -804,15 +771,6 @@
   (match-define (tuple2 const-syms rev-syms7)
     (emit-defined-const-syms all-consts 0 next-sym2 csyms1 rev-syms6))
 
-  (match-define start-target
-    (case target
-      [(main-stub-closure clos-name)
-       (wasm-start-by-closure (lookup-top-level-int const-syms #"main closure" clos-name))]
-      [(main-stub-direct-func fn-name)
-       (wasm-start-by-func
-         (lookup-top-level-int func-syms #"main function" fn-name)
-         (lookup-top-level-int func-indices #"main function" fn-name))]))
-
   (match-define rt-env
     (runtime-reloc-env
       0 1 2 3 4 5 6 7 8 9 10
@@ -829,7 +787,7 @@
       (lookup-top-level-int const-syms #"constant" (bytes-variant-descriptor-name))
       (lookup-top-level-int func-syms #"prim function" (prim-name #"make_bytes"))
       (lookup-top-level-int func-indices #"prim function" (prim-name #"make_bytes"))
-      start-target))
+      (lookup-top-level-int const-syms #"main closure" main-closure-name)))
 
   (match-define rt-funcs (wasm-runtime-object-functions rt-env))
   (match-define cenv
