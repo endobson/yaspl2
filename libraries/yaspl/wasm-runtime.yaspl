@@ -62,9 +62,12 @@
 ;;   [4..7]    : scratch-argv-buf-size-addr (4 bytes, used by _start args_sizes_get)
 ;;   [8..11]   : scratch-iovec-buf-addr     (4 bytes, iovec.buf for fd_read/fd_write)
 ;;   [12..15]  : scratch-iovec-len-addr     (4 bytes, iovec.len for fd_read/fd_write)
-;;   [16..19]  : scratch-nwritten-addr      (4 bytes, nwritten/nread/opened_fd out pointer)
-;;   [20..27]  : scratch-prestat-addr       (8 bytes, prestat struct: tag u8, name_len u32 at +4)
-;;   [28..31]  : scratch-prestat-name-addr  (4 bytes, prestat dir name buffer)
+;;   [16..19]  : scratch-nwritten-addr      (4 bytes, nwritten/nread/opened_fd out pointer;
+;;                                           also iovec[1].buf in panic)
+;;   [20..27]  : scratch-prestat-addr       (8 bytes, prestat struct: tag u8, name_len u32 at +4;
+;;                                           also iovec[1].len at [20..23] and nwritten at [24..27] in panic)
+;;   [28..31]  : scratch-prestat-name-addr  (4 bytes, prestat dir name buffer;
+;;                                           byte [28] also holds '\n' in panic and '.' in path-resolve-insts)
 ;;   [1024..]  : `__heap_base` aligned static constants (placed by linker),
 ;;               followed by the bump-allocated heap
 ;;
@@ -125,6 +128,9 @@
 (define (scratch-iovec-buf-addr) : Int 8)
 (define (scratch-iovec-len-addr) : Int 12)
 (define (scratch-nwritten-addr) : Int 16)
+(define (scratch-iovec1-buf-addr) : Int (+ (scratch-iovec-buf-addr) 8))
+(define (scratch-iovec1-len-addr) : Int (+ (scratch-iovec-buf-addr) 12))
+(define (scratch-panic-nwritten-addr) : Int (+ (scratch-iovec-buf-addr) 16))
 (define (scratch-prestat-addr) : Int 20)
 (define (scratch-prestat-name-addr) : Int 28)
 
@@ -291,10 +297,10 @@
               (wasm-runtime-prim-specs))))))))
 
 (define (build-init-preopens-function [env : RuntimeRelocEnv]) : WasmObjectFunction
-  ;; locals: 0 = fd (i32)
+  ;; locals: 0 = fd (i32), 1 = name_len / name_word (i32)
   (object-function
     (type-idx-void-void)
-    (varargs list (i32))
+    (varargs list (i32) (i32))
     (varargs list
       ;; If already initialized (__yaspl_cwd_preopen_fd != -2), return immediately.
       (reloc-global-get-inst
@@ -316,7 +322,7 @@
         (runtime-reloc-env-root-preopen-fd-sym-idx env)
         (root-preopen-fd-global-idx))
 
-      ;; Discover "." and "/" preopen file descriptors (starting at fd 3).
+      ;; Discover "." / ".\0" / "./" / "./\0" and "/" / "/\0" preopen file descriptors (starting at fd 3).
       (const-i32-inst 3)
       (local-set-inst 0)
       (block-inst (empty-block-type)
@@ -338,13 +344,19 @@
                 (varargs list
                   (const-i32-inst (scratch-prestat-addr))
                   (load-i32-inst 2 4)
+                  (local-tee-inst 1)
                   (const-i32-inst 1)
-                  (eq-i32-inst)
+                  (sub-i32-inst)
+                  (const-i32-inst 3)
+                  (lt-u-i32-inst)
                   (if-inst (empty-block-type)
                     (varargs list
+                      (const-i32-inst (scratch-prestat-name-addr))
+                      (const-i32-inst 0)
+                      (store-i32-inst 2 0)
                       (local-get-inst 0)
                       (const-i32-inst (scratch-prestat-name-addr))
-                      (const-i32-inst 1)
+                      (local-get-inst 1)
                       (reloc-call-inst
                         (runtime-reloc-env-wasi-fd-prestat-dir-name-sym-idx env)
                         (wasi-fd-prestat-dir-name-idx))
@@ -352,9 +364,14 @@
                       (if-inst (empty-block-type)
                         (varargs list
                           (const-i32-inst (scratch-prestat-name-addr))
-                          (load8-u-i32-inst 0 0)
-                          (const-i32-inst 46) ;; '.'
+                          (load-i32-inst 2 0)
+                          (local-tee-inst 1)
+                          (const-i32-inst #x2e) ;; "." / ".\0"
                           (eq-i32-inst)
+                          (local-get-inst 1)
+                          (const-i32-inst #x2f2e) ;; "./" / "./\0"
+                          (eq-i32-inst)
+                          (or-i32-inst)
                           (if-inst (empty-block-type)
                             (varargs list
                               (local-get-inst 0)
@@ -362,9 +379,8 @@
                                 (runtime-reloc-env-cwd-preopen-fd-sym-idx env)
                                 (cwd-preopen-fd-global-idx)))
                             (varargs list
-                              (const-i32-inst (scratch-prestat-name-addr))
-                              (load8-u-i32-inst 0 0)
-                              (const-i32-inst 47) ;; '/'
+                              (local-get-inst 1)
+                              (const-i32-inst #x2f) ;; "/" / "/\0"
                               (eq-i32-inst)
                               (if-inst (empty-block-type)
                                 (varargs list
@@ -396,7 +412,7 @@
             (varargs list
               (local-get-inst 2)
               (local-get-inst 1)
-              (ge-s-i32-inst)
+              (ge-u-i32-inst)
               (br-if-inst 1)
               (local-get-inst 0)
               (local-get-inst 2)
@@ -440,11 +456,21 @@
       ;; ptr = heap_ptr
       (reloc-global-get-inst (runtime-reloc-env-heap-ptr-sym-idx env) (heap-ptr-global-idx))
       (local-tee-inst 2)
-      ;; new_end = ptr + aligned_size
+      ;; Trap if heap_ptr already reached 4 GiB (prevents alloc(0) wraparound to 0)
+      (const-i64-inst 4294967296)
+      (ge-u-i64-inst)
+      (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
+
+      ;; new_end = ptr + aligned_size; trap if new_end exceeds 4 GiB
+      (local-get-inst 2)
       (local-get-inst 1)
       (add-i64-inst)
       (local-tee-inst 3)
+      (const-i64-inst 4294967296)
+      (gt-u-i64-inst)
+      (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
 
+      (local-get-inst 3)
       ;; mem_bytes = i64(memory.size) << 16
       (memory-size-inst)
       (extend-i32-u-i64-inst)
@@ -649,8 +675,7 @@
     (reloc-call-inst (runtime-reloc-env-cstr-len-sym-idx env) (runtime-reloc-env-cstr-len-func-idx env))
     (local-set-inst len-loc)
     (local-get-inst len-loc)
-    (const-i32-inst 0)
-    (le-s-i32-inst)
+    (eqz-i32-inst)
     (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
     (local-get-inst ptr-loc)
     (load8-u-i32-inst 0 0)
@@ -667,8 +692,7 @@
             (loop-inst (empty-block-type)
               (varargs list
                 (local-get-inst len-loc)
-                (const-i32-inst 0)
-                (le-s-i32-inst)
+                (eqz-i32-inst)
                 (br-if-inst 1)
                 (local-get-inst ptr-loc)
                 (load8-u-i32-inst 0 0)
@@ -683,7 +707,19 @@
                 (const-i32-inst 1)
                 (sub-i32-inst)
                 (local-set-inst len-loc)
-                (br-inst 0))))))
+                (br-inst 0)))))
+        (local-get-inst len-loc)
+        (eqz-i32-inst)
+        (if-inst (empty-block-type)
+          (varargs list
+            (const-i32-inst (scratch-prestat-name-addr))
+            (const-i32-inst 46) ;; '.'
+            (store8-i32-inst 0 0)
+            (const-i32-inst (scratch-prestat-name-addr))
+            (local-set-inst ptr-loc)
+            (const-i32-inst 1)
+            (local-set-inst len-loc))
+          (empty)))
       (varargs list
         (reloc-global-get-inst
           (runtime-reloc-env-cwd-preopen-fd-sym-idx env)
@@ -948,6 +984,9 @@
      ;; params: 0 = msg (Bytes), 1 = _clos
      (object-function type-idx (empty)
        (varargs list
+         (const-i32-inst (scratch-prestat-name-addr))
+         (const-i32-inst 10) ;; '\n'
+         (store8-i32-inst 0 0)
          (const-i32-inst (scratch-iovec-buf-addr))
          (local-get-inst 0)
          (const-i64-inst 16)
@@ -960,10 +999,17 @@
          (load-i64-inst 3 8)
          (wrap-i64-i32-inst)
          (store-i32-inst 2 0)
+         ;; Second iovec at [16..23] points to newline byte at scratch 28.
+         (const-i32-inst (scratch-iovec1-buf-addr))
+         (const-i32-inst (scratch-prestat-name-addr))
+         (store-i32-inst 2 0)
+         (const-i32-inst (scratch-iovec1-len-addr))
+         (const-i32-inst 1)
+         (store-i32-inst 2 0)
          (const-i32-inst 2)
          (const-i32-inst (scratch-iovec-buf-addr))
-         (const-i32-inst 1)
-         (const-i32-inst (scratch-nwritten-addr))
+         (const-i32-inst 2)
+         (const-i32-inst (scratch-panic-nwritten-addr))
          (reloc-call-inst (runtime-reloc-env-wasi-fd-write-sym-idx env) (wasi-fd-write-idx))
          (drop-inst)
          (unreachable-inst)))]
