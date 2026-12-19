@@ -17,17 +17,7 @@ yaspl_binary(
     name = "prim-language-compiler",
     srcs = ["prim-language-compiler-main.yaspl"],
     deps = [
-        ":prim-language-compiler_lib",
-        ":prim-language-runtime",
-        "//libraries:io",
-        "//libraries:machine-code-writer",
-        "//libraries:system-abi",
-        "//libraries/data:bytes",
-        "//libraries/data:either",
-        "//libraries/data:list",
-        "//libraries/data:maybe",
-        "//libraries/formats:web-assembly-object",
-        "//libraries/yaspl:x86-64-assembly",
+        ":prim-language-compiler-cli",
     ],
 )
 
@@ -35,16 +25,7 @@ yaspl_bootstrap_binary(
     name = "prim-language-library-compiler",
     srcs = ["prim-language-library-compiler-main.yaspl"],
     deps = [
-        ":prim-language-compiler_lib",
-        "//libraries:io",
-        "//libraries:machine-code-writer",
-        "//libraries:system-abi",
-        "//libraries/data:bytes",
-        "//libraries/data:either",
-        "//libraries/data:list",
-        "//libraries/data:maybe",
-        "//libraries/formats:web-assembly-object",
-        "//libraries/yaspl:x86-64-assembly",
+        ":prim-language-compiler-cli",
     ],
 )
 
@@ -234,6 +215,24 @@ yaspl_bootstrap_library(
         "//libraries/data:list",
         "//libraries/data:tuples",
         "//libraries/yaspl:math-operations",
+    ],
+)
+
+yaspl_bootstrap_library(
+    name = "prim-language-compiler-cli",
+    srcs = ["prim-language-compiler-cli.yaspl"],
+    deps = [
+        ":prim-language-compiler_lib",
+        ":prim-language-runtime",
+        "//libraries:io",
+        "//libraries:machine-code-writer",
+        "//libraries:system-abi",
+        "//libraries/data:bytes",
+        "//libraries/data:either",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/formats:web-assembly-object-writer",
+        "//libraries/yaspl:x86-64-assembly",
     ],
 )
 
@@ -430,6 +429,8 @@ yaspl_bootstrap_library(
         "//libraries/formats:web-assembly",
         "//libraries/formats:web-assembly-object",
         "//libraries/yaspl:math-operations",
+        "//libraries/yaspl:wasm-abi",
+        "//libraries/yaspl:wasm-codegen",
     ],
 )
 
@@ -451,10 +452,11 @@ yaspl_test(
         "//libraries/data:maybe",
         "//libraries/data:source-location",
         "//libraries/data:tuples",
+        "//libraries/formats:wasm-linker",
         "//libraries/formats:web-assembly",
         "//libraries/formats:web-assembly-object",
+        "//libraries/formats:web-assembly-object-writer",
         "//libraries/yaspl:math-operations",
-        "//libraries/yaspl:wasm-linker",
     ],
 )
 

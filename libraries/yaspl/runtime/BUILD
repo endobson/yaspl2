@@ -1,8 +1,8 @@
-load("//libraries:yaspl.bzl", "yaspl_test")
+load("//libraries:yaspl.bzl", "yaspl_binary", "yaspl_test")
 load("//libraries/core-language:core-language.bzl", "core_library")
 load("//libraries/prim-language:prim-language.bzl", "prim_library")
 load(":filegroup_list.bzl", "filegroup_list")
-load(":runtime.bzl", "runtime_objects")
+load(":runtime.bzl", "runtime_objects", "wasm_runtime_objects")
 
 package(
     default_visibility = ["//visibility:public"],
@@ -72,6 +72,27 @@ runtime_objects(
     ],
 )
 
+yaspl_binary(
+    name = "gen-wasm-runtime",
+    srcs = ["gen-wasm-runtime-main.yaspl"],
+    deps = [
+        "//libraries:io",
+        "//libraries:prim-implementation",
+        "//libraries/data:bytes",
+        "//libraries/data:either",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/formats:web-assembly-object-writer",
+        "//libraries/yaspl:intermediate-to-wasm",
+        "//libraries/yaspl:wasm-runtime",
+    ],
+)
+
+wasm_runtime_objects(
+    name = "wasm-runtime",
+    tool = ":gen-wasm-runtime",
+)
+
 filegroup(
     name = "runtime-sources",
     srcs = [
@@ -96,5 +117,7 @@ test_suite(
 
 filegroup(
     name = "package_binaries",
-    srcs = [],
+    srcs = [
+        ":gen-wasm-runtime",
+    ],
 )

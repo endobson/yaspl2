@@ -1,0 +1,101 @@
+#:module (tools objdump wasm-objdump-test)
+#:import {
+  (bytes)
+  (either)
+  (formats web-assembly)
+  (formats web-assembly-object)
+  (formats web-assembly-object-writer)
+  (list)
+  (maybe)
+  (prim)
+  (tools objdump wasm-objdump)
+  (tuples)
+  (yunit)
+}
+(export
+  (#:values main))
+(types)
+
+(define (assert-contains [haystack : Bytes] [needle : Bytes]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (if (bytes-contains? haystack needle)
+        (nothing)
+        (just (failure (bytes-append (varargs list #"Expected output to contain: " needle)))))))
+
+(define (test-format-wasm-object-roundtrip) : (Maybe FailedAssertion)
+  (match-define t0 (function-type (varargs list (i32) (i32)) (varargs list (i64))))
+  (match-define t1 (function-type (empty) (varargs list (i64))))
+  (match-define imp0 (import #"wasi_snapshot_preview1" #"fd_write" (function-import 0)))
+  (match-define imp1 (import #"env" #"g" (global-import (global-type #f (i64)))))
+  (match-define (tuple2 body relocs)
+    (encode-function-body/relocs
+      (empty)
+      (varargs list
+        (reloc-const-i64-memory-addr-inst 1 4)
+        (drop-inst)
+        (const-i64-inst 0)
+        (reloc-call-inst 0 0))))
+  (match-define func0 (wasm-object-function 1 body relocs))
+  (match-define seg0
+    (wasm-object-data-segment
+      #".rodata.msg"
+      3
+      0
+      #"hello world\x00"
+      (varargs list (wasm-relocation (r-wasm-memory-addr-i64) 0 1 (- 0 2)))))
+  (match-define g0 (global (global-type #t (i64)) (varargs list (const-i64-inst 7))))
+  (match-define syms
+    (varargs list
+      (wasm-func-symbol (wasm-sym-undefined) 0 #"fd_write")
+      (wasm-data-symbol (wasm-sym-binding-global) #".rodata.msg"
+                        (just (wasm-data-symbol-def 0 0 12)))
+      (wasm-global-symbol (wasm-sym-undefined) 0 #"g")))
+  (match-define features
+    (varargs list
+      (wasm-target-feature (feature-used) #"mutable-globals")
+      (wasm-target-feature (feature-required) #"tail-call")))
+  (match-define orig
+    (wasm-object
+      (varargs list t0 t1)
+      (varargs list imp0 imp1)
+      (varargs list func0)
+      (varargs list g0)
+      (varargs list seg0)
+      syms
+      features))
+  (case (serialize-wasm-object orig)
+    [(left err) (just (failure err))]
+    [(right obj-bytes)
+     (case (deserialize-wasm-object obj-bytes)
+       [(left err) (just (failure err))]
+       [(right decoded)
+        (match-define dump (format-wasm-object decoded))
+        ((and-check
+           (varargs list
+             (assert-contains dump #"-- Types --")
+             (assert-contains dump #"0: (i32, i32) -> (i64)")
+             (assert-contains dump #"1: () -> (i64)")
+             (assert-contains dump #"-- Imports --")
+             (assert-contains dump #"0: wasi_snapshot_preview1.fd_write : func type=0")
+             (assert-contains dump #"1: env.g : global const i64")
+             (assert-contains dump #"-- Functions --")
+             (assert-contains dump #"0: type=1")
+             (assert-contains dump #"R_WASM_MEMORY_ADDR_SLEB64 sym=1 addend=4")
+             (assert-contains dump #"R_WASM_FUNCTION_INDEX_LEB sym=0")
+             (assert-contains dump #"-- Globals --")
+             (assert-contains dump #"0: mut i64 init-insts=1")
+             (assert-contains dump #"-- Data Segments --")
+             (assert-contains dump #"0: .rodata.msg align=2^3 flags=0x0 size=12 relocs=1")
+             (assert-contains dump #"R_WASM_MEMORY_ADDR_I64 sym=1 addend=-2")
+             (assert-contains dump #"-- Symbol Table --")
+             (assert-contains dump #"0: func index=0 flags=0x10 undef | fd_write")
+             (assert-contains dump #"1: data seg=0+0 size=12 flags=0x0 | .rodata.msg")
+             (assert-contains dump #"2: global index=0 flags=0x10 undef | g")
+             (assert-contains dump #"-- Target Features --")
+             (assert-contains dump #"+mutable-globals")
+             (assert-contains dump #"=tail-call"))))])]))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (yunit/main stderr
+    (varargs list
+      (test-case #"format wasm object roundtrip" test-format-wasm-object-roundtrip))))

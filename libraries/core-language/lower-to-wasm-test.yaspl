@@ -32,13 +32,15 @@
   (core-language lexer)
   (core-language lr-parser)
   (core-language sized-types)
-  (core-language source-to-register)
+  (core-language source-to-lifted)
   (core-language struct-info)
   (data source-location)
   (dict)
   (either)
+  (formats wasm-linker)
   (formats web-assembly)
   (formats web-assembly-object)
+  (formats web-assembly-object-writer)
   (io)
   (list)
   (maybe)
@@ -53,7 +55,6 @@
   (tuples)
   (yaspl math-operations)
   (yaspl var)
-  (yaspl wasm-linker)
   (yunit)
 }
 (export
@@ -73,23 +74,23 @@
 ;; Test helpers
 ;; ---------------------------------------------------------------------------
 
-(define (parse-and-lift [input : Bytes]) : (Either Bytes lv:Module)
-  (case (make-module-parser)
+(define (parse-and-lift
+          [parser : (Parser CoreNonTerm CoreTerm Form)]
+          [input : Bytes])
+  : (Either Bytes lv:Module)
+  (match-define lexer (make-core-lexer (sourced-bytes (unnamed-source) input)))
+  (case (run-parser parser lexer)
     [(left v) (left v)]
-    [(right parser)
-     (match-define lexer (make-core-lexer (sourced-bytes (unnamed-source) input)))
-     (case (lex-all lexer)
-       [(left v) (left v)]
-       [(right _)
-        (case (run-parser parser lexer)
-          [(left v) (left v)]
-          [(right (form/module mod))
-           (compile-module->lifted mod (varargs list (prim-signature)))]
-          [(right _)
-           (left #"Bad module form")])])]))
+    [(right (form/module mod))
+     (compile-module->lifted mod (varargs list (prim-signature)))]
+    [(right _)
+     (left #"Bad module form")]))
 
-(define (compile-core->wasm-object [input : Bytes]) : (Either Bytes WasmObject)
-  (case (parse-and-lift input)
+(define (compile-core->wasm-object
+          [parser : (Parser CoreNonTerm CoreTerm Form)]
+          [input : Bytes])
+  : (Either Bytes WasmObject)
+  (case (parse-and-lift parser input)
     [(left err) (left err)]
     [(right lifted) (lifted-module->wasm-object lifted)]))
 
@@ -127,12 +128,6 @@
   (case (find-env-import imps target)
     [(just _) #t]
     [(nothing) #f]))
-
-(define (wasm-symbol-name [sym : WasmSymbol]) : Bytes
-  (case sym
-    [(wasm-func-symbol _ _ name) name]
-    [(wasm-data-symbol _ name _) name]
-    [(wasm-global-symbol _ _ name) name]))
 
 (define (count-symbols-named [syms : (List WasmSymbol)] [target : Bytes]) : Int
   (count (lambda ([sym : WasmSymbol]) : Boolean
@@ -363,8 +358,12 @@
       (wasm-data-symbol (wasm-sym-undefined) target-closure-sym (nothing)))
     (empty)))
 
-(define (compile-core-exec->wasm [src : Bytes] [entry-closure-sym : Bytes]) : (Either Bytes Bytes)
-  (case (compile-core->wasm-object src)
+(define (compile-core-exec->wasm
+          [parser : (Parser CoreNonTerm CoreTerm Form)]
+          [src : Bytes]
+          [entry-closure-sym : Bytes])
+  : (Either Bytes Bytes)
+  (case (compile-core->wasm-object parser src)
     [(left err) (left err)]
     [(right raw-obj)
      (case (roundtrip-wasm-object raw-obj)
@@ -377,8 +376,8 @@
 ;; Test cases
 ;; ---------------------------------------------------------------------------
 
-(define (check-empty-module) : (Maybe FailedAssertion)
-  (case (compile-core->wasm-object #"#:module (empty_mod)")
+(define (check-empty-module [parser : (Parser CoreNonTerm CoreTerm Form)]) : (Maybe FailedAssertion)
+  (case (compile-core->wasm-object parser #"#:module (empty_mod)")
     [(left err) (just (failure err))]
     [(right raw-obj)
      (case (roundtrip-wasm-object raw-obj)
@@ -398,7 +397,9 @@
              (lambda () (expect-equal/int (length (wasm-object-symbols obj)) 0))
              (lambda () (expect-equal/int (length (wasm-object-target-features obj)) 0)))))])]))
 
-(define (check-constants-and-alignments) : (Maybe FailedAssertion)
+(define (check-constants-and-alignments
+          [parser : (Parser CoreNonTerm CoreTerm Form)])
+  : (Maybe FailedAssertion)
   (match-define src
     (bytes-append
       (varargs list
@@ -414,7 +415,7 @@
         #"  Bytes b2 := #\"\";\n"
         #"  return b1;\n"
         #"}\n")))
-  (case (compile-core->wasm-object src)
+  (case (compile-core->wasm-object parser src)
     [(left err) (just (failure err))]
     [(right raw-obj)
      (case (roundtrip-wasm-object raw-obj)
@@ -469,7 +470,7 @@
                  [(nothing) (just (failure #"Missing bytes-0 segment"))]
                  [(just seg)
                   (match-define expected-data
-                    (bytes-append (varargs list (make-bytes 8) (bytes/i64-le 5) #"hello")))
+                    (bytes-append (varargs list (make-bytes 8) (bytes/s64-le 5) #"hello")))
                   ((and-check
                      (varargs list
                        (lambda () (expect-equal/int (wasm-object-data-segment-p2align seg) 3))
@@ -530,7 +531,9 @@
                        (lambda ()
                          (expect-equal/int (length (wasm-object-data-segment-relocations seg)) 0)))))])))))])]))
 
-(define (check-code-relocs-and-symbol-dedup) : (Maybe FailedAssertion)
+(define (check-code-relocs-and-symbol-dedup
+          [parser : (Parser CoreNonTerm CoreTerm Form)])
+  : (Maybe FailedAssertion)
   (match-define src
     (bytes-append
       (varargs list
@@ -548,7 +551,7 @@
         #"  U64 y := (*local_g) + (*local_g);\n"
         #"  return (helper(x, y)) + as<U64>(n);\n"
         #"}\n")))
-  (case (compile-core->wasm-object src)
+  (case (compile-core->wasm-object parser src)
     [(left err) (just (failure err))]
     [(right raw-obj)
      (case (roundtrip-wasm-object raw-obj)
@@ -596,11 +599,14 @@
                            (has-sym-reloc?
                              relocs syms (r-wasm-memory-addr-sleb64) #"yrmod_bytes_H_0" 0)
                            #t))
-                       ;; Arity-2 indirect call references type index 2: (i64, i64, i64) -> (i64)
+                       ;; `caller` (arity 0) is scanned alphabetically before `helper` (arity 2),
+                       ;; so `helper`'s closure type is interned at type index 1: (i64, i64, i64) -> (i64).
                        (lambda ()
-                         (expect-equal/boolean (has-type-reloc? relocs 2) #t)))))])))))])]))
+                         (expect-equal/boolean (has-type-reloc? relocs 1) #t)))))])))))])]))
 
-(define (check-memory-widths-signed-and-unsigned) : (Maybe FailedAssertion)
+(define (check-memory-widths-signed-and-unsigned
+          [parser : (Parser CoreNonTerm CoreTerm Form)])
+  : (Maybe FailedAssertion)
   (match-define src
     (bytes-append
       (varargs list
@@ -621,7 +627,7 @@
         #"#:define_function U64 store_16(U16* p, U16 v) { *p <- v; return 0; }\n"
         #"#:define_function U64 store_32(U32* p, U32 v) { *p <- v; return 0; }\n"
         #"#:define_function U64 store_64(U64* p, U64 v) { *p <- v; return 0; }\n")))
-  (case (compile-core->wasm-object src)
+  (case (compile-core->wasm-object parser src)
     [(left err) (just (failure err))]
     [(right raw-obj)
      (case (roundtrip-wasm-object raw-obj)
@@ -654,7 +660,9 @@
              (expect-func-body-contains obj #"ymmod_store_U_32" #"\x3E\x00\x00" #t)
              (expect-func-body-contains obj #"ymmod_store_U_64" #"\x37\x00\x00" #t))))])]))
 
-(define (check-packed-structs-and-arrays) : (Maybe FailedAssertion)
+(define (check-packed-structs-and-arrays
+          [parser : (Parser CoreNonTerm CoreTerm Form)])
+  : (Maybe FailedAssertion)
   (match-define src
     (bytes-append
       (varargs list
@@ -681,6 +689,16 @@
                 (local-var-expr p-var)
                 (sized-type (u8-type) 0)
                 (local-var-expr i-var)))))
+        ;; Stride-1 array element elides i64.const 1 / i64.mul and emits only i64.add.
+        (function-definition
+          (top-level-name (mod-name (varargs list #"direct_mod")) #"idx_u8")
+          (varargs list (parameter p-var (u64-type)) (parameter i-var (u64-type)))
+          (varargs list
+            (return-statement
+              (array-index-expr
+                (local-var-expr p-var)
+                (sized-type (u8-type) 1)
+                (local-var-expr i-var)))))
         ;; Struct field offset 0 elides add, offset 7 adds 7.
         (function-definition
           (top-level-name (mod-name (varargs list #"direct_mod")) #"field_zero")
@@ -688,7 +706,7 @@
           (varargs list
             (return-statement
               (struct-field-expr (local-var-expr p-var) (struct-field 0 (u64-type)))))))))
-  (case (compile-core->wasm-object src)
+  (case (compile-core->wasm-object parser src)
     [(left err) (just (failure err))]
     [(right obj)
      (case (lower-and-roundtrip direct-mod)
@@ -705,10 +723,15 @@
              ;; Direct zero-sized array index: local.get 0; local.get 1; i64.const 0; i64.mul; i64.add
              (expect-func-body-contains
                dobj #"ydirect_U_mod_idx_U_zero" #"\x20\x00\x20\x01\x42\x00\x7E\x7C" #t)
+             ;; Direct stride-1 array index: local.get 0; local.get 1; i64.add (no i64.mul 0x7E)
+             (expect-func-body-contains dobj #"ydirect_U_mod_idx_U_u8" #"\x7E" #f)
+             (expect-func-body-contains dobj #"ydirect_U_mod_idx_U_u8" #"\x20\x00\x20\x01\x7C" #t)
              ;; Direct offset-0 struct field: local.get 0; return; unreachable; end (no i64.add)
              (expect-func-body-contains dobj #"ydirect_U_mod_field_U_zero" #"\x7C" #f))))])]))
 
-(define (check-all-17-binops-and-not) : (Maybe FailedAssertion)
+(define (check-all-17-binops-and-not
+          [parser : (Parser CoreNonTerm CoreTerm Form)])
+  : (Maybe FailedAssertion)
   (match-define src
     (bytes-append
       (varargs list
@@ -755,7 +778,7 @@
                 (comparison-bin-op (greater-than-or-equal-op))
                 (local-var-expr a-var)
                 (local-var-expr b-var))))))))
-  (case (compile-core->wasm-object src)
+  (case (compile-core->wasm-object parser src)
     [(left err) (just (failure err))]
     [(right obj)
      (case (lower-and-roundtrip cmp-mod)
@@ -792,7 +815,9 @@
              (expect-func-body-contains obj #"yopmod_op_U_lior" #"\x72\xAD" #t)
              (expect-func-body-contains obj #"yopmod_op_U_not" #"\x50\xAD" #t))))])]))
 
-(define (check-int-literals-and-high-bit-i64) : (Maybe FailedAssertion)
+(define (check-int-literals-and-high-bit-i64
+          [parser : (Parser CoreNonTerm CoreTerm Form)])
+  : (Maybe FailedAssertion)
   (match-define src
     (bytes-append
       (varargs list
@@ -815,7 +840,7 @@
           (top-level-name (mod-name (varargs list #"direct_mod")) #"d_min")
           (empty)
           (varargs list (return-statement (int-expr int64-min)))))))
-  (case (compile-core->wasm-object src)
+  (case (compile-core->wasm-object parser src)
     [(left err) (just (failure err))]
     [(right raw-obj)
      (case (roundtrip-wasm-object raw-obj)
@@ -899,7 +924,9 @@
                           0)
                         #t)))))])))))]))
 
-(define (check-control-flow-and-truthiness) : (Maybe FailedAssertion)
+(define (check-control-flow-and-truthiness
+          [parser : (Parser CoreNonTerm CoreTerm Form)])
+  : (Maybe FailedAssertion)
   (match-define src
     (bytes-append
       (varargs list
@@ -934,7 +961,7 @@
         #"  <> f_if_no_else(x);\n"
         #"  return 0;\n"
         #"}\n")))
-  (case (compile-core->wasm-object src)
+  (case (compile-core->wasm-object parser src)
     [(left err) (just (failure err))]
     [(right raw-obj)
      (case (roundtrip-wasm-object raw-obj)
@@ -975,7 +1002,9 @@
              ;; effect-statement emits drop (0x1A)
              (expect-func-body-contains obj #"ycfmod_f_U_effect" #"\x1A" #t))))])]))
 
-(define (check-nested-calls-and-max-arity) : (Maybe FailedAssertion)
+(define (check-nested-calls-and-max-arity
+          [parser : (Parser CoreNonTerm CoreTerm Form)])
+  : (Maybe FailedAssertion)
   (match-define src
     (bytes-append
       (varargs list
@@ -992,7 +1021,7 @@
         #"#:define_function U64 call_five() {\n"
         #"  return ext_fn5(1, 2, 3, 4, 5);\n"
         #"}\n")))
-  (case (compile-core->wasm-object src)
+  (case (compile-core->wasm-object parser src)
     [(left err) (just (failure err))]
     [(right raw-obj)
      (case (roundtrip-wasm-object raw-obj)
@@ -1001,21 +1030,26 @@
         (match-define types (wasm-object-types obj))
         ((and-check
            (varargs list
-             ;; max-arity is 5 from `ext_fn5(1,2,3,4,5)` despite max defined arity being 2
-             (lambda () (expect-equal/int (length types) 6))
+             ;; Functions are sorted alphabetically (`call_five`, `f0`, `f1`, `f2`, `get_f1`, `nested`),
+             ;; so referenced closure arities {0, 5, 1, 2} are interned at indices 0, 1, 2, 3.
+             (lambda () (expect-equal/int (length types) 4))
              (lambda ()
                (case (list-ref types 0)
                  [(nothing) (just (failure #"Missing type 0"))]
                  [(just t) (expect-equal/boolean (type=? t (expected-closure-type 0)) #t)]))
              (lambda ()
+               (case (list-ref types 1)
+                 [(nothing) (just (failure #"Missing type 1"))]
+                 [(just t) (expect-equal/boolean (type=? t (expected-closure-type 5)) #t)]))
+             (lambda ()
                (case (list-ref types 2)
                  [(nothing) (just (failure #"Missing type 2"))]
-                 [(just t) (expect-equal/boolean (type=? t (expected-closure-type 2)) #t)]))
+                 [(just t) (expect-equal/boolean (type=? t (expected-closure-type 1)) #t)]))
              (lambda ()
-               (case (list-ref types 5)
-                 [(nothing) (just (failure #"Missing type 5"))]
-                 [(just t) (expect-equal/boolean (type=? t (expected-closure-type 5)) #t)]))
-             ;; Check defined function type indices match parameter count
+               (case (list-ref types 3)
+                 [(nothing) (just (failure #"Missing type 3"))]
+                 [(just t) (expect-equal/boolean (type=? t (expected-closure-type 2)) #t)]))
+             ;; Check defined function type indices match interned TypeTable entries
              (lambda ()
                (case (find-func-by-name obj #"ycallmod_f0")
                  [(nothing) (just (failure #"Missing f0"))]
@@ -1023,10 +1057,10 @@
              (lambda ()
                (case (find-func-by-name obj #"ycallmod_f2")
                  [(nothing) (just (failure #"Missing f2"))]
-                 [(just fn) (expect-equal/int (wasm-object-function-type-index fn) 2)]))
+                 [(just fn) (expect-equal/int (wasm-object-function-type-index fn) 3)]))
              ;; `nested` has 5 nested calls (f2, f1, f0, outer (get_f1())(7), inner get_f1()),
              ;; so it allocates 5 fresh i64 closure temps (#"\x01\x05\x7E"), loads [clos+8] via
-             ;; `i64.load align=3 offset=8` (#"\x29\x03\x08"), and records type relocs for 0, 1, 2.
+             ;; `i64.load align=3 offset=8` (#"\x29\x03\x08"), and records type relocs for 0, 2, 3.
              (lambda ()
                (case (find-func-by-name obj #"ycallmod_nested")
                  [(nothing) (just (failure #"Missing nested"))]
@@ -1040,15 +1074,15 @@
                        (lambda ()
                          (expect-equal/boolean (bytes-contains? body #"\x29\x03\x08") #t))
                        (lambda () (expect-equal/boolean (has-type-reloc? relocs 0) #t))
-                       (lambda () (expect-equal/boolean (has-type-reloc? relocs 1) #t))
-                       (lambda () (expect-equal/boolean (has-type-reloc? relocs 2) #t)))))]))
-             ;; `call_five` records type reloc for arity 5
+                       (lambda () (expect-equal/boolean (has-type-reloc? relocs 2) #t))
+                       (lambda () (expect-equal/boolean (has-type-reloc? relocs 3) #t)))))]))
+             ;; `call_five` records type reloc for arity 5 (interned at index 1)
              (lambda ()
                (case (find-func-by-name obj #"ycallmod_call_U_five")
                  [(nothing) (just (failure #"Missing call_five"))]
                  [(just fn)
                   (expect-equal/boolean
-                    (has-type-reloc? (wasm-object-function-relocations fn) 5)
+                    (has-type-reloc? (wasm-object-function-relocations fn) 1)
                     #t)])))))])]))
 
 (define (rich-core-module-source) : Bytes
@@ -1085,8 +1119,10 @@
       #"  return acc + as<U64>(msg) + as<U64>(nil);\n"
       #"}\n")))
 
-(define (check-serialize-deserialize-roundtrip-full) : (Maybe FailedAssertion)
-  (case (compile-core->wasm-object (rich-core-module-source))
+(define (check-serialize-deserialize-roundtrip-full
+          [parser : (Parser CoreNonTerm CoreTerm Form)])
+  : (Maybe FailedAssertion)
+  (case (compile-core->wasm-object parser (rich-core-module-source))
     [(left err) (just (failure err))]
     [(right obj)
      (case (serialize-wasm-object obj)
@@ -1099,11 +1135,13 @@
              [(left err) (just (failure err))]
              [(right bs2) (expect-equal/bytes bs1 bs2)])])])]))
 
-(define (check-link-wasm-objects-with-stubs) : (Maybe FailedAssertion)
-  (case (compile-core->wasm-object (rich-core-module-source))
+(define (check-link-wasm-objects-with-stubs
+          [parser : (Parser CoreNonTerm CoreTerm Form)])
+  : (Maybe FailedAssertion)
+  (case (compile-core->wasm-object parser (rich-core-module-source))
     [(left err) (just (failure err))]
     [(right rich-obj)
-     (case (compile-core->wasm-object #"#:module (empty_peer)")
+     (case (compile-core->wasm-object parser #"#:module (empty_peer)")
        [(left err) (just (failure err))]
        [(right empty-obj)
         (match-define desc-stub (make-descriptor-stub-object))
@@ -1158,7 +1196,9 @@
                              (lambda ()
                                (expect-equal/boolean (bytes-contains? feat #"tail-call") #t)))))])))))])])])]))
 
-(define (check-closure-name-collision-free) : (Maybe FailedAssertion)
+(define (check-closure-name-collision-free
+          [parser : (Parser CoreNonTerm CoreTerm Form)])
+  : (Maybe FailedAssertion)
   (match-define src
     (bytes-append
       (varargs list
@@ -1171,7 +1211,7 @@
         #"#:define_function U64 foo() { return 11; }\n"
         #"#:define_function U64 foo_closure() { return 22; }\n"
         #"#:define_function U64 bar() { *bar_closure <- 33; return *bar_closure; }\n")))
-  (case (compile-core->wasm-object src)
+  (case (compile-core->wasm-object parser src)
     [(left err) (just (failure err))]
     [(right raw-obj)
      (case (roundtrip-wasm-object raw-obj)
@@ -1193,7 +1233,9 @@
                 (expect-defined-data-sym syms #"ycolmod_bar_H_closure" 16)
                 (expect-defined-data-sym syms #"ycolmod_bar_U_closure" 8))))])])]))
 
-(define (check-lifted-module-signature) : (Maybe FailedAssertion)
+(define (check-lifted-module-signature
+          [parser : (Parser CoreNonTerm CoreTerm Form)])
+  : (Maybe FailedAssertion)
   (match-define src
     (bytes-append
       (varargs list
@@ -1203,7 +1245,7 @@
         #"#:export_type Box\n"
         #"#:define_struct Box { U64 x; }\n"
         #"#:define_function U64 id(U64 x) { return x; }\n")))
-  (case (parse-and-lift src)
+  (case (parse-and-lift parser src)
     [(left err) (just (failure err))]
     [(right lifted)
      (match-define sig (module->module-signature lifted))
@@ -1218,7 +1260,7 @@
           (lambda ()
             (expect-equal/boolean (dict-has-key? (module-signature-type-bindings sig) #"Box") #t)))))]))
 
-(define (check-error-paths) : (Maybe FailedAssertion)
+(define (check-error-paths [parser : (Parser CoreNonTerm CoreTerm Form)]) : (Maybe FailedAssertion)
   (match-define bad-src
     (bytes-append
       (varargs list
@@ -1330,7 +1372,7 @@
   ((and-check
      (varargs list
        (lambda ()
-         (case (parse-and-lift bad-src)
+         (case (parse-and-lift parser bad-src)
            [(left _) (nothing)]
            [(right _) (just (failure #"Expected frontend type error"))]))
        (lambda ()
@@ -1445,10 +1487,14 @@
           #"#:define_function U64 entry() {\n"
           #"  return sum150(10);\n}\n")))))
 
-(define (compile-exec-case [name : Bytes]) : (Either Bytes Bytes)
+(define (compile-exec-case
+          [parser : (Parser CoreNonTerm CoreTerm Form)]
+          [name : Bytes])
+  : (Either Bytes Bytes)
   (case name
     [#"signed_unsigned_mem"
      (compile-core-exec->wasm
+       parser
        (bytes-append
          (varargs list
            #"#:module (exec_mem)\n"
@@ -1486,6 +1532,7 @@
        #"yexec_U_mem_entry_H_closure")]
     [#"unsigned_u64_ops"
      (compile-core-exec->wasm
+       parser
        (bytes-append
          (varargs list
            #"#:module (exec_u64)\n"
@@ -1508,6 +1555,7 @@
        #"yexec_U_u64_entry_H_closure")]
     [#"control_flow_and_truthiness"
      (compile-core-exec->wasm
+       parser
        (bytes-append
          (varargs list
            #"#:module (exec_cf)\n"
@@ -1560,6 +1608,7 @@
        #"yexec_U_cf_entry_H_closure")]
     [#"closures_nested_calls_and_alignment"
      (compile-core-exec->wasm
+       parser
        (bytes-append
          (varargs list
            #"#:module (exec_clos)\n"
@@ -1589,11 +1638,12 @@
            #"}\n"))
        #"yexec_U_clos_entry_H_closure")]
     [#"highbit_literals"
-     (compile-core-exec->wasm (highbit-literals-source) #"yexec_U_hi_entry_H_closure")]
+     (compile-core-exec->wasm parser (highbit-literals-source) #"yexec_U_hi_entry_H_closure")]
     [#"many_locals"
-     (compile-core-exec->wasm (many-locals-source) #"yexec_U_locals_entry_H_closure")]
+     (compile-core-exec->wasm parser (many-locals-source) #"yexec_U_locals_entry_H_closure")]
     [#"trap_fallthrough"
      (compile-core-exec->wasm
+       parser
        (bytes-append
          (varargs list
            #"#:module (exec_trap)\n"
@@ -1603,50 +1653,76 @@
        #"yexec_U_trap_entry_H_closure")]
     [#"trap_div0"
      (compile-core-exec->wasm
+       parser
        #"#:module (exec_div0) #:import_module (prim) #:export_value entry #:define_function U64 entry() { U64 z := 0; return 10 / z; }"
        #"yexec_U_div0_entry_H_closure")]
     [#"trap_rem0"
      (compile-core-exec->wasm
+       parser
        #"#:module (exec_rem0) #:import_module (prim) #:export_value entry #:define_function U64 entry() { U64 z := 0; return 10 % z; }"
        #"yexec_U_rem0_entry_H_closure")]
     [#"trap_oob_load"
      (compile-core-exec->wasm
+       parser
        #"#:module (exec_oob) #:import_module (prim) #:export_value entry #:define_function U64 entry() { return *as<U64*>(#x10000000); }"
        #"yexec_U_oob_entry_H_closure")]
     [#"trap_null_call"
      (compile-core-exec->wasm
+       parser
        #"#:module (exec_null) #:import_module (prim) #:export_value entry #:define_global (-> U64) g_null #:define_function U64 entry() { return (*g_null)(); }"
        #"yexec_U_null_entry_H_closure")]
     [_ (left (bytes-append (varargs list #"Unknown execution test case: " name)))]))
 
 (define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
-  (case (args->list args)
-    [(cons _ (cons case-name (empty)))
-     (case (compile-exec-case case-name)
-       [(left err)
-        (begin
-          (write-all-bytes err stderr)
-          (newline stderr)
-          1)]
-       [(right wasm-bytes)
-        (begin
-          (write-all-bytes wasm-bytes stdout)
-          0)])]
-    [_
-     (yunit/main stderr
-       (varargs list
-         (test-case #"empty module lowers, roundtrips, and has empty types/symbols" check-empty-module)
-         (test-case #"all 3 constants, custom alignment, empty bytes, and size=0" check-constants-and-alignments)
-         (test-case #"code relocations and symbol deduplication" check-code-relocs-and-symbol-dedup)
-         (test-case #"signed and unsigned narrow/wide packed memory ops" check-memory-widths-signed-and-unsigned)
-         (test-case #"packed structs and stride/zero-size array indexing" check-packed-structs-and-arrays)
-         (test-case #"all 17 binops (unsigned U64) and not-op" check-all-17-binops-and-not)
-         (test-case #"int literals and high-bit i64 SLEB128 normalization" check-int-literals-and-high-bit-i64)
-         (test-case #"direct cast-expr and deduplicated imported global-var-expr" check-direct-cast-expr-and-imported-global)
-         (test-case #"control flow statements, 64-bit truthiness, and fallthrough unreachable" check-control-flow-and-truthiness)
-         (test-case #"nested calls, closure ABI temps, and max-arity from higher-arity call" check-nested-calls-and-max-arity)
-         (test-case #"byte-exact serialize/deserialize roundtrip on rich module" check-serialize-deserialize-roundtrip-full)
-         (test-case #"link-wasm-objects with descriptor/main stubs and tail-call feature" check-link-wasm-objects-with-stubs)
-         (test-case #"foo/foo_closure and bar/bar_closure collision freedom" check-closure-name-collision-free)
-         (test-case #"lifted-to-module-signature exports values and types" check-lifted-module-signature)
-         (test-case #"p2align, duplicate symbol, size, and backend error paths" check-error-paths)))]))
+  (case (make-module-parser)
+    [(left err)
+     (begin
+       (write-all-bytes err stderr)
+       (newline stderr)
+       1)]
+    [(right parser)
+     (case (args->list args)
+       [(cons _ (cons case-name (empty)))
+        (case (compile-exec-case parser case-name)
+          [(left err)
+           (begin
+             (write-all-bytes err stderr)
+             (newline stderr)
+             1)]
+          [(right wasm-bytes)
+           (begin
+             (write-all-bytes wasm-bytes stdout)
+             0)])]
+       [_
+        (yunit/main stderr
+          (varargs list
+            (test-case #"empty module lowers, roundtrips, and has empty types/symbols"
+              (lambda () (check-empty-module parser)))
+            (test-case #"all 3 constants, custom alignment, empty bytes, and size=0"
+              (lambda () (check-constants-and-alignments parser)))
+            (test-case #"code relocations and symbol deduplication"
+              (lambda () (check-code-relocs-and-symbol-dedup parser)))
+            (test-case #"signed and unsigned narrow/wide packed memory ops"
+              (lambda () (check-memory-widths-signed-and-unsigned parser)))
+            (test-case #"packed structs and stride/zero-size array indexing"
+              (lambda () (check-packed-structs-and-arrays parser)))
+            (test-case #"all 17 binops (unsigned U64) and not-op"
+              (lambda () (check-all-17-binops-and-not parser)))
+            (test-case #"int literals and high-bit i64 SLEB128 normalization"
+              (lambda () (check-int-literals-and-high-bit-i64 parser)))
+            (test-case #"direct cast-expr and deduplicated imported global-var-expr"
+              check-direct-cast-expr-and-imported-global)
+            (test-case #"control flow statements, 64-bit truthiness, and fallthrough unreachable"
+              (lambda () (check-control-flow-and-truthiness parser)))
+            (test-case #"nested calls, closure ABI temps, and max-arity from higher-arity call"
+              (lambda () (check-nested-calls-and-max-arity parser)))
+            (test-case #"byte-exact serialize/deserialize roundtrip on rich module"
+              (lambda () (check-serialize-deserialize-roundtrip-full parser)))
+            (test-case #"link-wasm-objects with descriptor/main stubs and tail-call feature"
+              (lambda () (check-link-wasm-objects-with-stubs parser)))
+            (test-case #"foo/foo_closure and bar/bar_closure collision freedom"
+              (lambda () (check-closure-name-collision-free parser)))
+            (test-case #"lifted-to-module-signature exports values and types"
+              (lambda () (check-lifted-module-signature parser)))
+            (test-case #"p2align, duplicate symbol, size, and backend error paths"
+              (lambda () (check-error-paths parser)))))])]))

@@ -1,0 +1,439 @@
+#:module (formats web-assembly-object-writer)
+#:import {
+  (bytes)
+  (data index-tree)
+  (data lifted-primitives)
+  (either)
+  (formats web-assembly)
+  (formats web-assembly-object)
+  (io)
+  (join-list)
+  (list)
+  (maybe)
+  (numbers)
+  (prim)
+  (tuples)
+}
+(export
+  (#:values serialize-wasm-object write-wasm-object-file))
+
+;; WebAssembly relocatable `.o` object serializer (tool-conventions `Linking.md`).
+;; Validates inputs and emits standard sections alongside single-pass Code/Data
+;; payload and relocation streams, `"linking"` v2 metadata, `"reloc.CODE"`,
+;; `"reloc.DATA"`, and `"target_features"`.
+(types)
+
+(define (valid-u32? [v : Int]) : Boolean
+  (and (<= 0 v) (<= v #xFFFFFFFF)))
+
+(define (valid-s32? [v : Int]) : Boolean
+  (and (<= (- 0 #x80000000) v) (<= v #x7FFFFFFF)))
+
+(define (validate-limits [lim : Limits]) : (Maybe Bytes)
+  (case lim
+    [(limits-min min)
+     (if (valid-u32? min)
+         (nothing)
+         (just #"Limits minimum out of u32 range"))]
+    [(limits-min-max min max)
+     (cond
+       [(or (not (valid-u32? min)) (not (valid-u32? max)))
+        (just #"Limits bound out of u32 range")]
+       [(> min max)
+        (just #"Limits minimum exceeds maximum")]
+       [else (nothing)])]))
+
+(define (validate-import [imp : Import]) : (Maybe Bytes)
+  (case imp
+    [(import _mod _name desc)
+     (case desc
+       [(function-import idx)
+        (if (valid-u32? idx)
+            (nothing)
+            (just #"Function import type index out of u32 range"))]
+       [(table-import _rt lim) (validate-limits lim)]
+       [(memory-import lim) (validate-limits lim)]
+       [(global-import _gt) (nothing)])]))
+
+(define (validate-const-expr-inst [inst : Instruction]) : (Maybe Bytes)
+  (case inst
+    [(const-i32-inst v)
+     (if (valid-s32? v)
+         (nothing)
+         (just #"i32.const value out of signed 32-bit range"))]
+    [(const-i64-inst _v) (nothing)]
+    [(global-get-inst idx)
+     (if (valid-u32? idx)
+         (nothing)
+         (just #"global.get index out of u32 range"))]
+    [_ (just #"Unsupported instruction in global constant expression")]))
+
+(define (validate-global [g : Global]) : (Maybe Bytes)
+  (case g
+    [(global _gt init)
+     (case init
+       [(empty) (just #"Empty constant expression")]
+       [(cons _ _) (find/maybe validate-const-expr-inst init)])]))
+
+(define (validate-non-overlapping-relocs
+          [sorted : (List WasmRelocation)]
+          [min-off : Int]) : (Maybe Bytes)
+  (case sorted
+    [(empty) (nothing)]
+    [(cons (wasm-relocation rtype offset _idx _addend) rest)
+     (if (< offset min-off)
+         (just #"Overlapping relocations in chunk")
+         (validate-non-overlapping-relocs rest (+ offset (wasm-reloc-byte-width rtype))))]))
+
+(define (validate-reloc [chunk-len : Int]) : (WasmRelocation -> (Maybe Bytes))
+  (lambda ([r : WasmRelocation]) : (Maybe Bytes)
+    (match-define (wasm-relocation rtype offset index addend) r)
+    (match-define width (wasm-reloc-byte-width rtype))
+    (cond
+      [(< offset 0)
+       (just #"Negative relocation offset")]
+      [(> offset chunk-len)
+       (just #"Relocation offset past end of chunk")]
+      [(> width (- chunk-len offset))
+       (just #"Relocation straddles chunk boundary")]
+      [(not (valid-u32? index))
+       (just #"Relocation symbol or type index out of u32 range")]
+      [(and (not (wasm-reloc-has-addend? rtype)) (not (= addend 0)))
+       (just #"Non-zero addend on relocation type without addend")]
+      [(and (wasm-reloc-has-s32-addend? rtype) (not (valid-s32? addend)))
+       (just #"32-bit relocation addend out of signed 32-bit range")]
+      [else (nothing)])))
+
+(define (validate-symbol
+          [func-imp-names : (IndexTree Bytes)]
+          [global-imp-names : (IndexTree Bytes)]) : (WasmSymbol -> (Maybe Bytes))
+  (lambda ([sym : WasmSymbol]) : (Maybe Bytes)
+    (case sym
+      [(wasm-func-symbol flags index name)
+       (cond
+         [(not (valid-u32? flags))
+          (just #"Function symbol flags out of u32 range")]
+         [(= (bitwise-and flags (wasm-sym-binding-mask)) (wasm-sym-binding-common))
+          (just #"WASM_SYM_BINDING_COMMON symbols are not supported")]
+         [(not (valid-u32? index))
+          (just #"Function symbol index out of u32 range")]
+         [(and (wasm-sym-undefined? flags) (not (wasm-sym-explicit-name? flags)))
+          (case (index-tree-ref func-imp-names index)
+            [(nothing)
+             (just #"Undefined function symbol index does not match a function import")]
+            [(just imp-name)
+             (if (bytes=? imp-name name)
+                 (nothing)
+                 (just #"Undefined function symbol name does not match import name without explicit-name flag"))])]
+         [else (nothing)])]
+      [(wasm-global-symbol flags index name)
+       (cond
+         [(not (valid-u32? flags))
+          (just #"Global symbol flags out of u32 range")]
+         [(= (bitwise-and flags (wasm-sym-binding-mask)) (wasm-sym-binding-common))
+          (just #"WASM_SYM_BINDING_COMMON symbols are not supported")]
+         [(not (valid-u32? index))
+          (just #"Global symbol index out of u32 range")]
+         [(and (wasm-sym-undefined? flags) (not (wasm-sym-explicit-name? flags)))
+          (case (index-tree-ref global-imp-names index)
+            [(nothing)
+             (just #"Undefined global symbol index does not match a global import")]
+            [(just imp-name)
+             (if (bytes=? imp-name name)
+                 (nothing)
+                 (just #"Undefined global symbol name does not match import name without explicit-name flag"))])]
+         [else (nothing)])]
+      [(wasm-data-symbol flags _name defined)
+       (cond
+         [(not (valid-u32? flags))
+          (just #"Data symbol flags out of u32 range")]
+         [(= (bitwise-and flags (wasm-sym-binding-mask)) (wasm-sym-binding-common))
+          (just #"WASM_SYM_BINDING_COMMON symbols are not supported")]
+         [else
+          (case defined
+            [(nothing)
+             (if (wasm-sym-undefined? flags)
+                 (nothing)
+                 (just #"Non-undefined data symbol missing definition"))]
+            [(just (wasm-data-symbol-def seg-idx offset size))
+             (cond
+               [(wasm-sym-undefined? flags)
+                (just #"Undefined data symbol cannot have definition")]
+               [(not (and (valid-u32? seg-idx) (and (valid-u32? offset) (valid-u32? size))))
+                (just #"Data symbol definition field out of u32 range")]
+               [else (nothing)])])])])))
+
+(define (encode-reloc-entry [r : WasmRelocation]) : (JoinList Bytes)
+  (match-define (wasm-relocation rtype offset index addend) r)
+  (match-define base
+    (varargs append-jl*
+      (single-jl (bytes/1 (u8 (wasm-reloc-type->code rtype))))
+      (unsigned-leb128 offset)
+      (unsigned-leb128 index)))
+  (if (wasm-reloc-has-addend? rtype)
+      (append-jl base (signed-leb128 addend))
+      base))
+
+(define (encode-segment-info [seg : WasmObjectDataSegment]) : (JoinList Bytes)
+  (match-define (wasm-object-data-segment name p2align flags _ _) seg)
+  (varargs append-jl*
+    (encode-name name)
+    (unsigned-leb128 p2align)
+    (unsigned-leb128 flags)))
+
+(define (encode-symbol-entry [sym : WasmSymbol]) : (JoinList Bytes)
+  (case sym
+    [(wasm-func-symbol flags index name)
+     (varargs append-jl*
+       (single-jl #"\x00")
+       (unsigned-leb128 flags)
+       (unsigned-leb128 index)
+       (if (or (not (wasm-sym-undefined? flags))
+               (wasm-sym-explicit-name? flags))
+           (encode-name name)
+           (empty-jl)))]
+    [(wasm-data-symbol flags name defined)
+     (match-define base
+       (varargs append-jl*
+         (single-jl #"\x01")
+         (unsigned-leb128 flags)
+         (encode-name name)))
+     (case defined
+       [(nothing) base]
+       [(just (wasm-data-symbol-def seg-idx offset size))
+        (varargs append-jl*
+          base
+          (unsigned-leb128 seg-idx)
+          (unsigned-leb128 offset)
+          (unsigned-leb128 size))])]
+    [(wasm-global-symbol flags index name)
+     (varargs append-jl*
+       (single-jl #"\x02")
+       (unsigned-leb128 flags)
+       (unsigned-leb128 index)
+       (if (or (not (wasm-sym-undefined? flags))
+               (wasm-sym-explicit-name? flags))
+           (encode-name name)
+           (empty-jl)))]))
+
+(define (encode-linking-section
+          [data-segments : (List WasmObjectDataSegment)]
+          [symbols : (List WasmSymbol)]) : (JoinList Bytes)
+  (match-define seg-subsec
+    (case data-segments
+      [(empty) (ann (JoinList Bytes) (empty-jl))]
+      [(cons _ _)
+       (cons-jl #"\x05"
+         (size-prefixed (encode-vector data-segments encode-segment-info)))]))
+  (match-define sym-subsec
+    (case symbols
+      [(empty) (ann (JoinList Bytes) (empty-jl))]
+      [(cons _ _)
+       (cons-jl #"\x08"
+         (size-prefixed (encode-vector symbols encode-symbol-entry)))]))
+  (encode-custom-section
+    #"linking"
+    (varargs append-jl* (unsigned-leb128 2) seg-subsec sym-subsec)))
+
+(define (encode-reloc-section
+          [sec-name : Bytes]
+          [target-sec-idx : Int]
+          [relocs : (List WasmRelocation)]) : (JoinList Bytes)
+  (case relocs
+    [(empty) (empty-jl)]
+    [(cons _ _)
+     (encode-custom-section
+       sec-name
+       (append-jl
+         (unsigned-leb128 target-sec-idx)
+         (encode-vector relocs encode-reloc-entry)))]))
+
+;; Shift each relocation in a per-chunk sorted list by `delta` and prepend onto `rev-acc`
+;; in a single tail-recursive pass without intermediate list allocations.
+(define (shift-prepend-relocs
+          [relocs : (List WasmRelocation)]
+          [delta : Int]
+          [rev-acc : (List WasmRelocation)]) : (List WasmRelocation)
+  (case relocs
+    [(empty) rev-acc]
+    [(cons (wasm-relocation rtype offset index addend) rest)
+     (shift-prepend-relocs
+       rest
+       delta
+       (cons (wasm-relocation rtype (+ offset delta) index addend) rev-acc))]))
+
+;; Validate functions, encode the Code section (ID 10), and collect sorted section-relative
+;; code relocations in a single pass.
+(define (encode-code-section-and-relocs [functions : (List WasmObjectFunction)])
+  : (Either Bytes (Tuple2 (JoinList Bytes) (List WasmRelocation)))
+  (case functions
+    [(empty) (right (tuple2 (empty-jl) (empty)))]
+    [(cons _ _)
+     (match-define count-bytes (unsigned-leb128-bytes (length functions)))
+     (encode-code-section-and-relocs/loop
+       functions
+       (bytes-length count-bytes)
+       (single-jl count-bytes)
+       (empty))]))
+
+(define (encode-code-section-and-relocs/loop
+          [functions : (List WasmObjectFunction)]
+          [payload-pos : Int]
+          [payload-jl : (JoinList Bytes)]
+          [rev-relocs : (List WasmRelocation)])
+  : (Either Bytes (Tuple2 (JoinList Bytes) (List WasmRelocation)))
+  (case functions
+    [(empty)
+     (right
+       (tuple2
+         (cons-jl #"\x0A" (cons-jl (unsigned-leb128-bytes payload-pos) payload-jl))
+         (reverse rev-relocs)))]
+    [(cons (wasm-object-function type-idx body relocs) rest)
+     (match-define body-len (bytes-length body))
+     (if (not (valid-u32? type-idx))
+         (left #"Function type index out of u32 range")
+         (case (find/maybe (validate-reloc body-len) relocs)
+           [(just err) (left err)]
+           [(nothing)
+            (match-define sorted-relocs (sort-relocs-by-offset relocs))
+            (case (validate-non-overlapping-relocs sorted-relocs 0)
+              [(just err) (left err)]
+              [(nothing)
+               (match-define size-bytes (unsigned-leb128-bytes body-len))
+               (match-define body-start (+ payload-pos (bytes-length size-bytes)))
+               (encode-code-section-and-relocs/loop
+                 rest
+                 (+ body-start body-len)
+                 (append-jl payload-jl (cons-jl size-bytes (single-jl body)))
+                 (shift-prepend-relocs sorted-relocs body-start rev-relocs))])]))]))
+
+;; Validate data segments, emit the Data section (ID 11), and collect sorted section-relative
+;; data relocations in a single pass with exact wire offsets derived directly from emitted headers.
+(define (encode-data-section-and-relocs [segs : (List WasmObjectDataSegment)])
+  : (Either Bytes (Tuple2 (JoinList Bytes) (List WasmRelocation)))
+  (case segs
+    [(empty) (right (tuple2 (empty-jl) (empty)))]
+    [(cons _ _)
+     (match-define count-bytes (unsigned-leb128-bytes (length segs)))
+     (encode-data-section-and-relocs/loop
+       segs
+       (bytes-length count-bytes)
+       0
+       (single-jl count-bytes)
+       (empty))]))
+
+(define (encode-data-section-and-relocs/loop
+          [segs : (List WasmObjectDataSegment)]
+          [payload-pos : Int]
+          [mem-offset : Int]
+          [payload-jl : (JoinList Bytes)]
+          [rev-relocs : (List WasmRelocation)])
+  : (Either Bytes (Tuple2 (JoinList Bytes) (List WasmRelocation)))
+  (case segs
+    [(empty)
+     (right
+       (tuple2
+         (cons-jl #"\x0B" (cons-jl (unsigned-leb128-bytes payload-pos) payload-jl))
+         (reverse rev-relocs)))]
+    [(cons (wasm-object-data-segment _name p2align flags bs relocs) rest)
+     (match-define data-len (bytes-length bs))
+     (cond
+       [(or (< p2align 0) (> p2align 30))
+        (left #"Data segment p2align out of range [0, 30]")]
+       [(not (valid-u32? flags))
+        (left #"Data segment flags out of u32 range")]
+       [(> mem-offset #xFFFFFFFF)
+        (left #"Data segment offset exceeds 32-bit address space")]
+       [else
+        (case (find/maybe (validate-reloc data-len) relocs)
+          [(just err) (left err)]
+          [(nothing)
+           (match-define sorted-relocs (sort-relocs-by-offset relocs))
+           (case (validate-non-overlapping-relocs sorted-relocs 0)
+             [(just err) (left err)]
+             [(nothing)
+              (match-define aligned-mem (round-up mem-offset (logical-shift-left 1 p2align)))
+              (match-define addr-space-size (logical-shift-left 1 32))
+              (cond
+                [(> aligned-mem #xFFFFFFFF)
+                 (left #"Aligned data segment offset exceeds 32-bit address space")]
+                [(> data-len (- addr-space-size aligned-mem))
+                 (left #"Data segment size overflows 32-bit address space")]
+                [else
+                 (match-define i32-mem-offset
+                   (if (> aligned-mem #x7FFFFFFF) (- aligned-mem addr-space-size) aligned-mem))
+                 (match-define offset-bytes (signed-leb128-bytes i32-mem-offset))
+                 (match-define size-bytes (unsigned-leb128-bytes data-len))
+                 (match-define header-len (+ 3 (+ (bytes-length offset-bytes) (bytes-length size-bytes))))
+                 (match-define data-start (+ payload-pos header-len))
+                 (encode-data-section-and-relocs/loop
+                   rest
+                   (+ data-start data-len)
+                   (+ aligned-mem data-len)
+                   (append-jl payload-jl
+                     (varargs join-list #"\x00\x41" offset-bytes #"\x0B" size-bytes bs))
+                   (shift-prepend-relocs sorted-relocs data-start rev-relocs))])])])])]))
+
+;; Validate and serialize a `WasmObject` into relocatable `.o` binary bytes.
+(define (serialize-wasm-object [obj : WasmObject]) : (Either Bytes Bytes)
+  (match-define (wasm-object types imports functions globals data-segments symbols features) obj)
+  (case (find/maybe validate-import imports)
+    [(just err) (left err)]
+    [(nothing)
+     (match-define func-imp-names (extract-func-import-names imports))
+     (match-define global-imp-names (extract-global-import-names imports))
+     (case (find/maybe validate-global globals)
+       [(just err) (left err)]
+       [(nothing)
+        (case (find/maybe (validate-symbol func-imp-names global-imp-names) symbols)
+          [(just err) (left err)]
+          [(nothing)
+           (case (encode-code-section-and-relocs functions)
+             [(left err) (left err)]
+             [(right (tuple2 code-section-jl code-relocs))
+              (case (encode-data-section-and-relocs data-segments)
+                [(left err) (left err)]
+                [(right (tuple2 data-section-jl data-relocs))
+                 (match-define has-types (case types [(empty) #f] [(cons _ _) #t]))
+                 (match-define has-imports (case imports [(empty) #f] [(cons _ _) #t]))
+                 (match-define has-funcs (case functions [(empty) #f] [(cons _ _) #t]))
+                 (match-define has-globals (case globals [(empty) #f] [(cons _ _) #t]))
+                 (match-define sec-idx 0)
+                 (match-define sec-idx (if has-types (+ sec-idx 1) sec-idx))
+                 (match-define sec-idx (if has-imports (+ sec-idx 1) sec-idx))
+                 (match-define sec-idx (if has-funcs (+ sec-idx 1) sec-idx))
+                 (match-define sec-idx (if has-globals (+ sec-idx 1) sec-idx))
+                 (match-define code-sec-idx sec-idx)
+                 (match-define sec-idx (if has-funcs (+ sec-idx 1) sec-idx))
+                 (match-define data-sec-idx sec-idx)
+                 (match-define func-type-indices
+                   (map (lambda ([f : WasmObjectFunction]) : LiftedInt
+                          (lifted-int (wasm-object-function-type-index f)))
+                        functions))
+                 (right
+                   (bytes-append
+                     (jl->list
+                       (varargs append-jl*
+                         (single-jl (wasm-magic-header))
+                         (encode-type-section types)
+                         (encode-import-section imports)
+                         (encode-function-type-indices-section func-type-indices)
+                         (encode-global-section globals)
+                         code-section-jl
+                         data-section-jl
+                         (encode-linking-section data-segments symbols)
+                         (encode-reloc-section #"reloc.CODE" code-sec-idx code-relocs)
+                         (encode-reloc-section #"reloc.DATA" data-sec-idx data-relocs)
+                         (encode-target-features-section features)))))])])])])]))
+
+;; Serializes `obj` and writes the resulting `.o` bytes to `output-file`.
+;; Returns `(nothing)` on success or `(just err)` if serialization fails.
+(define (write-wasm-object-file [obj : WasmObject] [output-file : Bytes]) : (Maybe Bytes)
+  (case (serialize-wasm-object obj)
+    [(left err) (just err)]
+    [(right obj-bytes)
+     (begin
+       (call-with-output-file/void output-file
+         (lambda ([p : OutputPort])
+           (write-all-bytes obj-bytes p)))
+       (nothing))]))

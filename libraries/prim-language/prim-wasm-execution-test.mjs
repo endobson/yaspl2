@@ -502,6 +502,36 @@ try {
     );
     console.log(`PASS [${label} rejects yasplos]: exit=${res.status}`);
   }
+
+  for (const [tool, exe, args] of [
+    ['prim-language-compiler', compiler, ['bogus', 'ignored.prim', path.join(tmpDir, 'ignored.o')]],
+    [
+      'prim-language-library-compiler',
+      libCompiler,
+      ['bogus', 'ignored.prim', path.join(tmpDir, 'ignored-lib.o')],
+    ],
+    ['linker', linker, ['bogus', path.join(tmpDir, 'ignored.wasm')]],
+  ]) {
+    const res = spawnSync(exe, args, { encoding: null, maxBuffer: 1024 * 1024 });
+    assert.equal(res.error, undefined, `Failed to spawn ${tool}: ${res.error}`);
+    assert.equal(res.signal, null, `${tool} killed by signal: ${res.signal}`);
+    assert.equal(res.status, 1, `${tool} expected exit 1 on bogus abi, got ${res.status}`);
+    assert.equal(res.stderr.toString('utf8'), 'Unknown abi: bogus\n');
+  }
+
+  const corruptObj = path.join(tmpDir, 'corrupt.o');
+  fs.writeFileSync(corruptObj, Buffer.from('not-wasm'));
+  const corruptRes = spawnSync(
+    linker,
+    ['wasm', path.join(tmpDir, 'corrupt.wasm'), corruptObj],
+    { encoding: null, maxBuffer: 1024 * 1024 },
+  );
+  assert.equal(corruptRes.error, undefined, `Failed to spawn linker: ${corruptRes.error}`);
+  assert.equal(corruptRes.signal, null, `linker killed by signal: ${corruptRes.signal}`);
+  assert.equal(corruptRes.status, 1, `linker expected exit 1 on corrupt object`);
+  const corruptStderr = corruptRes.stderr.toString('utf8');
+  assert.match(corruptStderr, /corrupt\.o:/);
+  assert.ok(corruptStderr.endsWith('\n'), `Expected trailing newline in stderr: ${corruptStderr}`);
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
