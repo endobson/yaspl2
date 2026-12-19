@@ -8,7 +8,20 @@
   "parser-structs.rkt"
   (only-in (submod "primitives.rkt" prim))
   racket/file
-  racket/runtime-path)
+  racket/runtime-path
+  (prefix-in ybytes: (only-in (submod "compiler-racketized.rkt" bytes) bytes-append))
+  (prefix-in yjl: (only-in (submod "compiler-racketized.rkt" join-list) jl->list))
+  (prefix-in ylist: (only-in (submod "compiler-racketized.rkt" list) empty cons))
+  (prefix-in wasm:
+             (only-in (submod "compiler-racketized.rkt" formats_web-assembly)
+                      signed-leb128
+                      signed-leb128/10
+                      const-i64-inst
+                      function
+                      function-type
+                      module
+                      no-start
+                      module->binary-bytes)))
 
 (define-runtime-path machine-structs-path "machine-structs.rkt")
 (define-runtime-path primitives-path "primitives.rkt")
@@ -340,4 +353,74 @@ YASPL
   (check-equal! "compiled panic error-sentinal?" (error-sentinal? (program-result-error-info panic-compiled-res)) #t)
   (check-equal! "compiled panic message" (exn-message (program-result-error-info panic-compiled-res)) "compiled-boom")
   (check-equal! "compiled panic stdout" (program-result-stdout panic-compiled-res) #"partial-out")
-  (check-equal! "compiled panic stderr" (program-result-stderr panic-compiled-res) #"partial-err"))
+  (check-equal! "compiled panic stderr" (program-result-stderr panic-compiled-res) #"partial-err")
+
+  ;; 8. Racket arbitrary-precision bignums normalize consistently across signed-leb128,
+  ;;    signed-leb128/10, and const-i64-inst emission
+  (define (wasm-sleb v)
+    (ybytes:bytes-append (yjl:jl->list (wasm:signed-leb128 v))))
+
+  (define (wasm-single-inst-bytes inst)
+    (define nil (ylist:empty))
+    (wasm:module->binary-bytes
+      (wasm:module
+        (ylist:cons (wasm:function-type nil nil) nil)
+        nil
+        (ylist:cons (wasm:function 0 nil (ylist:cons inst nil)) nil)
+        nil nil nil nil
+        (wasm:no-start)
+        nil nil)))
+
+  (define (expected-single-inst-module inst-bytes)
+    (define code-body (bytes-append #"\x00" inst-bytes #"\x0B"))
+    (define body-len (bytes-length code-body))
+    (bytes-append
+      #"\x00asm\x01\x00\x00\x00"
+      #"\x01\x04\x01\x60\x00\x00"
+      #"\x03\x02\x01\x00"
+      #"\x0A" (bytes (+ body-len 2)) #"\x01" (bytes body-len) code-body))
+
+  (check-equal! "wasm sleb #x8000000000000000"
+                (wasm-sleb #x8000000000000000)
+                #"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x7F")
+  (check-equal! "wasm sleb -#x8000000000000000"
+                (wasm-sleb (- #x8000000000000000))
+                #"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x7F")
+  (check-equal! "wasm sleb #xFFFFFFFFFFFFFFFF"
+                (wasm-sleb #xFFFFFFFFFFFFFFFF)
+                #"\x7F")
+  (check-equal! "wasm sleb -1"
+                (wasm-sleb -1)
+                #"\x7F")
+  (check-equal! "wasm sleb #xCAFEBABE00000000"
+                (wasm-sleb #xCAFEBABE00000000)
+                #"\x80\x80\x80\x80\xE0\xD7\xAE\xFF\x4A")
+  (check-equal! "wasm sleb #x7FFFFFFFFFFFFFFF"
+                (wasm-sleb #x7FFFFFFFFFFFFFFF)
+                #"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x00")
+
+  (check-equal! "wasm sleb10 #x8000000000000000"
+                (wasm:signed-leb128/10 #x8000000000000000)
+                #"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x7F")
+  (check-equal! "wasm sleb10 #xFFFFFFFFFFFFFFFF"
+                (wasm:signed-leb128/10 #xFFFFFFFFFFFFFFFF)
+                #"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x7F")
+  (check-equal! "wasm sleb10 #xCAFEBABE00000000"
+                (wasm:signed-leb128/10 #xCAFEBABE00000000)
+                #"\x80\x80\x80\x80\xE0\xD7\xAE\xFF\xCA\x7F")
+  (check-equal! "wasm sleb10 #x7FFFFFFFFFFFFFFF"
+                (wasm:signed-leb128/10 #x7FFFFFFFFFFFFFFF)
+                #"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x00")
+
+  (check-equal! "wasm const-i64 #x8000000000000000"
+                (wasm-single-inst-bytes (wasm:const-i64-inst #x8000000000000000))
+                (expected-single-inst-module #"\x42\x80\x80\x80\x80\x80\x80\x80\x80\x80\x7F"))
+  (check-equal! "wasm const-i64 #xFFFFFFFFFFFFFFFF"
+                (wasm-single-inst-bytes (wasm:const-i64-inst #xFFFFFFFFFFFFFFFF))
+                (expected-single-inst-module #"\x42\x7F"))
+  (check-equal! "wasm const-i64 #xCAFEBABE00000000"
+                (wasm-single-inst-bytes (wasm:const-i64-inst #xCAFEBABE00000000))
+                (expected-single-inst-module #"\x42\x80\x80\x80\x80\xE0\xD7\xAE\xFF\x4A"))
+  (check-equal! "wasm const-i64 #x7FFFFFFFFFFFFFFF"
+                (wasm-single-inst-bytes (wasm:const-i64-inst #x7FFFFFFFFFFFFFFF))
+                (expected-single-inst-module #"\x42\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x00")))
