@@ -413,10 +413,18 @@
                (varargs list (wasm-relocation (r-wasm-memory-addr-i64) 0 0 5))))))]
        [_ (just (failure #"Expected 2 data segments"))])]))
 
-(define (check-serialize-fails [obj : WasmObject]) : (-> (Maybe FailedAssertion))
+(define (check-serialize-fails [obj : WasmObject] [expected : Bytes])
+  : (-> (Maybe FailedAssertion))
   (lambda ()
     (case (serialize-wasm-object obj)
-      [(left _) (nothing)]
+      [(left err)
+       (if (bytes-contains? err expected)
+           (nothing)
+           (just
+             (failure
+               (bytes-append
+                 (varargs list #"Expected serialize error containing \"" expected
+                               #"\", got \"" err #"\"")))))]
       [(right _) (just (failure #"Expected serialization error"))])))
 
 (define (base-valid-object) : WasmObject
@@ -429,119 +437,253 @@
     (empty)
     (empty)))
 
-(define (test-serialization-errors) : (Maybe FailedAssertion)
+(define (test-4gib-p2align-roundtrip) : (Maybe FailedAssertion)
+  (match-define base (base-valid-object))
+  (match-define (wasm-object ts imps fs gs _segs syms feats) base)
+  (match-define segs
+    (varargs list
+      (wasm-object-data-segment #".data0" 30 0 #"a" (empty))
+      (wasm-object-data-segment #".data1" 30 0 #"b" (empty))
+      (wasm-object-data-segment #".data2" 30 0 #"cccccccc"
+        (varargs list (wasm-relocation (r-wasm-memory-addr-i64) 0 0 2147483648)))
+      (wasm-object-data-segment #".data3" 30 0 #"dddd"
+        (varargs list (wasm-relocation (r-wasm-memory-addr-i32) 0 0 (- 0 2147483648))))))
+  (match-define obj (wasm-object ts imps fs gs segs syms feats))
+  (case (serialize-wasm-object obj)
+    [(left err) (just (failure err))]
+    [(right bs)
+     (case (deserialize-wasm-object bs)
+       [(left err) (just (failure err))]
+       [(right roundtripped)
+        (check-complex-segs (wasm-object-data-segments roundtripped) segs)])]))
+
+(define (test-serialization-symbol-segment-errors) : (Maybe FailedAssertion)
   (match-define base (base-valid-object))
   (match-define (wasm-object ts imps fs gs segs _syms feats) base)
   (match-define sdef (just (wasm-data-symbol-def 0 0 4)))
   (match-define common-flag (bitwise-ior (wasm-sym-binding-global) 3))
+  (match-define with-func-imp
+    (varargs list (import #"env" #"real_fn" (function-import 0))))
+  (match-define with-glob-imp
+    (varargs list (import #"env" #"real_glob" (global-import (global-type #f (i32))))))
   ((and-check
      (varargs list
        ;; Symbol validation errors
        (check-serialize-fails
          (wasm-object ts imps fs gs segs
-           (varargs list (wasm-data-symbol (wasm-sym-undefined) #"bad" sdef)) feats))
+           (varargs list (wasm-data-symbol (wasm-sym-undefined) #"bad" sdef)) feats)
+         #"Undefined data symbol cannot have definition")
        (check-serialize-fails
          (wasm-object ts imps fs gs segs
-           (varargs list (wasm-data-symbol (wasm-sym-binding-global) #"bad" (nothing))) feats))
+           (varargs list (wasm-data-symbol (wasm-sym-binding-global) #"bad" (nothing))) feats)
+         #"Non-undefined data symbol missing definition")
        (check-serialize-fails
          (wasm-object ts imps fs gs segs
-           (varargs list (wasm-data-symbol common-flag #"bad" sdef)) feats))
+           (varargs list (wasm-data-symbol common-flag #"bad" sdef)) feats)
+         #"WASM_SYM_BINDING_COMMON symbols are not supported")
        (check-serialize-fails
          (wasm-object ts imps fs gs segs
-           (varargs list (wasm-func-symbol (- 0 1) 0 #"bad")) feats))
+           (varargs list (wasm-data-symbol (bitwise-ior common-flag (wasm-sym-undefined)) #"bad" (nothing))) feats)
+         #"WASM_SYM_BINDING_COMMON symbols are not supported")
        (check-serialize-fails
          (wasm-object ts imps fs gs segs
-           (varargs list (wasm-func-symbol 0 4294967296 #"bad")) feats))
+           (varargs list (wasm-func-symbol common-flag 0 #"bad")) feats)
+         #"WASM_SYM_BINDING_COMMON symbols are not supported")
        (check-serialize-fails
          (wasm-object ts imps fs gs segs
-           (varargs list (wasm-global-symbol 0 (- 0 1) #"bad")) feats))
+           (varargs list (wasm-global-symbol common-flag 0 #"bad")) feats)
+         #"WASM_SYM_BINDING_COMMON symbols are not supported")
        (check-serialize-fails
          (wasm-object ts imps fs gs segs
-           (varargs list (wasm-data-symbol 0 #"bad" (just (wasm-data-symbol-def (- 0 1) 0 4)))) feats))
+           (varargs list (wasm-func-symbol (- 0 1) 0 #"bad")) feats)
+         #"Function symbol flags out of u32 range")
+       (check-serialize-fails
+         (wasm-object ts imps fs gs segs
+           (varargs list (wasm-func-symbol 0 4294967296 #"bad")) feats)
+         #"Function symbol index out of u32 range")
+       (check-serialize-fails
+         (wasm-object ts imps fs gs segs
+           (varargs list (wasm-func-symbol (wasm-sym-undefined) 0 #"missing_imp")) feats)
+         #"Undefined function symbol index does not match a function import")
+       (check-serialize-fails
+         (wasm-object ts with-func-imp fs gs segs
+           (varargs list (wasm-func-symbol (wasm-sym-undefined) 0 #"wrong_name")) feats)
+         #"Undefined function symbol name does not match import name without explicit-name flag")
+       (check-serialize-fails
+         (wasm-object ts imps fs gs segs
+           (varargs list (wasm-global-symbol 0 (- 0 1) #"bad")) feats)
+         #"Global symbol index out of u32 range")
+       (check-serialize-fails
+         (wasm-object ts imps fs gs segs
+           (varargs list (wasm-global-symbol (wasm-sym-undefined) 0 #"missing_imp")) feats)
+         #"Undefined global symbol index does not match a global import")
+       (check-serialize-fails
+         (wasm-object ts with-glob-imp fs gs segs
+           (varargs list (wasm-global-symbol (wasm-sym-undefined) 0 #"wrong_name")) feats)
+         #"Undefined global symbol name does not match import name without explicit-name flag")
+       (check-serialize-fails
+         (wasm-object ts imps fs gs segs
+           (varargs list (wasm-data-symbol 0 #"bad" (just (wasm-data-symbol-def (- 0 1) 0 4)))) feats)
+         #"Data symbol definition field out of u32 range")
        ;; Data segment errors
        (check-serialize-fails
          (wasm-object ts imps fs gs
            (varargs list (wasm-object-data-segment #".data" (- 0 1) 0 #"a" (empty)))
-           (empty) feats))
+           (empty) feats)
+         #"Data segment p2align out of range [0, 30]")
        (check-serialize-fails
          (wasm-object ts imps fs gs
            (varargs list (wasm-object-data-segment #".data" 31 0 #"a" (empty)))
-           (empty) feats))
+           (empty) feats)
+         #"Data segment p2align out of range [0, 30]")
        (check-serialize-fails
          (wasm-object ts imps fs gs
            (varargs list (wasm-object-data-segment #".data" 0 (- 0 1) #"a" (empty)))
-           (empty) feats))
+           (empty) feats)
+         #"Data segment flags out of u32 range")
        (check-serialize-fails
          (wasm-object ts imps fs gs
            (varargs list
              (wasm-object-data-segment #".data" 30 0 #"a" (empty))
              (wasm-object-data-segment #".data" 30 0 #"b" (empty))
-             (wasm-object-data-segment #".data" 30 0 #"c" (empty)))
-           (empty) feats))
+             (wasm-object-data-segment #".data" 30 0 #"c" (empty))
+             (wasm-object-data-segment #".data" 30 0 #"d" (empty))
+             (wasm-object-data-segment #".data" 30 0 #"e" (empty)))
+           (empty) feats)
+         #"Aligned data segment offset exceeds 32-bit address space")))))
+
+(define (test-serialization-reloc-global-errors) : (Maybe FailedAssertion)
+  (match-define base (base-valid-object))
+  (match-define (wasm-object ts imps fs gs segs _syms feats) base)
+  ((and-check
+     (varargs list
        ;; Relocation errors
        (check-serialize-fails
          (wasm-object ts imps
            (varargs list
              (wasm-object-function 0 #"\x00\x10\x00\x00\x00\x00\x00\x0B"
                (varargs list (wasm-relocation (r-wasm-function-index-leb) (- 0 1) 0 0))))
-           gs segs (empty) feats))
+           gs segs (empty) feats)
+         #"Negative relocation offset")
        (check-serialize-fails
          (wasm-object ts imps
            (varargs list
              (wasm-object-function 0 #"\x00\x0B"
                (varargs list (wasm-relocation (r-wasm-function-index-leb) 0 0 0))))
-           gs segs (empty) feats))
+           gs segs (empty) feats)
+         #"Relocation straddles chunk boundary")
+       (check-serialize-fails
+         (wasm-object ts imps
+           (varargs list
+             (wasm-object-function 0 #"\x00\x10\x00\x00\x00\x00\x00\x00\x00\x0B"
+               (varargs list
+                 (wasm-relocation (r-wasm-function-index-leb) 3 0 0)
+                 (wasm-relocation (r-wasm-function-index-leb) 1 0 0))))
+           gs segs (empty) feats)
+         #"Overlapping relocations in chunk")
        (check-serialize-fails
          (wasm-object ts imps fs gs
            (varargs list
              (wasm-object-data-segment #".data" 2 0 #"abcd"
                (varargs list (wasm-relocation (r-wasm-memory-addr-i32) 1 0 0))))
-           (empty) feats))
+           (empty) feats)
+         #"Relocation straddles chunk boundary")
        (check-serialize-fails
          (wasm-object ts imps fs gs
            (varargs list
              (wasm-object-data-segment #".data" 2 0 #"abcd"
                (varargs list (wasm-relocation (r-wasm-memory-addr-i32) 0 4294967296 0))))
-           (empty) feats))
+           (empty) feats)
+         #"Relocation symbol or type index out of u32 range")
+       (check-serialize-fails
+         (wasm-object ts imps fs gs
+           (varargs list
+             (wasm-object-data-segment #".data" 2 0 #"abcd"
+               (varargs list (wasm-relocation (r-wasm-memory-addr-i32) 0 0 2147483648))))
+           (empty) feats)
+         #"32-bit relocation addend out of signed 32-bit range")
+       (check-serialize-fails
+         (wasm-object ts imps fs gs
+           (varargs list
+             (wasm-object-data-segment #".data" 2 0 #"abcdefgh"
+               (varargs list
+                 ;; Construct -2147483649 via shift so the x86-64 compiler doesn't fold a negative imm64.
+                 (wasm-relocation (r-wasm-memory-addr-leb) 0 0 (- 0 (+ (logical-shift-left 1 31) 1))))))
+           (empty) feats)
+         #"32-bit relocation addend out of signed 32-bit range")
+       (check-serialize-fails
+         (wasm-object ts imps fs gs
+           (varargs list
+             (wasm-object-data-segment #".data" 2 0 #"abcdefgh"
+               (varargs list
+                 (wasm-relocation (r-wasm-memory-addr-i32) 0 0 0)
+                 (wasm-relocation (r-wasm-memory-addr-i32) 2 0 0))))
+           (empty) feats)
+         #"Overlapping relocations in chunk")
        (check-serialize-fails
          (wasm-object ts imps
            (varargs list
              (wasm-object-function 0 #"\x00\x10\x00\x00\x00\x00\x00\x0B"
                (varargs list (wasm-relocation (r-wasm-function-index-leb) 2 0 1))))
-           gs segs (empty) feats))
+           gs segs (empty) feats)
+         #"Non-zero addend on relocation type without addend")
        ;; Function / global / import validation errors
        (check-serialize-fails
          (wasm-object ts imps
            (varargs list (wasm-object-function (- 0 1) #"\x00\x0B" (empty)))
-           gs segs (empty) feats))
+           gs segs (empty) feats)
+         #"Function type index out of u32 range")
+       (check-serialize-fails
+         (wasm-object ts imps fs
+           (varargs list (global (global-type #t (i32)) (empty)))
+           segs (empty) feats)
+         #"Empty constant expression")
        (check-serialize-fails
          (wasm-object ts imps fs
            (varargs list (global (global-type #t (i32)) (varargs list (nop-inst))))
-           segs (empty) feats))
+           segs (empty) feats)
+         #"Unsupported instruction in global constant expression")
        (check-serialize-fails
          (wasm-object ts imps fs
            (varargs list (global (global-type #t (i32)) (varargs list (const-i32-inst 2147483648))))
-           segs (empty) feats))
+           segs (empty) feats)
+         #"i32.const value out of signed 32-bit range")
        (check-serialize-fails
          (wasm-object ts imps fs
            (varargs list (global (global-type #t (i32)) (varargs list (global-get-inst (- 0 1)))))
-           segs (empty) feats))
+           segs (empty) feats)
+         #"global.get index out of u32 range")
        (check-serialize-fails
          (wasm-object ts
            (varargs list (import #"m" #"f" (function-import (- 0 1))))
-           fs gs segs (empty) feats))
+           fs gs segs (empty) feats)
+         #"Function import type index out of u32 range")
        (check-serialize-fails
          (wasm-object ts
            (varargs list (import #"m" #"mem" (memory-import (limits-min-max 4 2))))
-           fs gs segs (empty) feats))))))
+           fs gs segs (empty) feats)
+         #"Limits minimum exceeds maximum")))))
 
-(define (check-error [bs : Bytes]) : (-> (Maybe FailedAssertion))
+(define (test-serialization-errors) : (Maybe FailedAssertion)
+  ((and-check
+     (varargs list
+       test-serialization-symbol-segment-errors
+       test-serialization-reloc-global-errors))))
+
+(define (check-error [bs : Bytes] [expected : Bytes]) : (-> (Maybe FailedAssertion))
   (lambda ()
     (case (deserialize-wasm-object bs)
-      [(left _) (nothing)]
+      [(left err)
+       (if (bytes-contains? err expected)
+           (nothing)
+           (just
+             (failure
+               (bytes-append
+                 (varargs list #"Expected deserialize error containing \"" expected
+                               #"\", got \"" err #"\"")))))]
       [(right _) (just (failure #"Expected deserialization error"))])))
 
-(define (test-invalid-inputs) : (Maybe FailedAssertion)
+(define (test-invalid-section-inputs) : (Maybe FailedAssertion)
   (match-define non-linking-wasm
     (module->binary-bytes
       (module
@@ -555,26 +697,6 @@
       (varargs list
         #"\x00asm\x01\x00\x00\x00"
         (encode-raw-custom-bytes #"linking" #"\x01"))))
-  ;; CODE relocation straddling section end (section payload len=5, offset=2 + width=5 > 5)
-  (match-define oob-reloc
-    (bytes-append
-      (varargs list
-        #"\x00asm\x01\x00\x00\x00"
-        #"\x01\x04\x01\x60\x00\x00"
-        #"\x03\x02\x01\x00"
-        #"\x0A\x05\x01\x03\x00\x01\x0B"
-        (encode-raw-custom-bytes #"linking" #"\x02")
-        (encode-raw-custom-bytes #"reloc.CODE" #"\x02\x01\x00\x02\x00"))))
-  ;; CODE relocation landing inside chunk header (offset 0 < body-start 2)
-  (match-define header-reloc
-    (bytes-append
-      (varargs list
-        #"\x00asm\x01\x00\x00\x00"
-        #"\x01\x04\x01\x60\x00\x00"
-        #"\x03\x02\x01\x00"
-        #"\x0A\x09\x01\x07\x00\x10\x00\x00\x00\x00\x0B"
-        (encode-raw-custom-bytes #"linking" #"\x02")
-        (encode-raw-custom-bytes #"reloc.CODE" #"\x02\x01\x00\x00\x00"))))
   ;; Truncated LEB128 inside non-final section (Type section has count=0x80 and stops at sec-end before linking)
   (match-define truncated-section-leb
     (bytes-append
@@ -588,6 +710,9 @@
   ;; Section size > u32
   (match-define sec-size-gt-u32
     #"\x00asm\x01\x00\x00\x00\x01\x80\x80\x80\x80\x10")
+  ;; Overlong 6-byte u32 LEB128 section size encoding of 0
+  (match-define sec-size-overlong-u32
+    #"\x00asm\x01\x00\x00\x00\x01\x80\x80\x80\x80\x80\x00")
   ;; Invalid section ID 14
   (match-define invalid-sec-id
     (bytes-append
@@ -613,12 +738,75 @@
         #"\x00asm\x01\x00\x00\x00"
         (encode-raw-custom-bytes #"linking" #"\x02")
         (encode-raw-custom-bytes #"linking" #"\x02"))))
+  ;; Duplicate target_features section
+  (match-define dup-target-features-sec
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        (encode-raw-custom-bytes #"linking" #"\x02")
+        (encode-raw-custom-bytes #"target_features" #"\x00")
+        (encode-raw-custom-bytes #"target_features" #"\x00"))))
+  ((and-check
+     (varargs list
+       (check-error #"" #"Wasm object too short")
+       (check-error #"notwasm!" #"Invalid Wasm object magic/version header")
+       (check-error #"\x00asm\x02\x00\x00\x00" #"Invalid Wasm object magic/version header")
+       (check-error non-linking-wasm #"Wasm object missing linking section")
+       (check-error bad-linking-ver #"Unsupported Wasm linking section version")
+       (check-error truncated-section-leb #"Unexpected EOF reading u32 LEB128")
+       (check-error sec-size-bit63 #"Unsigned LEB128 overflow for u32")
+       (check-error sec-size-gt-u32 #"Unsigned LEB128 overflow for u32")
+       (check-error sec-size-overlong-u32 #"Unsigned LEB128 overflow for u32")
+       (check-error invalid-sec-id #"Invalid Wasm section ID")
+       (check-error dup-type-sec #"Out-of-order or duplicate Wasm section")
+       (check-error out-of-order-sec #"Out-of-order or duplicate Wasm section")
+       (check-error dup-linking-sec #"Duplicate linking section")
+       (check-error dup-target-features-sec #"Duplicate target_features section")))))
+
+(define (test-invalid-linking-reloc-inputs) : (Maybe FailedAssertion)
+  ;; CODE relocation straddling section end (section payload len=5, offset=2 + width=5 > 5)
+  (match-define oob-reloc
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        #"\x01\x04\x01\x60\x00\x00"
+        #"\x03\x02\x01\x00"
+        #"\x0A\x05\x01\x03\x00\x01\x0B"
+        (encode-raw-custom-bytes #"linking" #"\x02")
+        (encode-raw-custom-bytes #"reloc.CODE" #"\x02\x01\x00\x02\x00"))))
+  ;; CODE relocation landing inside chunk header (offset 0 < body-start 2)
+  (match-define header-reloc
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        #"\x01\x04\x01\x60\x00\x00"
+        #"\x03\x02\x01\x00"
+        #"\x0A\x09\x01\x07\x00\x10\x00\x00\x00\x00\x0B"
+        (encode-raw-custom-bytes #"linking" #"\x02")
+        (encode-raw-custom-bytes #"reloc.CODE" #"\x02\x01\x00\x00\x00"))))
+  ;; Overlapping relocations in reloc.CODE (offsets 2 and 4 with width 5)
+  (match-define overlapping-code-relocs
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        #"\x01\x04\x01\x60\x00\x00"
+        #"\x03\x02\x01\x00"
+        #"\x0A\x0C\x01\x0A\x00\x10\x00\x00\x00\x00\x00\x00\x00\x0B"
+        (encode-raw-custom-bytes #"linking" #"\x02")
+        (encode-raw-custom-bytes #"reloc.CODE" #"\x02\x02\x00\x02\x00\x00\x04\x00"))))
   ;; Duplicate WASM_SEGMENT_INFO subsection
   (match-define dup-seg-info
     (bytes-append
       (varargs list
         #"\x00asm\x01\x00\x00\x00"
         (encode-raw-custom-bytes #"linking" #"\x02\x05\x01\x00\x05\x01\x00"))))
+  ;; Out-of-range p2align=31 in WASM_SEGMENT_INFO
+  (match-define bad-seg-p2align
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        #"\x0B\x07\x01\x00\x41\x00\x0B\x01\x61"
+        (encode-raw-custom-bytes #"linking" #"\x02\x05\x05\x01\x01a\x1F\x00"))))
   ;; Duplicate WASM_SYMBOL_TABLE subsection
   (match-define dup-sym-table
     (bytes-append
@@ -642,6 +830,17 @@
         #"\x00asm\x01\x00\x00\x00"
         (encode-raw-custom-bytes #"linking" #"\x02")
         (encode-raw-custom-bytes #"reloc.CODE" #"\x00\x00"))))
+  ;; Duplicate reloc.CODE sections targeting the same section
+  (match-define dup-reloc-code
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        #"\x01\x04\x01\x60\x00\x00"
+        #"\x03\x02\x01\x00"
+        #"\x0A\x03\x01\x01\x0B"
+        (encode-raw-custom-bytes #"linking" #"\x02")
+        (encode-raw-custom-bytes #"reloc.CODE" #"\x02\x00")
+        (encode-raw-custom-bytes #"reloc.CODE" #"\x02\x00"))))
   ;; reloc.DATA targeting Type section
   (match-define reloc-data-wrong-target
     (bytes-append
@@ -659,12 +858,75 @@
         #"\x01\x04\x01\x60\x00\x00"
         (encode-raw-custom-bytes #"linking" #"\x02")
         (encode-raw-custom-bytes #"reloc.TYPE" #"\x00\x00"))))
+  ;; 32-bit memory reloc addend out of s32 range (2147483648)
+  (match-define bad-s32-reloc-addend
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        #"\x0B\x0A\x01\x00\x41\x00\x0B\x04abcd"
+        (encode-raw-custom-bytes #"linking" #"\x02")
+        (encode-raw-custom-bytes #"reloc.DATA" #"\x00\x01\x05\x06\x00\x80\x80\x80\x80\x08"))))
+  ;; 32-bit memory reloc addend with overlong 6-byte encoding of 0
+  (match-define overlong-s32-reloc-addend
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        #"\x0B\x0A\x01\x00\x41\x00\x0B\x04abcd"
+        (encode-raw-custom-bytes #"linking" #"\x02")
+        (encode-raw-custom-bytes #"reloc.DATA" #"\x00\x01\x05\x06\x00\x80\x80\x80\x80\x80\x00"))))
+  ;; 32-bit memory reloc addend below s32 minimum (-2147483649)
+  (match-define neg-oob-s32-reloc-addend
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        #"\x0B\x0A\x01\x00\x41\x00\x0B\x04abcd"
+        (encode-raw-custom-bytes #"linking" #"\x02")
+        (encode-raw-custom-bytes #"reloc.DATA" #"\x00\x01\x05\x06\x00\xFF\xFF\xFF\xFF\x77"))))
+  ((and-check
+     (varargs list
+       (check-error oob-reloc #"Relocation straddles chunk boundary")
+       (check-error header-reloc #"Relocation offset lies before chunk in section")
+       (check-error overlapping-code-relocs #"Overlapping relocations in section")
+       (check-error dup-seg-info #"Duplicate WASM_SEGMENT_INFO subsection")
+       (check-error bad-seg-p2align #"Data segment p2align out of range [0, 30]")
+       (check-error dup-sym-table #"Duplicate WASM_SYMBOL_TABLE subsection")
+       (check-error reloc-code-wrong-target #"reloc.CODE targets missing or non-Code section")
+       (check-error reloc-code-missing-code #"reloc.CODE targets missing or non-Code section")
+       (check-error dup-reloc-code #"Duplicate relocation section for target")
+       (check-error reloc-data-wrong-target #"reloc.DATA targets missing or non-Data section")
+       (check-error reloc-unsupported-target #"Unsupported or mismatched reloc section target")
+       (check-error bad-s32-reloc-addend #"Signed LEB128 overflow for s32")
+       (check-error overlong-s32-reloc-addend #"Signed LEB128 overflow for s32")
+       (check-error neg-oob-s32-reloc-addend #"Signed LEB128 overflow for s32")))))
+
+(define (test-invalid-symbol-const-inputs) : (Maybe FailedAssertion)
   ;; Global with out-of-range i32.const (2147483648 = 0x80 0x80 0x80 0x80 0x08)
   (match-define bad-const-i32
     (bytes-append
       (varargs list
         #"\x00asm\x01\x00\x00\x00"
         #"\x06\x0A\x01\x7F\x00\x41\x80\x80\x80\x80\x08\x0B"
+        (encode-raw-custom-bytes #"linking" #"\x02"))))
+  ;; Global with overlong 6-byte s32 i32.const (0 encoded as 6 bytes)
+  (match-define overlong-const-i32
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        #"\x06\x0B\x01\x7F\x00\x41\x80\x80\x80\x80\x80\x00\x0B"
+        (encode-raw-custom-bytes #"linking" #"\x02"))))
+  ;; Global with empty constant expression (just 0x0B)
+  (match-define empty-const-global
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        #"\x06\x04\x01\x7F\x00\x0B"
+        (encode-raw-custom-bytes #"linking" #"\x02"))))
+  ;; Active Data segment mode 0 with empty offset constant expression (just 0x0B)
+  (match-define empty-const-data
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        #"\x0B\x05\x01\x00\x0B\x01a"
         (encode-raw-custom-bytes #"linking" #"\x02"))))
   ;; Import memory limits with min=5 > max=2
   (match-define bad-limits-minmax
@@ -678,13 +940,29 @@
     (bytes-append
       (varargs list
         #"\x00asm\x01\x00\x00\x00"
-        (encode-raw-custom-bytes #"linking" #"\x02\x08\x03\x01\x00\x10\x00"))))
+        (encode-raw-custom-bytes #"linking" #"\x02\x08\x04\x01\x00\x10\x00"))))
   ;; Undefined global symbol with out-of-bounds import index 0 (no imports)
   (match-define oob-glob-sym-import
     (bytes-append
       (varargs list
         #"\x00asm\x01\x00\x00\x00"
-        (encode-raw-custom-bytes #"linking" #"\x02\x08\x03\x01\x02\x10\x00"))))
+        (encode-raw-custom-bytes #"linking" #"\x02\x08\x04\x01\x02\x10\x00"))))
+  ;; WASM_SYM_BINDING_COMMON (3) on function, global, and undefined data symbols
+  (match-define common-func-sym
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        (encode-raw-custom-bytes #"linking" #"\x02\x08\x06\x01\x00\x03\x00\x01a"))))
+  (match-define common-glob-sym
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        (encode-raw-custom-bytes #"linking" #"\x02\x08\x06\x01\x02\x03\x00\x01a"))))
+  (match-define common-undef-data-sym
+    (bytes-append
+      (varargs list
+        #"\x00asm\x01\x00\x00\x00"
+        (encode-raw-custom-bytes #"linking" #"\x02\x08\x05\x01\x01\x13\x01a"))))
   ;; Mismatched Function (1) and Code (0) counts
   (match-define mismatched-func-code
     (bytes-append
@@ -709,38 +987,32 @@
         (encode-raw-custom-bytes #"target_features" #"\x01\x3F\x03foo"))))
   ((and-check
      (varargs list
-       (check-error #"")
-       (check-error #"notwasm!")
-       (check-error #"\x00asm\x02\x00\x00\x00")
-       (check-error non-linking-wasm)
-       (check-error bad-linking-ver)
-       (check-error oob-reloc)
-       (check-error header-reloc)
-       (check-error truncated-section-leb)
-       (check-error sec-size-bit63)
-       (check-error sec-size-gt-u32)
-       (check-error invalid-sec-id)
-       (check-error dup-type-sec)
-       (check-error out-of-order-sec)
-       (check-error dup-linking-sec)
-       (check-error dup-seg-info)
-       (check-error dup-sym-table)
-       (check-error reloc-code-wrong-target)
-       (check-error reloc-code-missing-code)
-       (check-error reloc-data-wrong-target)
-       (check-error reloc-unsupported-target)
-       (check-error bad-const-i32)
-       (check-error bad-limits-minmax)
-       (check-error oob-func-sym-import)
-       (check-error oob-glob-sym-import)
-       (check-error mismatched-func-code)
-       (check-error mismatched-data-seginfo)
-       (check-error bad-target-feature-prefix)))))
+       (check-error bad-const-i32 #"Signed LEB128 overflow for s32")
+       (check-error overlong-const-i32 #"Signed LEB128 overflow for s32")
+       (check-error empty-const-global #"Empty constant expression")
+       (check-error empty-const-data #"Empty constant expression")
+       (check-error bad-limits-minmax #"Limits minimum exceeds maximum")
+       (check-error oob-func-sym-import #"Function import index out of bounds for symbol")
+       (check-error oob-glob-sym-import #"Global import index out of bounds for symbol")
+       (check-error common-func-sym #"WASM_SYM_BINDING_COMMON symbols are not supported")
+       (check-error common-glob-sym #"WASM_SYM_BINDING_COMMON symbols are not supported")
+       (check-error common-undef-data-sym #"WASM_SYM_BINDING_COMMON symbols are not supported")
+       (check-error mismatched-func-code #"Mismatched counts between Function and Code sections")
+       (check-error mismatched-data-seginfo #"Mismatched counts between Data section and WASM_SEGMENT_INFO")
+       (check-error bad-target-feature-prefix #"Invalid target_features prefix byte")))))
+
+(define (test-invalid-inputs) : (Maybe FailedAssertion)
+  ((and-check
+     (varargs list
+       test-invalid-section-inputs
+       test-invalid-linking-reloc-inputs
+       test-invalid-symbol-const-inputs))))
 
 (define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
   (yunit/main stderr
     (varargs list
       (test-case #"complex wasm object roundtrip" test-complex-roundtrip)
+      (test-case #"4 GiB p2align=30 roundtrip" test-4gib-p2align-roundtrip)
       (test-case #"minimal wasm object roundtrip" test-minimal-object)
       (test-case #"unsorted relocs canonicalized" test-unsorted-relocs-canonicalized)
       (test-case #"external object variants" test-external-object-variants)

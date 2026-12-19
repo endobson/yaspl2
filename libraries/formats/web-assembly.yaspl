@@ -28,7 +28,7 @@
             parse-wasm-sections find-wasm-section
             unsigned-leb128 signed-leb128
             unsigned-leb128/5 signed-leb128/5 unsigned-leb128/10 signed-leb128/10
-            read-unsigned-leb128 read-signed-leb128
+            read-unsigned-leb128 read-signed-leb128 read-u32-leb128 read-s32-leb128
             bytes/i32-le bytes/i64-le bytes-set!/i64-le
             value-type=? list-value-type=? type=? global-type=?
             limits=? import-description=? import=?
@@ -107,7 +107,8 @@
 ;;   - Variable-length and fixed-width padded LEB128 encoders (`unsigned-leb128`,
 ;;     `signed-leb128`, `unsigned-leb128/5`, `signed-leb128/5`,
 ;;     `unsigned-leb128/10`, `signed-leb128/10`) and bounded LEB128 decoders
-;;     (`read-unsigned-leb128`, `read-signed-leb128`).
+;;     (`read-unsigned-leb128`, `read-signed-leb128`, `read-u32-leb128`,
+;;     `read-s32-leb128`).
 ;;   - Relocatable instruction emission (`encode-function-body/relocs`), which
 ;;     records `WasmRelocation` entries with offsets relative to the start of the
 ;;     encoded function body (including the leading locals vector).
@@ -861,8 +862,6 @@
       (left #"Unexpected EOF reading unsigned LEB128")
       (let ([b (u8->s64 (bytes-ref buf pos))])
         (cond
-          [(>= count 10)
-           (left #"Unsigned LEB128 overflow")]
           [(and (= count 9) (not (= b 0)))
            (left #"Unsigned LEB128 overflow")]
           [(< b 128)
@@ -921,6 +920,95 @@
                                   next-acc)])
                         (right (tuple2 (lifted-int final-val) (lifted-int (+ pos 1))))))
                     (read-signed-leb128*
+                      buf (+ pos 1) limit (+ shift 7) (+ count 1) next-acc))))))))
+
+;; Decode a 32-bit unsigned LEB128 integer starting at `pos`, without reading at
+;; or past `(min limit (bytes-length buf))`. Enforces the 5-byte Wasm binary
+;; spec limit and zero unused high bits on the 5th byte (`b <= #x0F`).
+;; Returns `(tuple2 value next-pos)`.
+(define (read-u32-leb128 [buf : Bytes] [pos : Int] [limit : Int])
+  : (Either Bytes (Tuple2 LiftedInt LiftedInt))
+  (read-u32-leb128* buf pos (clamp-limit buf limit) 0 0 0))
+
+(define (read-u32-leb128*
+          [buf : Bytes]
+          [pos : Int]
+          [limit : Int]
+          [shift : Int]
+          [count : Int]
+          [acc : Int])
+  : (Either Bytes (Tuple2 LiftedInt LiftedInt))
+  (if (or (< pos 0) (>= pos limit))
+      (left #"Unexpected EOF reading u32 LEB128")
+      (let ([b (u8->s64 (bytes-ref buf pos))])
+        (cond
+          [(= count 4)
+           (if (> b #x0F)
+               (left #"Unsigned LEB128 overflow for u32")
+               (right
+                 (tuple2
+                   (lifted-int (bitwise-ior acc (logical-shift-left b shift)))
+                   (lifted-int (+ pos 1)))))]
+          [(< b 128)
+           (right
+             (tuple2
+               (lifted-int (bitwise-ior acc (logical-shift-left b shift)))
+               (lifted-int (+ pos 1))))]
+          [else
+           (let ([low7 (bitwise-and b #x7F)])
+             (read-u32-leb128*
+               buf
+               (+ pos 1)
+               limit
+               (+ shift 7)
+               (+ count 1)
+               (bitwise-ior acc (logical-shift-left low7 shift))))]))))
+
+;; Decode a 32-bit signed LEB128 integer starting at `pos`, without reading at
+;; or past `(min limit (bytes-length buf))`. Enforces the 5-byte Wasm binary
+;; spec limit and sign-extension of bit 31 in unused high bits on the 5th byte.
+;; Returns `(tuple2 value next-pos)`.
+(define (read-s32-leb128 [buf : Bytes] [pos : Int] [limit : Int])
+  : (Either Bytes (Tuple2 LiftedInt LiftedInt))
+  (read-s32-leb128* buf pos (clamp-limit buf limit) 0 0 0))
+
+(define (read-s32-leb128*
+          [buf : Bytes]
+          [pos : Int]
+          [limit : Int]
+          [shift : Int]
+          [count : Int]
+          [acc : Int])
+  : (Either Bytes (Tuple2 LiftedInt LiftedInt))
+  (if (or (< pos 0) (>= pos limit))
+      (left #"Unexpected EOF reading s32 LEB128")
+      (let ([b (u8->s64 (bytes-ref buf pos))])
+        (let ([low7 (bitwise-and b #x7F)])
+          (if (= count 4)
+              (cond
+                [(>= b 128)
+                 (left #"Signed LEB128 overflow for s32")]
+                [(<= b #x07)
+                 (right
+                   (tuple2
+                     (lifted-int (bitwise-ior acc (logical-shift-left b 28)))
+                     (lifted-int (+ pos 1))))]
+                [(>= b #x78)
+                 (let ([val (bitwise-ior
+                              (bitwise-ior acc (logical-shift-left (bitwise-and b #x0F) 28))
+                              (logical-shift-left (- 0 1) 32))])
+                   (right (tuple2 (lifted-int val) (lifted-int (+ pos 1)))))]
+                [else
+                 (left #"Signed LEB128 overflow for s32")])
+              (let ([next-acc (bitwise-ior acc (logical-shift-left low7 shift))])
+                (if (< b 128)
+                    (let ([next-shift (+ shift 7)])
+                      (let ([final-val
+                              (if (not (= (bitwise-and b #x40) 0))
+                                  (bitwise-ior next-acc (logical-shift-left (- 0 1) next-shift))
+                                  next-acc)])
+                        (right (tuple2 (lifted-int final-val) (lifted-int (+ pos 1))))))
+                    (read-s32-leb128*
                       buf (+ pos 1) limit (+ shift 7) (+ count 1) next-acc))))))))
 
 (define (list-value-type=? [a : (List ValueType)] [b : (List ValueType)]) : Boolean
@@ -1182,20 +1270,18 @@
   (if (= pos blen)
       (right (reverse rev-acc))
       (let ([sec-id (u8->s64 (bytes-ref buf pos))])
-        (case (read-unsigned-leb128 buf (+ pos 1) blen)
+        (case (read-u32-leb128 buf (+ pos 1) blen)
           [(left err) (left err)]
           [(right (tuple2 (lifted-int len) (lifted-int payload-start)))
-           (if (> len 4294967295)
-               (left #"Wasm section size exceeds u32 range")
-               (if (> len (- blen payload-start))
-                   (left #"Truncated Wasm section")
-                   (let ([sec-end (+ payload-start len)])
-                     (parse-wasm-sections/loop
-                       buf
-                       sec-end
-                       blen
-                       (cons (wasm-section sec-id (subbytes buf payload-start sec-end))
-                             rev-acc)))))]))))
+           (if (> len (- blen payload-start))
+               (left #"Truncated Wasm section")
+               (let ([sec-end (+ payload-start len)])
+                 (parse-wasm-sections/loop
+                   buf
+                   sec-end
+                   blen
+                   (cons (wasm-section sec-id (subbytes buf payload-start sec-end))
+                         rev-acc))))]))))
 
 ;; Find the payload bytes of the first section matching `target-id`.
 (define (find-wasm-section [secs : (List WasmSection)] [target-id : Int]) : (Maybe Bytes)

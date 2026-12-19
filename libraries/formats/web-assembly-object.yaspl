@@ -77,8 +77,8 @@
       [body : Bytes]
       [relocations : (List WasmRelocation)]))
 
-  ;; Data segment in an object file. `p2align` must lie in `[0, 30]` for
-  ;; serialization; `relocations` offsets are relative to `data`.
+  ;; Data segment in an object file. `p2align` must lie in `[0, 30]`;
+  ;; `relocations` offsets are relative to `data`.
   (define-type WasmObjectDataSegment
     (wasm-object-data-segment
       [name : Bytes]
@@ -145,7 +145,7 @@
       [raw-syms : (Maybe (List RawSymbol))]
       [rev-reloc-secs : (List RawRelocSection)]
       [ignored-custom-sec-indices : (List LiftedInt)]
-      [target-features : (List WasmTargetFeature)])))
+      [target-features : (Maybe (List WasmTargetFeature))])))
 
 ;; Symbol flags per WebAssembly tool-conventions Linking.md
 (define (wasm-sym-binding-global) : Int 0)
@@ -174,6 +174,9 @@
 
 (define (wasm-sym-local? [flags : Int]) : Boolean
   (= (bitwise-and flags 3) (wasm-sym-binding-local)))
+
+(define (wasm-sym-common? [flags : Int]) : Boolean
+  (= (bitwise-and flags 3) 3))
 
 ;; Validation & Serialization
 
@@ -233,7 +236,26 @@
 (define (validate-global [g : Global]) : (Maybe Bytes)
   (case g
     [(global _gt init)
-     (validate-list validate-const-expr-inst init)]))
+     (case init
+       [(empty) (just #"Empty constant expression")]
+       [(cons _ _) (validate-list validate-const-expr-inst init)])]))
+
+(define (wasm-reloc-has-s32-addend? [t : WasmRelocType]) : Boolean
+  (case t
+    [(r-wasm-memory-addr-leb) #t]
+    [(r-wasm-memory-addr-sleb) #t]
+    [(r-wasm-memory-addr-i32) #t]
+    [_ #f]))
+
+(define (validate-non-overlapping-relocs
+          [sorted : (List WasmRelocation)]
+          [min-off : Int]) : (Maybe Bytes)
+  (case sorted
+    [(empty) (nothing)]
+    [(cons (wasm-relocation rtype offset _idx _addend) rest)
+     (if (< offset min-off)
+         (just #"Overlapping relocations in chunk")
+         (validate-non-overlapping-relocs rest (+ offset (wasm-reloc-byte-width rtype))))]))
 
 (define (validate-reloc [chunk-len : Int]) : (WasmRelocation -> (Maybe Bytes))
   (lambda ([r : WasmRelocation]) : (Maybe Bytes)
@@ -250,49 +272,77 @@
        (just #"Relocation symbol or type index out of u32 range")]
       [(and (not (wasm-reloc-has-addend? rtype)) (not (= addend 0)))
        (just #"Non-zero addend on relocation type without addend")]
+      [(and (wasm-reloc-has-s32-addend? rtype) (not (valid-s32? addend)))
+       (just #"32-bit relocation addend out of signed 32-bit range")]
       [else (nothing)])))
 
 (define (validate-function [f : WasmObjectFunction]) : (Maybe Bytes)
   (match-define (wasm-object-function type-idx body relocs) f)
   (if (not (valid-u32? type-idx))
       (just #"Function type index out of u32 range")
-      (validate-list (validate-reloc (bytes-length body)) relocs)))
+      (case (validate-list (validate-reloc (bytes-length body)) relocs)
+        [(just err) (just err)]
+        [(nothing)
+         (validate-non-overlapping-relocs (sort-relocs-by-offset relocs) 0)])))
 
-(define (validate-symbol [sym : WasmSymbol]) : (Maybe Bytes)
-  (case sym
-    [(wasm-func-symbol flags index _name)
-     (cond
-       [(not (valid-u32? flags))
-        (just #"Function symbol flags out of u32 range")]
-       [(not (valid-u32? index))
-        (just #"Function symbol index out of u32 range")]
-       [else (nothing)])]
-    [(wasm-global-symbol flags index _name)
-     (cond
-       [(not (valid-u32? flags))
-        (just #"Global symbol flags out of u32 range")]
-       [(not (valid-u32? index))
-        (just #"Global symbol index out of u32 range")]
-       [else (nothing)])]
-    [(wasm-data-symbol flags _name defined)
-     (cond
-       [(not (valid-u32? flags))
-        (just #"Data symbol flags out of u32 range")]
-       [(= (bitwise-and flags 3) 3)
-        (just #"WASM_SYM_BINDING_COMMON data symbols are not supported")]
-       [else
-        (case defined
-          [(nothing)
-           (if (wasm-sym-undefined? flags)
-               (nothing)
-               (just #"Non-undefined data symbol missing definition"))]
-          [(just (wasm-data-symbol-def seg-idx offset size))
-           (cond
-             [(wasm-sym-undefined? flags)
-              (just #"Undefined data symbol cannot have definition")]
-             [(not (and (valid-u32? seg-idx) (and (valid-u32? offset) (valid-u32? size))))
-              (just #"Data symbol definition field out of u32 range")]
-             [else (nothing)])])])]))
+(define (validate-symbol
+          [func-imp-names : (Dict LiftedInt Bytes)]
+          [global-imp-names : (Dict LiftedInt Bytes)]) : (WasmSymbol -> (Maybe Bytes))
+  (lambda ([sym : WasmSymbol]) : (Maybe Bytes)
+    (case sym
+      [(wasm-func-symbol flags index name)
+       (cond
+         [(not (valid-u32? flags))
+          (just #"Function symbol flags out of u32 range")]
+         [(wasm-sym-common? flags)
+          (just #"WASM_SYM_BINDING_COMMON symbols are not supported")]
+         [(not (valid-u32? index))
+          (just #"Function symbol index out of u32 range")]
+         [(and (wasm-sym-undefined? flags) (not (wasm-sym-explicit-name? flags)))
+          (case (dict-ref func-imp-names (lifted-int index))
+            [(nothing)
+             (just #"Undefined function symbol index does not match a function import")]
+            [(just imp-name)
+             (if (bytes=? imp-name name)
+                 (nothing)
+                 (just #"Undefined function symbol name does not match import name without explicit-name flag"))])]
+         [else (nothing)])]
+      [(wasm-global-symbol flags index name)
+       (cond
+         [(not (valid-u32? flags))
+          (just #"Global symbol flags out of u32 range")]
+         [(wasm-sym-common? flags)
+          (just #"WASM_SYM_BINDING_COMMON symbols are not supported")]
+         [(not (valid-u32? index))
+          (just #"Global symbol index out of u32 range")]
+         [(and (wasm-sym-undefined? flags) (not (wasm-sym-explicit-name? flags)))
+          (case (dict-ref global-imp-names (lifted-int index))
+            [(nothing)
+             (just #"Undefined global symbol index does not match a global import")]
+            [(just imp-name)
+             (if (bytes=? imp-name name)
+                 (nothing)
+                 (just #"Undefined global symbol name does not match import name without explicit-name flag"))])]
+         [else (nothing)])]
+      [(wasm-data-symbol flags _name defined)
+       (cond
+         [(not (valid-u32? flags))
+          (just #"Data symbol flags out of u32 range")]
+         [(wasm-sym-common? flags)
+          (just #"WASM_SYM_BINDING_COMMON symbols are not supported")]
+         [else
+          (case defined
+            [(nothing)
+             (if (wasm-sym-undefined? flags)
+                 (nothing)
+                 (just #"Non-undefined data symbol missing definition"))]
+            [(just (wasm-data-symbol-def seg-idx offset size))
+             (cond
+               [(wasm-sym-undefined? flags)
+                (just #"Undefined data symbol cannot have definition")]
+               [(not (and (valid-u32? seg-idx) (and (valid-u32? offset) (valid-u32? size))))
+                (just #"Data symbol definition field out of u32 range")]
+               [else (nothing)])])])])))
 
 (define (encode-name [name : Bytes]) : (JoinList Bytes)
   (append-jl (unsigned-leb128 (bytes-length name)) (single-jl name)))
@@ -446,33 +496,38 @@
         (left #"Data segment p2align out of range [0, 30]")]
        [(not (valid-u32? flags))
         (left #"Data segment flags out of u32 range")]
-       [(> mem-offset 2147483647)
-        (left #"Data segment offset exceeds signed 32-bit address space")]
+       [(> mem-offset 4294967295)
+        (left #"Data segment offset exceeds 32-bit address space")]
        [else
         (case (validate-list (validate-reloc data-len) relocs)
           [(just err) (left err)]
           [(nothing)
-           (match-define aligned-mem (round-up mem-offset (logical-shift-left 1 p2align)))
-           (cond
-             [(> aligned-mem 2147483647)
-              (left #"Aligned data segment offset exceeds signed 32-bit address space")]
-             [(> data-len (- 2147483647 aligned-mem))
-              (left #"Data segment size overflows signed 32-bit address space")]
-             [else
-              ;; Mirrors web-assembly.yaspl data->binary-bytes for mem-idx = 0:
-              ;; 0x00 | 0x41 (i32.const) | signed-leb128(aligned-mem) | 0x0B | uleb128(data-len) | bs
-              (match-define offset-leb-len (sum-jl bytes-length (signed-leb128 aligned-mem)))
-              (match-define size-leb-len (sum-jl bytes-length (unsigned-leb128 data-len)))
-              (match-define header-len (+ 3 (+ offset-leb-len size-leb-len)))
-              (match-define data-start (+ payload-pos header-len))
-              (match-define shifted (shift-relocs relocs data-start))
-              (match-define d (active-data 0 (varargs list (const-i32-inst aligned-mem)) bs))
-              (build-data-and-relocs
-                rest
-                (+ data-start data-len)
-                (+ aligned-mem data-len)
-                (cons d rev-datas)
-                (append (reverse shifted) rev-relocs))])])])]))
+           (case (validate-non-overlapping-relocs (sort-relocs-by-offset relocs) 0)
+             [(just err) (left err)]
+             [(nothing)
+              (match-define aligned-mem (round-up mem-offset (logical-shift-left 1 p2align)))
+              (cond
+                [(> aligned-mem 4294967295)
+                 (left #"Aligned data segment offset exceeds 32-bit address space")]
+                [(> data-len (- 4294967296 aligned-mem))
+                 (left #"Data segment size overflows 32-bit address space")]
+                [else
+                 (match-define i32-mem-offset
+                   (if (> aligned-mem 2147483647) (- aligned-mem 4294967296) aligned-mem))
+                 ;; Mirrors web-assembly.yaspl data->binary-bytes for mem-idx = 0:
+                 ;; 0x00 | 0x41 (i32.const) | signed-leb128(i32-mem-offset) | 0x0B | uleb128(data-len) | bs
+                 (match-define offset-leb-len (sum-jl bytes-length (signed-leb128 i32-mem-offset)))
+                 (match-define size-leb-len (sum-jl bytes-length (unsigned-leb128 data-len)))
+                 (match-define header-len (+ 3 (+ offset-leb-len size-leb-len)))
+                 (match-define data-start (+ payload-pos header-len))
+                 (match-define shifted (shift-relocs relocs data-start))
+                 (match-define d (active-data 0 (varargs list (const-i32-inst i32-mem-offset)) bs))
+                 (build-data-and-relocs
+                   rest
+                   (+ data-start data-len)
+                   (+ aligned-mem data-len)
+                   (cons d rev-datas)
+                   (append (reverse shifted) rev-relocs))])])])])]))
 
 ;; Validate and serialize a `WasmObject` into relocatable `.o` binary bytes.
 (define (serialize-wasm-object [obj : WasmObject]) : (Either Bytes Bytes)
@@ -480,13 +535,15 @@
   (case (validate-list validate-import imports)
     [(just err) (left err)]
     [(nothing)
+     (match-define func-imp-names (extract-func-import-names imports))
+     (match-define global-imp-names (extract-global-import-names imports))
      (case (validate-list validate-global globals)
        [(just err) (left err)]
        [(nothing)
         (case (validate-list validate-function functions)
           [(just err) (left err)]
           [(nothing)
-           (case (validate-list validate-symbol symbols)
+           (case (validate-list (validate-symbol func-imp-names global-imp-names) symbols)
              [(just err) (left err)]
              [(nothing)
               (match-define has-types (case types [(empty) #f] [(cons _ _) #t]))
@@ -547,15 +604,6 @@
   (if (or (< pos 0) (>= pos limit))
       (left #"Unexpected EOF reading byte")
       (right (tuple2 (lifted-int (u8->s64 (bytes-ref buf pos))) (lifted-int (+ pos 1))))))
-
-(define (read-u32-leb128 [buf : Bytes] [pos : Int] [limit : Int])
-  : (Either Bytes (Tuple2 LiftedInt LiftedInt))
-  (case (read-unsigned-leb128 buf pos limit)
-    [(left err) (left err)]
-    [(right (tuple2 (lifted-int val) next))
-     (if (> val 4294967295)
-         (left #"Unsigned LEB128 value exceeds u32 range")
-         (right (tuple2 (lifted-int val) next)))]))
 
 (define (read-name [buf : Bytes] [pos : Int] [limit : Int])
   : (Either Bytes (Tuple2 Bytes LiftedInt))
@@ -716,14 +764,14 @@
       (left #"Unexpected EOF in constant expression")
       (case (u8->s64 (bytes-ref buf pos))
         [#x0B
-         (right (tuple2 (reverse rev-insts) (lifted-int (+ pos 1))))]
+         (case rev-insts
+           [(empty) (left #"Empty constant expression")]
+           [(cons _ _) (right (tuple2 (reverse rev-insts) (lifted-int (+ pos 1))))])]
         [#x41
-         (case (read-signed-leb128 buf (+ pos 1) limit)
+         (case (read-s32-leb128 buf (+ pos 1) limit)
            [(left err) (left err)]
            [(right (tuple2 (lifted-int v) (lifted-int next)))
-            (if (valid-s32? v)
-                (read-const-expr/loop buf next limit (cons (const-i32-inst v) rev-insts))
-                (left #"i32.const value out of signed 32-bit range"))])]
+            (read-const-expr/loop buf next limit (cons (const-i32-inst v) rev-insts))])]
         [#x42
          (case (read-signed-leb128 buf (+ pos 1) limit)
            [(left err) (left err)]
@@ -801,10 +849,12 @@
      (case (read-u32-leb128 buf p1 limit)
        [(left err) (left err)]
        [(right (tuple2 (lifted-int p2align) (lifted-int p2)))
-        (case (read-u32-leb128 buf p2 limit)
-          [(left err) (left err)]
-          [(right (tuple2 (lifted-int flags) p3))
-           (right (tuple2 (segment-info name p2align flags) p3))])])]))
+        (if (or (< p2align 0) (> p2align 30))
+            (left #"Data segment p2align out of range [0, 30]")
+            (case (read-u32-leb128 buf p2 limit)
+              [(left err) (left err)]
+              [(right (tuple2 (lifted-int flags) p3))
+               (right (tuple2 (segment-info name p2align flags) p3))]))])]))
 
 (define (read-optional-sym-name [flags : Int] [buf : Bytes] [pos : Int] [limit : Int])
   : (Either Bytes (Tuple2 (Maybe Bytes) LiftedInt))
@@ -824,23 +874,23 @@
         (case (read-u32-leb128 buf (+ pos 1) limit)
           [(left err) (left err)]
           [(right (tuple2 (lifted-int flags) (lifted-int p1)))
-           (case kind
-             [0
-              (case (read-u32-leb128 buf p1 limit)
-                [(left err) (left err)]
-                [(right (tuple2 (lifted-int idx) (lifted-int p2)))
-                 (case (read-optional-sym-name flags buf p2 limit)
-                   [(left err) (left err)]
-                   [(right (tuple2 mname p3))
-                    (right (tuple2 (raw-func-symbol flags idx mname) p3))])])]
-             [1
-              (case (read-name buf p1 limit)
-                [(left err) (left err)]
-                [(right (tuple2 name (lifted-int p2)))
-                 (if (wasm-sym-undefined? flags)
-                     (right (tuple2 (raw-data-symbol flags name (nothing)) (lifted-int p2)))
-                     (if (= (bitwise-and flags 3) 3)
-                         (left #"WASM_SYM_BINDING_COMMON data symbols are not supported")
+           (if (wasm-sym-common? flags)
+               (left #"WASM_SYM_BINDING_COMMON symbols are not supported")
+               (case kind
+                 [0
+                  (case (read-u32-leb128 buf p1 limit)
+                    [(left err) (left err)]
+                    [(right (tuple2 (lifted-int idx) (lifted-int p2)))
+                     (case (read-optional-sym-name flags buf p2 limit)
+                       [(left err) (left err)]
+                       [(right (tuple2 mname p3))
+                        (right (tuple2 (raw-func-symbol flags idx mname) p3))])])]
+                 [1
+                  (case (read-name buf p1 limit)
+                    [(left err) (left err)]
+                    [(right (tuple2 name (lifted-int p2)))
+                     (if (wasm-sym-undefined? flags)
+                         (right (tuple2 (raw-data-symbol flags name (nothing)) (lifted-int p2)))
                          (case (read-u32-leb128 buf p2 limit)
                            [(left err) (left err)]
                            [(right (tuple2 (lifted-int seg-idx) (lifted-int p3)))
@@ -854,16 +904,16 @@
                                     (tuple2
                                       (raw-data-symbol
                                         flags name (just (wasm-data-symbol-def seg-idx offset size)))
-                                      p5))])])])))])]
-             [2
-              (case (read-u32-leb128 buf p1 limit)
-                [(left err) (left err)]
-                [(right (tuple2 (lifted-int idx) (lifted-int p2)))
-                 (case (read-optional-sym-name flags buf p2 limit)
-                   [(left err) (left err)]
-                   [(right (tuple2 mname p3))
-                    (right (tuple2 (raw-global-symbol flags idx mname) p3))])])]
-             [_ (left #"Unsupported symbol table entry kind in linking section")])]))))
+                                      p5))])])]))])]
+                 [2
+                  (case (read-u32-leb128 buf p1 limit)
+                    [(left err) (left err)]
+                    [(right (tuple2 (lifted-int idx) (lifted-int p2)))
+                     (case (read-optional-sym-name flags buf p2 limit)
+                       [(left err) (left err)]
+                       [(right (tuple2 mname p3))
+                        (right (tuple2 (raw-global-symbol flags idx mname) p3))])])]
+                 [_ (left #"Unsupported symbol table entry kind in linking section")]))]))))
 
 (define (parse-linking-section [buf : Bytes] [pos : Int] [limit : Int] [st : ParseState])
   : (Either Bytes ParseState)
@@ -938,7 +988,9 @@
              [(left err) (left err)]
              [(right (tuple2 (lifted-int index) (lifted-int p3)))
               (if (wasm-reloc-has-addend? rtype)
-                  (case (read-signed-leb128 buf p3 limit)
+                  (case (if (wasm-reloc-has-s32-addend? rtype)
+                            (read-s32-leb128 buf p3 limit)
+                            (read-signed-leb128 buf p3 limit))
                     [(left err) (left err)]
                     [(right (tuple2 (lifted-int addend) p4))
                      (right (tuple2 (wasm-relocation rtype offset index addend) p4))])
@@ -1035,15 +1087,18 @@
                       (cons (raw-reloc-section name target-sec entries) relocs) ics feats))
                   (left #"Trailing bytes in reloc section"))])])]
        [(bytes=? name #"target_features")
-        (case (read-vec read-target-feature buf body-start sec-end)
-          [(left err) (left err)]
-          [(right (tuple2 new-feats (lifted-int end-pos)))
-           (if (= end-pos sec-end)
-               (right
-                 (parse-state
-                   ts imps fts gs cidx cspans didx dspans rank hl sinfos syms relocs ics
-                   (append feats new-feats)))
-               (left #"Trailing bytes in target_features section"))])]
+        (case feats
+          [(just _) (left #"Duplicate target_features section")]
+          [(nothing)
+           (case (read-vec read-target-feature buf body-start sec-end)
+             [(left err) (left err)]
+             [(right (tuple2 new-feats (lifted-int end-pos)))
+              (if (= end-pos sec-end)
+                  (right
+                    (parse-state
+                      ts imps fts gs cidx cspans didx dspans rank hl sinfos syms relocs ics
+                      (just new-feats)))
+                  (left #"Trailing bytes in target_features section"))])])]
        [else
         (right
           (parse-state
@@ -1141,22 +1196,33 @@
           [cidx : (Maybe LiftedInt)]
           [didx : (Maybe LiftedInt)]
           [ignored-custom-secs : (List LiftedInt)]) : (Maybe Bytes)
+  (validate-reloc-sections* reloc-secs cidx didx ignored-custom-secs (empty)))
+
+(define (validate-reloc-sections*
+          [reloc-secs : (List RawRelocSection)]
+          [cidx : (Maybe LiftedInt)]
+          [didx : (Maybe LiftedInt)]
+          [ignored-custom-secs : (List LiftedInt)]
+          [seen-targets : (List LiftedInt)]) : (Maybe Bytes)
   (case reloc-secs
     [(empty) (nothing)]
     [(cons (raw-reloc-section name target _entries) rest)
-     (cond
-       [(bytes=? name #"reloc.CODE")
-        (if (matches-sec-idx? cidx target)
-            (validate-reloc-sections rest cidx didx ignored-custom-secs)
-            (just #"reloc.CODE targets missing or non-Code section"))]
-       [(bytes=? name #"reloc.DATA")
-        (if (matches-sec-idx? didx target)
-            (validate-reloc-sections rest cidx didx ignored-custom-secs)
-            (just #"reloc.DATA targets missing or non-Data section"))]
-       [else
-        (if (member (lifted-int target) ignored-custom-secs lifted-int=?)
-            (validate-reloc-sections rest cidx didx ignored-custom-secs)
-            (just #"Unsupported or mismatched reloc section target"))])]))
+     (if (member (lifted-int target) seen-targets lifted-int=?)
+         (just #"Duplicate relocation section for target")
+         (let ([next-seen (cons (lifted-int target) seen-targets)])
+           (cond
+             [(bytes=? name #"reloc.CODE")
+              (if (matches-sec-idx? cidx target)
+                  (validate-reloc-sections* rest cidx didx ignored-custom-secs next-seen)
+                  (just #"reloc.CODE targets missing or non-Code section"))]
+             [(bytes=? name #"reloc.DATA")
+              (if (matches-sec-idx? didx target)
+                  (validate-reloc-sections* rest cidx didx ignored-custom-secs next-seen)
+                  (just #"reloc.DATA targets missing or non-Data section"))]
+             [else
+              (if (member (lifted-int target) ignored-custom-secs lifted-int=?)
+                  (validate-reloc-sections* rest cidx didx ignored-custom-secs next-seen)
+                  (just #"Unsupported or mismatched reloc section target"))])))]))
 
 (define (collect-relocs-for-section
           [m-sec-idx : (Maybe LiftedInt)]
@@ -1191,7 +1257,7 @@
        [(cons _ _) (left #"Relocation offset past end of section")])]
     [(cons (raw-span span-off span-bytes) rest-spans)
      (match-define span-end (+ span-off (bytes-length span-bytes)))
-     (case (take-span-relocs span-off span-end relocs (empty))
+     (case (take-span-relocs span-off span-end span-off relocs (empty))
        [(left err) (left err)]
        [(right (tuple2 span-relocs remaining-relocs))
         (attach-relocs-loop
@@ -1201,23 +1267,27 @@
 (define (take-span-relocs
           [span-off : Int]
           [span-end : Int]
+          [min-off : Int]
           [relocs : (List WasmRelocation)]
           [rev-acc : (List WasmRelocation)])
   : (Either Bytes (Tuple2 (List WasmRelocation) (List WasmRelocation)))
   (case relocs
     [(empty) (right (tuple2 (reverse rev-acc) (empty)))]
     [(cons (wasm-relocation rtype roff index addend) rest)
-     (cond
-       [(< roff span-off)
-        (left #"Relocation offset lies before chunk in section")]
-       [(>= roff span-end)
-        (right (tuple2 (reverse rev-acc) relocs))]
-       [(> (wasm-reloc-byte-width rtype) (- span-end roff))
-        (left #"Relocation straddles chunk boundary")]
-       [else
-        (take-span-relocs
-          span-off span-end rest
-          (cons (wasm-relocation rtype (- roff span-off) index addend) rev-acc))])]))
+     (let ([width (wasm-reloc-byte-width rtype)])
+       (cond
+         [(< roff span-off)
+          (left #"Relocation offset lies before chunk in section")]
+         [(>= roff span-end)
+          (right (tuple2 (reverse rev-acc) relocs))]
+         [(< roff min-off)
+          (left #"Overlapping relocations in section")]
+         [(> width (- span-end roff))
+          (left #"Relocation straddles chunk boundary")]
+         [else
+          (take-span-relocs
+            span-off span-end (+ roff width) rest
+            (cons (wasm-relocation rtype (- roff span-off) index addend) rev-acc))]))]))
 
 (define (build-func-import-name-dict
           [imps : (List Import)]
@@ -1324,13 +1394,13 @@
        (parse-state
          (empty) (empty) (empty) (empty)
          (nothing) (empty) (nothing) (empty)
-         0 #f (nothing) (nothing) (empty) (empty) (empty)))
+         0 #f (nothing) (nothing) (empty) (empty) (nothing)))
      (case (parse-sections buf 8 0 init-state)
        [(left err) (left err)]
        [(right st)
         (match-define
           (parse-state ts imps fts gs cidx cspans didx dspans _rank hl sinfos mraw-syms
-                       rev-reloc-secs ics feats)
+                       rev-reloc-secs ics mfeats)
           st)
         (if (not hl)
             (left #"Wasm object missing linking section")
@@ -1356,6 +1426,10 @@
                                (case mraw-syms
                                  [(nothing) (empty)]
                                  [(just s) s]))
+                             (match-define feats : (List WasmTargetFeature)
+                               (case mfeats
+                                 [(nothing) (empty)]
+                                 [(just fs) fs]))
                              (case (resolve-raw-symbols
                                      raw-syms
                                      (extract-func-import-names imps)
