@@ -60,11 +60,25 @@
 
 (define (gc-register-type [st : GcState] [t : Type]) : GcState
   (match-define (gc-state types funcs globals segs cache work) st)
-  (gc-state (type-table-register types t) funcs globals segs cache work))
+  (if (dict-has-key? (type-table-dict types) t)
+      st
+      (gc-state (type-table-register types t) funcs globals segs cache work)))
 
-(define (gc-with-cache [st : GcState] [cache : (Dict ObjItem ResolvedSymbol)]) : GcState
-  (match-define (gc-state types funcs globals segs _old-cache work) st)
-  (gc-state types funcs globals segs cache work))
+(define (gc-resolve-symbol
+          [objs : (IndexTree IndexedObject)]
+          [global-defs : (Dict Bytes GlobalDef)]
+          [obj-idx : Int]
+          [sym-idx : Int]
+          [st : GcState]) : (Either Bytes (Tuple2 ResolvedSymbol GcState))
+  (match-define (gc-state types funcs globals segs cache work) st)
+  (match-define key (obj-item obj-idx sym-idx))
+  (case (dict-ref cache key)
+    [(just res) (right (tuple2 res st))]
+    [(nothing)
+     (case (resolve-symbol objs global-defs obj-idx sym-idx)
+       [(left err) (left err)]
+       [(right res)
+        (right (tuple2 res (gc-state types funcs globals segs (dict-set cache key res) work)))])]))
 
 (define (mark-def-func [st : GcState] [item : ObjItem]) : GcState
   (match-define (gc-state types funcs globals segs cache work) st)
@@ -177,13 +191,12 @@
           [obj-idx : Int]
           [sym-idx : Int]
           [st : GcState]) : (Either Bytes GcState)
-  (case (resolve-symbol/cached objs global-defs (gc-state-sym-cache st) obj-idx sym-idx)
+  (case (gc-resolve-symbol objs global-defs obj-idx sym-idx st)
     [(left err) (left err)]
-    [(right (tuple2 res next-cache))
-     (let ([st2 (gc-with-cache st next-cache)])
-       (case res
-         [(resolved-sym-func rf) (mark-table-func st2 rf)]
-         [_ (left (obj-idx-err #"Expected function symbol in table index relocation" obj-idx #"symbol" sym-idx))]))]))
+    [(right (tuple2 res st2))
+     (case res
+       [(resolved-sym-func rf) (mark-table-func st2 rf)]
+       [_ (left (obj-idx-err #"Expected function symbol in table index relocation" obj-idx #"symbol" sym-idx))])]))
 
 (define (process-mem-addr-reloc
           [objs : (IndexTree IndexedObject)]
@@ -191,16 +204,15 @@
           [obj-idx : Int]
           [sym-idx : Int]
           [st : GcState]) : (Either Bytes GcState)
-  (case (resolve-symbol/cached objs global-defs (gc-state-sym-cache st) obj-idx sym-idx)
+  (case (gc-resolve-symbol objs global-defs obj-idx sym-idx st)
     [(left err) (left err)]
-    [(right (tuple2 res next-cache))
-     (let ([st2 (gc-with-cache st next-cache)])
-       (case res
-         [(resolved-sym-data (resolved-def-data seg-item _off))
-          (right (mark-seg st2 seg-item))]
-         [(resolved-sym-data (resolved-heap-base))
-          (right st2)]
-         [_ (left (obj-idx-err #"Expected data symbol in memory address relocation" obj-idx #"symbol" sym-idx))]))]))
+    [(right (tuple2 res st2))
+     (case res
+       [(resolved-sym-data (resolved-def-data seg-item _off))
+        (right (mark-seg st2 seg-item))]
+       [(resolved-sym-data (resolved-heap-base))
+        (right st2)]
+       [_ (left (obj-idx-err #"Expected data symbol in memory address relocation" obj-idx #"symbol" sym-idx))])]))
 
 (define (process-reloc
           [objs : (IndexTree IndexedObject)]
@@ -218,13 +230,12 @@
           [(nothing) (left (obj-idx-err #"Type index out of bounds in relocation" obj-idx #"type" index))]
           [(just t) (right (gc-register-type st t))])])]
     [(r-wasm-function-index-leb)
-     (case (resolve-symbol/cached objs global-defs (gc-state-sym-cache st) obj-idx index)
+     (case (gc-resolve-symbol objs global-defs obj-idx index st)
        [(left err) (left err)]
-       [(right (tuple2 res next-cache))
-        (let ([st2 (gc-with-cache st next-cache)])
-          (case res
-            [(resolved-sym-func rf) (mark-resolved-func st2 rf)]
-            [_ (left (obj-idx-err #"Expected function symbol in function relocation" obj-idx #"symbol" index))]))])]
+       [(right (tuple2 res st2))
+        (case res
+          [(resolved-sym-func rf) (mark-resolved-func st2 rf)]
+          [_ (left (obj-idx-err #"Expected function symbol in function relocation" obj-idx #"symbol" index))])])]
     [(r-wasm-table-index-sleb)
      (process-table-index-reloc objs global-defs obj-idx index st)]
     [(r-wasm-table-index-i32)
@@ -234,13 +245,12 @@
     [(r-wasm-table-index-i64)
      (process-table-index-reloc objs global-defs obj-idx index st)]
     [(r-wasm-global-index-leb)
-     (case (resolve-symbol/cached objs global-defs (gc-state-sym-cache st) obj-idx index)
+     (case (gc-resolve-symbol objs global-defs obj-idx index st)
        [(left err) (left err)]
-       [(right (tuple2 res next-cache))
-        (let ([st2 (gc-with-cache st next-cache)])
-          (case res
-            [(resolved-sym-global rg) (mark-resolved-global st2 rg)]
-            [_ (left (obj-idx-err #"Expected global symbol in global relocation" obj-idx #"symbol" index))]))])]
+       [(right (tuple2 res st2))
+        (case res
+          [(resolved-sym-global rg) (mark-resolved-global st2 rg)]
+          [_ (left (obj-idx-err #"Expected global symbol in global relocation" obj-idx #"symbol" index))])])]
     [(r-wasm-memory-addr-leb)
      (process-mem-addr-reloc objs global-defs obj-idx index st)]
     [(r-wasm-memory-addr-sleb)

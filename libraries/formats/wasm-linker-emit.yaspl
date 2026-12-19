@@ -289,7 +289,7 @@
   (match-define (seg-layout-state addrs cursor rev-placements) st)
   (case segs
     [(empty) (right (seg-layout-state addrs cursor (reverse rev-placements)))]
-    [(cons (live-seg-info item p2align seg-len bss?) rest)
+    [(cons (live-seg-info item p2align seg-len _bss?) rest)
      (if (> cursor (wasm-max-memory-bytes))
          (left #"Static data layout exceeds 4 GiB Wasm32 limit")
          (let ([addr (round-up cursor (logical-shift-left 1 p2align))])
@@ -299,7 +299,7 @@
                (let ([next-addrs (dict-set addrs item (lifted-int addr))])
                  (let ([next-placements
                         (if record-placement?
-                            (cons (segment-placement item addr seg-len bss?) rev-placements)
+                            (cons (segment-placement item addr seg-len) rev-placements)
                             rev-placements)])
                    (layout-seg-list
                      rest record-placement?
@@ -465,25 +465,37 @@
     [(just res) (right res)]
     [(nothing) (resolve-symbol objs global-defs obj-idx sym-idx)]))
 
-(define (write-uleb5! [buf : Bytes] [offset : Int] [v : Int]) : (Maybe Bytes)
+(define (write-uleb5! [buf : Bytes] [offset : Int] [v : Int] [obj-idx : Int]) : (Maybe Bytes)
   (if (bytes-set!/uleb128-5 buf offset v)
       (nothing)
-      (just (bytes-append (varargs list #"u32 LEB relocation out of range: " (integer->decimal-bytes v))))))
+      (just
+        (obj-idx-err
+          (bytes-append (varargs list #"u32 LEB relocation out of range: " (integer->decimal-bytes v)))
+          obj-idx #"offset" offset))))
 
-(define (write-sleb5! [buf : Bytes] [offset : Int] [v : Int]) : (Maybe Bytes)
+(define (write-sleb5! [buf : Bytes] [offset : Int] [v : Int] [obj-idx : Int]) : (Maybe Bytes)
   (if (bytes-set!/sleb128-5 buf offset v)
       (nothing)
-      (just (bytes-append (varargs list #"s32 LEB relocation out of range: " (integer->decimal-bytes v))))))
+      (just
+        (obj-idx-err
+          (bytes-append (varargs list #"s32 LEB relocation out of range: " (integer->decimal-bytes v)))
+          obj-idx #"offset" offset))))
 
-(define (write-i32-le! [buf : Bytes] [offset : Int] [v : Int]) : (Maybe Bytes)
+(define (write-i32-le! [buf : Bytes] [offset : Int] [v : Int] [obj-idx : Int]) : (Maybe Bytes)
   (if (bytes-set!/i32-le buf offset v)
       (nothing)
-      (just (bytes-append (varargs list #"i32 relocation out of range: " (integer->decimal-bytes v))))))
+      (just
+        (obj-idx-err
+          (bytes-append (varargs list #"i32 relocation out of range: " (integer->decimal-bytes v)))
+          obj-idx #"offset" offset))))
 
-(define (write-uleb10! [buf : Bytes] [offset : Int] [v : Int]) : (Maybe Bytes)
+(define (write-uleb10! [buf : Bytes] [offset : Int] [v : Int] [obj-idx : Int]) : (Maybe Bytes)
   (if (bytes-set!/uleb128-10 buf offset v)
       (nothing)
-      (just (bytes-append (varargs list #"u64 LEB relocation out of range: " (integer->decimal-bytes v))))))
+      (just
+        (obj-idx-err
+          (bytes-append (varargs list #"u64 LEB relocation out of range: " (integer->decimal-bytes v)))
+          obj-idx #"offset" offset))))
 
 (define (add-data-addend [base : Int] [addend : Int] [obj-idx : Int] [sym-idx : Int])
   : (Either Bytes LiftedInt)
@@ -507,8 +519,8 @@
        [(nothing) (just (obj-idx-err #"Missing table index patching table relocation" obj-idx #"symbol" index))]
        [(just (lifted-int tidx))
         (case kind
-          [(table-reloc-sleb) (write-sleb5! buf offset tidx)]
-          [(table-reloc-i32) (write-i32-le! buf offset tidx)]
+          [(table-reloc-sleb) (write-sleb5! buf offset tidx obj-idx)]
+          [(table-reloc-i32) (write-i32-le! buf offset tidx obj-idx)]
           [(table-reloc-sleb64)
            (begin
              (bytes-set!/sleb128-10 buf offset tidx)
@@ -544,10 +556,10 @@
        [(left err) (just err)]
        [(right (lifted-int val))
         (case kind
-          [(mem-addr-leb) (write-uleb5! buf offset val)]
-          [(mem-addr-sleb) (write-sleb5! buf offset val)]
-          [(mem-addr-i32) (write-i32-le! buf offset val)]
-          [(mem-addr-leb64) (write-uleb10! buf offset val)]
+          [(mem-addr-leb) (write-uleb5! buf offset val obj-idx)]
+          [(mem-addr-sleb) (write-sleb5! buf offset val obj-idx)]
+          [(mem-addr-i32) (write-i32-le! buf offset val obj-idx)]
+          [(mem-addr-leb64) (write-uleb10! buf offset val obj-idx)]
           [(mem-addr-sleb64)
            (begin
              (bytes-set!/sleb128-10 buf offset val)
@@ -582,14 +594,14 @@
                   [(just ft)
                    (case (dict-ref type-dict ft)
                      [(nothing) (just (obj-idx-err #"Missing deduplicated type patching reloc" obj-idx #"type" index))]
-                     [(just (lifted-int final-tidx)) (write-uleb5! buf offset final-tidx)])])])]
+                     [(just (lifted-int final-tidx)) (write-uleb5! buf offset final-tidx obj-idx)])])])]
             [(r-wasm-function-index-leb)
              (case (lookup-cached-symbol ctx obj-idx index)
                [(left err) (just err)]
                [(right (resolved-sym-func rf))
                 (case (lookup-final-func-idx rf host-func-idx def-func-idx)
                   [(left err) (just err)]
-                  [(right (lifted-int fidx)) (write-uleb5! buf offset fidx)])]
+                  [(right (lifted-int fidx)) (write-uleb5! buf offset fidx obj-idx)])]
                [(right _) (just (obj-idx-err #"Expected function symbol in function relocation" obj-idx #"symbol" index))])]
             [(r-wasm-table-index-sleb)
              (patch-table-reloc! buf offset (table-reloc-sleb) obj-idx index ctx)]
@@ -605,11 +617,11 @@
                [(right (resolved-sym-global (resolved-host-global key _)))
                 (case (dict-ref host-global-idx key)
                   [(nothing) (just (obj-idx-err #"Missing final host global index" obj-idx #"symbol" index))]
-                  [(just (lifted-int gidx)) (write-uleb5! buf offset gidx)])]
+                  [(just (lifted-int gidx)) (write-uleb5! buf offset gidx obj-idx)])]
                [(right (resolved-sym-global (resolved-def-global item)))
                 (case (dict-ref def-global-idx item)
                   [(nothing) (just (obj-idx-err #"Missing final defined global index" obj-idx #"symbol" index))]
-                  [(just (lifted-int gidx)) (write-uleb5! buf offset gidx)])]
+                  [(just (lifted-int gidx)) (write-uleb5! buf offset gidx obj-idx)])]
                [(right _) (just (obj-idx-err #"Expected global symbol in global relocation" obj-idx #"symbol" index))])]
             [(r-wasm-memory-addr-leb)
              (patch-mem-addr-reloc! buf offset addend (mem-addr-leb) obj-idx index ctx)]
@@ -697,7 +709,7 @@
   (case rest
     [(empty)
      (right (reverse (cons (finalize-data-chunk chunk-start rev-parts) rev-datas)))]
-    [(cons (segment-placement item addr len _) tail)
+    [(cons (segment-placement item addr len) tail)
      (case (patch-one-segment item ctx)
        [(left err) (left err)]
        [(right buf)
@@ -719,7 +731,7 @@
           [ctx : PatchContext]) : (Either Bytes (List Data))
   (case placements
     [(empty) (right (ann (List Data) (empty)))]
-    [(cons (segment-placement item addr len _) tail)
+    [(cons (segment-placement item addr len) tail)
      (case (patch-one-segment item ctx)
        [(left err) (left err)]
        [(right buf)

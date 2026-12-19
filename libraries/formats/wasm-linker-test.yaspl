@@ -1313,6 +1313,10 @@
      (case (parse-wasm-sections wasm-bytes)
        [(left err) (just (failure err))]
        [(right secs)
+        (match-define mem-sec
+          (case (find-wasm-section secs 5)
+            [(just p) p]
+            [(nothing) #""]))
         (case (find-wasm-section secs 11)
           [(nothing) (just (failure #"Missing Data section"))]
           [(just data-sec)
@@ -1320,6 +1324,9 @@
               (varargs list
                 ;; 3 active segments (not coalesced across >16B alignment gaps)
                 (lambda () (expect-equal/int (u8->s64 (bytes-ref data-sec 0)) 3))
+                ;; First segment (p2align=20) placed at 2^20 = 1048576 -> 17 64KiB pages total
+                (expect-signed-leb128-at data-sec 3 1048576)
+                (lambda () (expect-equal/bytes mem-sec #"\x01\x00\x11"))
                 (lambda () (expect-equal/boolean (< (bytes-length data-sec) 60) #t))
                 (lambda () (expect-equal/boolean (< (bytes-length wasm-bytes) 512) #t))
                 (lambda () (expect-equal/boolean (bytes-contains? data-sec #"Z") #t))
@@ -1451,6 +1458,125 @@
                  [(nothing) (nothing)]
                  [(just _) (just (failure #"Expected Element section to be omitted when unused"))])))))])]))
 
+(define (test-table-import-retains-empty-table-section) : (Maybe FailedAssertion)
+  (match-define t0 (function-type (empty) (empty)))
+  (match-define obj
+    (wasm-object
+      (varargs list t0)
+      (varargs list (linear-mem-import) (indirect-table-import))
+      (varargs list (make-fn 0 (empty) (varargs list (nop-inst))))
+      (empty)
+      (empty)
+      (varargs list (wasm-func-symbol (wasm-sym-exported) 0 #"_start"))
+      (empty)))
+  (case (link-wasm-objects (varargs list obj))
+    [(left err) (just (failure err))]
+    [(right wasm-bytes)
+     (case (parse-wasm-sections wasm-bytes)
+       [(left err) (just (failure err))]
+       [(right secs)
+        ((and-check
+           (varargs list
+             (lambda ()
+               (case (find-wasm-section secs 4)
+                 [(nothing) (just (failure #"Expected Table section to be retained when imported"))]
+                 [(just table-sec) (expect-equal/bytes table-sec #"\x01\x70\x01\x01\x01")]))
+             (lambda ()
+               (case (find-wasm-section secs 9)
+                 [(nothing) (nothing)]
+                 [(just _) (just (failure #"Expected Element section to be omitted when no table elems"))])))))])]))
+
+(define (test-data-gap-split-threshold) : (Maybe FailedAssertion)
+  (match-define t0 (function-type (empty) (empty)))
+  ;; Two 32B-aligned segments: len=16 leaves gap=16 (coalesced); len=15 leaves gap=17 (split).
+  (match-define obj-coalesce
+    (wasm-object
+      (varargs list t0)
+      (varargs list (linear-mem-import))
+      (varargs list (make-fn 0 (empty) (varargs list (nop-inst))))
+      (empty)
+      (varargs list
+        (wasm-object-data-segment #".rodata.c1" 5 0 #"0123456789ABCDEF" (empty))
+        (wasm-object-data-segment #".rodata.c2" 5 0 #"TAIL" (empty)))
+      (varargs list
+        (wasm-data-symbol (wasm-sym-no-strip) #"c1" (just (wasm-data-symbol-def 0 0 16)))
+        (wasm-data-symbol (wasm-sym-no-strip) #"c2" (just (wasm-data-symbol-def 1 0 4)))
+        (wasm-func-symbol (wasm-sym-exported) 0 #"_start"))
+      (empty)))
+  (match-define obj-split
+    (wasm-object
+      (varargs list t0)
+      (varargs list (linear-mem-import))
+      (varargs list (make-fn 0 (empty) (varargs list (nop-inst))))
+      (empty)
+      (varargs list
+        (wasm-object-data-segment #".rodata.s1" 5 0 #"0123456789ABCDE" (empty))
+        (wasm-object-data-segment #".rodata.s2" 5 0 #"TAIL" (empty)))
+      (varargs list
+        (wasm-data-symbol (wasm-sym-no-strip) #"s1" (just (wasm-data-symbol-def 0 0 15)))
+        (wasm-data-symbol (wasm-sym-no-strip) #"s2" (just (wasm-data-symbol-def 1 0 4)))
+        (wasm-func-symbol (wasm-sym-exported) 0 #"_start"))
+      (empty)))
+  ((and-check
+     (varargs list
+       (lambda ()
+         (case (link-wasm-objects (varargs list obj-coalesce))
+           [(left err) (just (failure err))]
+           [(right wasm-bytes)
+            (case (parse-wasm-sections wasm-bytes)
+              [(left err) (just (failure err))]
+              [(right secs)
+               (case (find-wasm-section secs 11)
+                 [(nothing) (just (failure #"Missing Data section for gap=16"))]
+                 [(just data-sec) (expect-equal/int (u8->s64 (bytes-ref data-sec 0)) 1)])])]))
+       (lambda ()
+         (case (link-wasm-objects (varargs list obj-split))
+           [(left err) (just (failure err))]
+           [(right wasm-bytes)
+            (case (parse-wasm-sections wasm-bytes)
+              [(left err) (just (failure err))]
+              [(right secs)
+               (case (find-wasm-section secs 11)
+                 [(nothing) (just (failure #"Missing Data section for gap=17"))]
+                 [(just data-sec) (expect-equal/int (u8->s64 (bytes-ref data-sec 0)) 2)])])]))))))
+
+(define (test-zero-segment-with-reloc-not-dropped-as-bss) : (Maybe FailedAssertion)
+  (match-define t0 (function-type (empty) (empty)))
+  ;; Segment 0 is 8 zero bytes with an R_WASM_MEMORY_ADDR_I64 reloc pointing to segment 1.
+  ;; Segment 0 has p2align=3 (at 1024), segment 1 has p2align=0 (at 1032).
+  (match-define obj
+    (wasm-object
+      (varargs list t0)
+      (varargs list (linear-mem-import))
+      (varargs list (make-fn 0 (empty) (varargs list (nop-inst))))
+      (empty)
+      (varargs list
+        (wasm-object-data-segment
+          #".data.ptr" 3 0 (make-bytes 8)
+          (varargs list (wasm-relocation (r-wasm-memory-addr-i64) 0 1 0)))
+        (wasm-object-data-segment #".rodata.target" 0 0 #"HI" (empty)))
+      (varargs list
+        (wasm-data-symbol (wasm-sym-no-strip) #"ptr_slot" (just (wasm-data-symbol-def 0 0 8)))
+        (wasm-data-symbol (wasm-sym-binding-global) #"target_str" (just (wasm-data-symbol-def 1 0 2)))
+        (wasm-func-symbol (wasm-sym-exported) 0 #"_start"))
+      (empty)))
+  (case (link-wasm-objects (varargs list obj))
+    [(left err) (just (failure err))]
+    [(right wasm-bytes)
+     (case (parse-wasm-sections wasm-bytes)
+       [(left err) (just (failure err))]
+       [(right secs)
+        (case (find-wasm-section secs 11)
+          [(nothing) (just (failure #"Expected Data section to retain relocated zero segment"))]
+          [(just data-sec)
+           ((and-check
+              (varargs list
+                ;; count=1, i32.const 1024, payload starts at byte 7: 8B ptr(1032) + "HI"
+                (lambda () (expect-equal/int (u8->s64 (bytes-ref data-sec 0)) 1))
+                (expect-signed-leb128-at data-sec 3 1024)
+                (lambda () (expect-equal/int (u64->s64 (bytes-ref/u64-le data-sec 7)) 1032))
+                (lambda () (expect-equal/bytes (subbytes data-sec 15 17) #"HI")))))])])]))
+
 (define (test-error-diagnostic-context) : (Maybe FailedAssertion)
   (match-define t0 (function-type (empty) (empty)))
   (match-define obj-bad-flag
@@ -1531,6 +1657,12 @@
           test-bss-only-omits-data-section)
         (test-case #"empty Table section omitted when unused"
           test-empty-table-section-omitted)
+        (test-case #"table import retains empty Table section"
+          test-table-import-retains-empty-table-section)
+        (test-case #"data gap coalesces at 16 bytes and splits at 17 bytes"
+          test-data-gap-split-threshold)
+        (test-case #"zero-initialized segment with relocation is not dropped as BSS"
+          test-zero-segment-with-reloc-not-dropped-as-bss)
         (test-case #"error diagnostics include object and symbol context"
           test-error-diagnostic-context))
       (test-linker-errors))))

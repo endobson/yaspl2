@@ -226,9 +226,9 @@
                   mem-lim
                   table-lim))])])])]))
 
-(define (index-all-objects [objs : (List WasmObject)] [obj-idx : Int])
+(define (index-all-objects [objs : (List WasmObject)])
   : (Either Bytes (IndexTree IndexedObject))
-  (index-all-objects/loop objs obj-idx (empty)))
+  (index-all-objects/loop objs 0 (empty)))
 
 (define (index-all-objects/loop
           [objs : (List WasmObject)]
@@ -353,6 +353,28 @@
     [(nothing) (just (lifted-int new-max))]
     [(just (lifted-int cur-max)) (just (lifted-int (min cur-max new-max)))]))
 
+(define (merge-mem-limits [acc : EnvLimits] [lim-opt : (Maybe Limits)]) : EnvLimits
+  (case lim-opt
+    [(nothing) acc]
+    [(just lim)
+     (match-define (env-limits min-mem max-mem min-table max-table has-table?) acc)
+     (case lim
+       [(limits-min mn)
+        (env-limits (max min-mem mn) max-mem min-table max-table has-table?)]
+       [(limits-min-max mn mx)
+        (env-limits (max min-mem mn) (merge-max-bound max-mem mx) min-table max-table has-table?)])]))
+
+(define (merge-table-limits [acc : EnvLimits] [lim-opt : (Maybe Limits)]) : EnvLimits
+  (case lim-opt
+    [(nothing) acc]
+    [(just lim)
+     (match-define (env-limits min-mem max-mem min-table max-table _has-table?) acc)
+     (case lim
+       [(limits-min mn)
+        (env-limits min-mem max-mem (max min-table mn) max-table #t)]
+       [(limits-min-max mn mx)
+        (env-limits min-mem max-mem (max min-table mn) (merge-max-bound max-table mx) #t)])]))
+
 (define (collect-env-limits [objs : (IndexTree IndexedObject)]) : (Either Bytes EnvLimits)
   (collect-env-limits/loop objs 0 (index-tree-size objs) (env-limits 0 (nothing) 0 (nothing) #f)))
 
@@ -361,42 +383,14 @@
           [obj-idx : Int]
           [num-objs : Int]
           [acc : EnvLimits]) : (Either Bytes EnvLimits)
-  (match-define (env-limits min-mem max-mem min-table max-table has-table?) acc)
   (if (>= obj-idx num-objs)
       (right acc)
       (case (index-tree-ref objs obj-idx)
         [(nothing) (left (obj-err #"Missing object collecting environment limits" obj-idx))]
         [(just iobj)
-         (let ([next-min-mem
-                (case (indexed-object-mem-limits iobj)
-                  [(nothing) min-mem]
-                  [(just (limits-min mn)) (max min-mem mn)]
-                  [(just (limits-min-max mn _)) (max min-mem mn)])])
-           (let ([next-max-mem
-                  (case (indexed-object-mem-limits iobj)
-                    [(nothing) max-mem]
-                    [(just (limits-min _)) max-mem]
-                    [(just (limits-min-max _ mx)) (merge-max-bound max-mem mx)])])
-             (let ([next-min-table
-                    (case (indexed-object-table-limits iobj)
-                      [(nothing) min-table]
-                      [(just (limits-min mn)) (max min-table mn)]
-                      [(just (limits-min-max mn _)) (max min-table mn)])])
-               (let ([next-max-table
-                      (case (indexed-object-table-limits iobj)
-                        [(nothing) max-table]
-                        [(just (limits-min _)) max-table]
-                        [(just (limits-min-max _ mx)) (merge-max-bound max-table mx)])])
-                 (let ([next-has-table?
-                        (case (indexed-object-table-limits iobj)
-                          [(nothing) has-table?]
-                          [(just _) #t])])
-                   (collect-env-limits/loop
-                     objs (+ obj-idx 1) num-objs
-                     (env-limits
-                       next-min-mem next-max-mem
-                       next-min-table next-max-table
-                       next-has-table?)))))))])))
+         (let ([acc1 (merge-mem-limits acc (indexed-object-mem-limits iobj))])
+           (let ([acc2 (merge-table-limits acc1 (indexed-object-table-limits iobj))])
+             (collect-env-limits/loop objs (+ obj-idx 1) num-objs acc2)))])))
 
 ;; Phase 2: Global symbol table & root collection
 
