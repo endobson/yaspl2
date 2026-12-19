@@ -273,6 +273,19 @@ yaspl_bootstrap_library(
     ],
 )
 
+yaspl_test(
+    name = "numbers-test",
+    size = "small",
+    srcs = ["numbers-test.yaspl"],
+    deps = [
+        ":list",
+        ":maybe",
+        ":numbers",
+        ":ordering",
+        "//libraries:yunit",
+    ],
+)
+
 yaspl_bootstrap_library(
     name = "ordering",
     srcs = ["ordering.yaspl"],
