@@ -8,8 +8,11 @@ yaspl_bootstrap_library(
     name = "errors",
     srcs = ["errors.yaspl"],
     deps = [
+        "//libraries:module-name",
         "//libraries:source-to-intermediate-language",
         "//libraries:validator",
+        "//libraries/data:bytes",
+        "//libraries/data:list",
         "//libraries/yaspl/conversions:resolve-imports",
         "//libraries/yaspl/conversions:resolve-types",
     ],

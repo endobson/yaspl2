@@ -119,6 +119,7 @@
   (define-type ScanState
     (scan-state
       [max-arity : Int]
+      [func-syms : (Dict Bytes LiftedInt)]
       [data-syms : (Dict Bytes LiftedInt)]
       [next-sym-idx : Int]
       [rev-syms : (List WasmSymbol)]))
@@ -152,33 +153,35 @@
        [(right (def-sym-state func-syms data-syms1 next-sym1 rev-syms1))
         ;; Phase 2: Pre-scan all constants and functions to intern every referenced
         ;; external/descriptor data symbol once and find the maximum function/call arity.
-        (match-define scan0 (scan-state (- 0 1) data-syms1 next-sym1 rev-syms1))
-        (match-define scan1 (scan-constants constants scan0))
-        (match-define scan2 (scan-functions functions scan1))
-        (match-define (scan-state max-arity data-syms _next-sym rev-syms) scan2)
-
-        ;; Phase 3: Emit types, env imports, compiled function bodies, data segments,
-        ;; and final symbol table.
-        (match-define types (build-types-for-max-arity max-arity))
-        (match-define imports : (List Import)
-          (varargs list
-            (import #"env" #"__linear_memory" (memory-import (limits-min 0)))
-            (import #"env" #"__indirect_function_table" (table-import (funcref-reftype) (limits-min 0)))))
-        (case (lower-functions functions data-syms)
+        (match-define scan0 (scan-state (- 0 1) func-syms data-syms1 next-sym1 rev-syms1))
+        (case (scan-constants constants scan0)
           [(left err) (left err)]
-          [(right obj-funcs)
-           (case (build-constant-segments constants data-syms func-syms)
+          [(right scan1)
+           (case (scan-functions functions scan1)
              [(left err) (left err)]
-             [(right obj-segs)
-              (right
-                (wasm-object
-                  types
-                  imports
-                  obj-funcs
-                  (ann (List Global) (empty))
-                  obj-segs
-                  (reverse rev-syms)
-                  (ann (List WasmTargetFeature) (empty))))])])])]))
+             [(right (scan-state max-arity _func-syms data-syms _next-sym rev-syms))
+              ;; Phase 3: Emit types, env imports, compiled function bodies, data segments,
+              ;; and final symbol table.
+              (match-define types (build-types-for-max-arity max-arity))
+              (match-define imports : (List Import)
+                (varargs list
+                  (import #"env" #"__linear_memory" (memory-import (limits-min 0)))
+                  (import #"env" #"__indirect_function_table" (table-import (funcref-reftype) (limits-min 0)))))
+              (case (lower-functions functions data-syms)
+                [(left err) (left err)]
+                [(right obj-funcs)
+                 (case (build-constant-segments constants data-syms func-syms)
+                   [(left err) (left err)]
+                   [(right obj-segs)
+                    (right
+                      (wasm-object
+                        types
+                        imports
+                        obj-funcs
+                        (ann (List Global) (empty))
+                        obj-segs
+                        (reverse rev-syms)
+                        (ann (List WasmTargetFeature) (empty))))])])])])])]))
 
 ;; ---------------------------------------------------------------------------
 ;; Phase 1: Defined symbol registration
@@ -248,79 +251,115 @@
 ;; ---------------------------------------------------------------------------
 
 (define (bump-arity [arity : Int] [st : ScanState]) : ScanState
-  (match-define (scan-state max-a dsyms next-sym rev-syms) st)
+  (match-define (scan-state max-a fsyms dsyms next-sym rev-syms) st)
   (if (> arity max-a)
-      (scan-state arity dsyms next-sym rev-syms)
+      (scan-state arity fsyms dsyms next-sym rev-syms)
       st))
 
-(define (intern-data-sym [raw-name : Bytes] [st : ScanState]) : ScanState
-  (match-define (scan-state max-a dsyms next-sym rev-syms) st)
-  (if (dict-has-key? dsyms raw-name)
-      st
-      (scan-state
-        max-a
-        (dict-set dsyms raw-name (lifted-int next-sym))
-        (+ next-sym 1)
-        (cons (wasm-data-symbol (wasm-sym-undefined) raw-name (nothing)) rev-syms))))
+(define (intern-data-sym [raw-name : Bytes] [st : ScanState]) : (Either Bytes ScanState)
+  (match-define (scan-state max-a fsyms dsyms next-sym rev-syms) st)
+  (cond
+    [(dict-has-key? fsyms raw-name)
+     (left
+       (bytes-append
+         (varargs list #"External data symbol collides with defined function symbol: " raw-name)))]
+    [(dict-has-key? dsyms raw-name)
+     (right st)]
+    [else
+     (right
+       (scan-state
+         max-a
+         fsyms
+         (dict-set dsyms raw-name (lifted-int next-sym))
+         (+ next-sym 1)
+         (cons (wasm-data-symbol (wasm-sym-undefined) raw-name (nothing)) rev-syms)))]))
 
-(define (scan-constants [consts : (List ConstantDefinition)] [st : ScanState]) : ScanState
+(define (scan-constant [c : ConstantDefinition] [st : ScanState]) : (Either Bytes ScanState)
+  (case c
+    [(closure-constant _ _)
+     (intern-data-sym (trivial-closure-variant-descriptor-symbol) st)]
+    [(bytes-constant _ _)
+     (intern-data-sym (bytes-variant-descriptor-symbol) st)]
+    [(mutable-data-constant _ _ _)
+     (right st)]))
+
+(define (scan-constants [consts : (List ConstantDefinition)] [st : ScanState]) : (Either Bytes ScanState)
   (case consts
-    [(empty) st]
+    [(empty) (right st)]
     [(cons c rest)
-     (match-define st1
-       (case c
-         [(closure-constant _ _)
-          (intern-data-sym (trivial-closure-variant-descriptor-symbol) st)]
-         [(bytes-constant _ _)
-          (intern-data-sym (bytes-variant-descriptor-symbol) st)]
-         [(mutable-data-constant _ _ _) st]))
-     (scan-constants rest st1)]))
+     (case (scan-constant c st)
+       [(left err) (left err)]
+       [(right st1) (scan-constants rest st1)])]))
 
-(define (scan-functions [funcs : (List FunctionDefinition)] [st : ScanState]) : ScanState
+(define (scan-functions [funcs : (List FunctionDefinition)] [st : ScanState]) : (Either Bytes ScanState)
   (case funcs
-    [(empty) st]
+    [(empty) (right st)]
     [(cons f rest)
      (match-define (function-definition _ params stmts) f)
-     (match-define st1 (bump-arity (length params) st))
-     (match-define st2 (scan-statements stmts st1))
-     (scan-functions rest st2)]))
+     (case (scan-statements stmts (bump-arity (length params) st))
+       [(left err) (left err)]
+       [(right st1) (scan-functions rest st1)])]))
 
-(define (scan-statements [stmts : (List Statement)] [st : ScanState]) : ScanState
+(define (scan-statements [stmts : (List Statement)] [st : ScanState]) : (Either Bytes ScanState)
   (case stmts
-    [(empty) st]
+    [(empty) (right st)]
     [(cons s rest)
-     (scan-statements rest (scan-statement s st))]))
+     (case (scan-statement s st)
+       [(left err) (left err)]
+       [(right st1) (scan-statements rest st1)])]))
 
-(define (scan-statement [stmt : Statement] [st : ScanState]) : ScanState
+(define (scan-statement [stmt : Statement] [st : ScanState]) : (Either Bytes ScanState)
   (case stmt
     [(return-statement e) (scan-expr e st)]
     [(define-local-variable-statement _ _ e) (scan-expr e st)]
     [(assignment-statement _ e) (scan-expr e st)]
-    [(pointer-assignment-statement p _ e) (scan-expr e (scan-expr p st))]
+    [(pointer-assignment-statement p _ e)
+     (case (scan-expr p st)
+       [(left err) (left err)]
+       [(right st1) (scan-expr e st1)])]
     [(effect-statement e) (scan-expr e st)]
-    [(while-statement e body) (scan-statements body (scan-expr e st))]
-    [(if-statement c t f) (scan-statements f (scan-statements t (scan-expr c st)))]))
+    [(while-statement e body)
+     (case (scan-expr e st)
+       [(left err) (left err)]
+       [(right st1) (scan-statements body st1)])]
+    [(if-statement c t f)
+     (case (scan-expr c st)
+       [(left err) (left err)]
+       [(right st1)
+        (case (scan-statements t st1)
+          [(left err) (left err)]
+          [(right st2) (scan-statements f st2)])])]))
 
-(define (scan-exprs [exprs : (List Expression)] [st : ScanState]) : ScanState
+(define (scan-exprs [exprs : (List Expression)] [st : ScanState]) : (Either Bytes ScanState)
   (case exprs
-    [(empty) st]
+    [(empty) (right st)]
     [(cons e rest)
-     (scan-exprs rest (scan-expr e st))]))
+     (case (scan-expr e st)
+       [(left err) (left err)]
+       [(right st1) (scan-exprs rest st1)])]))
 
-(define (scan-expr [expr : Expression] [st : ScanState]) : ScanState
+(define (scan-expr [expr : Expression] [st : ScanState]) : (Either Bytes ScanState)
   (case expr
-    [(local-var-expr _) st]
+    [(local-var-expr _) (right st)]
     [(global-var-expr tname) (intern-data-sym (mangle-top-level-name tname) st)]
     [(external-var-expr raw-name) (intern-data-sym raw-name st)]
-    [(int-expr _) st]
+    [(int-expr _) (right st)]
     [(deref-expr e _) (scan-expr e st)]
-    [(array-index-expr e _ idx) (scan-expr idx (scan-expr e st))]
+    [(array-index-expr e _ idx)
+     (case (scan-expr e st)
+       [(left err) (left err)]
+       [(right st1) (scan-expr idx st1)])]
     [(struct-field-expr e _) (scan-expr e st)]
     [(unary-op-expr _ e) (scan-expr e st)]
-    [(bin-op-expr _ l r) (scan-expr r (scan-expr l st))]
+    [(bin-op-expr _ l r)
+     (case (scan-expr l st)
+       [(left err) (left err)]
+       [(right st1) (scan-expr r st1)])]
     [(cast-expr _ e) (scan-expr e st)]
     [(call-expr f args)
-     (scan-exprs args (scan-expr f (bump-arity (length args) st)))]))
+     (case (scan-expr f (bump-arity (length args) st))
+       [(left err) (left err)]
+       [(right st1) (scan-exprs args st1)])]))
 
 ;; ---------------------------------------------------------------------------
 ;; Phase 3: Types, constants, and function body lowering
@@ -665,15 +704,43 @@
         (case (lower-expr e var-map data-syms st)
           [(left err) (left err)]
           [(right st1)
-           (right (emit-insts st1 (varargs list (const-i64-inst 1) (xor-i64-inst))))])])]
+           (right (emit-insts st1 (varargs list (eqz-i64-inst) (extend-i32-u-i64-inst))))])])]
     [(bin-op-expr op l r)
-     (case (lower-expr l var-map data-syms st)
-       [(left err) (left err)]
-       [(right st1)
-        (case (lower-expr r var-map data-syms st1)
+     (case op
+       [(logical-bin-op lop)
+        (case (lower-expr l var-map data-syms st)
           [(left err) (left err)]
-          [(right st2)
-           (right (emit-bin-op op st2))])])]
+          [(right st1)
+           (match-define st2
+             (emit-insts st1 (varargs list (const-i64-inst 0) (ne-i64-inst))))
+           (case (lower-expr r var-map data-syms st2)
+             [(left err) (left err)]
+             [(right st3)
+              (right
+                (emit-insts st3
+                  (varargs list
+                    (const-i64-inst 0)
+                    (ne-i64-inst)
+                    (case lop
+                      [(and-op) (and-i32-inst)]
+                      [(ior-op) (or-i32-inst)])
+                    (extend-i32-u-i64-inst))))])])]
+       [(numeric-bin-op nop)
+        (case (lower-expr l var-map data-syms st)
+          [(left err) (left err)]
+          [(right st1)
+           (case (lower-expr r var-map data-syms st1)
+             [(left err) (left err)]
+             [(right st2)
+              (right (emit-numeric-bin-op nop st2))])])]
+       [(comparison-bin-op cop)
+        (case (lower-expr l var-map data-syms st)
+          [(left err) (left err)]
+          [(right st1)
+           (case (lower-expr r var-map data-syms st1)
+             [(left err) (left err)]
+             [(right st2)
+              (right (emit-comparison-bin-op cop st2))])])])]
     [(cast-expr _ty e)
      (lower-expr e var-map data-syms st)]
     [(call-expr f args)
@@ -697,33 +764,27 @@
                  (wrap-i64-i32-inst)
                  (reloc-call-indirect-inst (length args) 0))))])])]))
 
-(define (emit-bin-op [op : BinOp] [st : EmitState]) : EmitState
-  (case op
-    [(numeric-bin-op nop)
-     (emit-inst st
-       (case nop
-         [(add-op) (add-i64-inst)]
-         [(sub-op) (sub-i64-inst)]
-         [(mult-op) (mul-i64-inst)]
-         [(quotient-op) (div-u-i64-inst)]
-         [(remainder-op) (rem-u-i64-inst)]
-         [(bitwise-and-op) (and-i64-inst)]
-         [(bitwise-ior-op) (or-i64-inst)]
-         [(logical-shift-left-op) (shl-i64-inst)]
-         [(logical-shift-right-op) (shr-u-i64-inst)]))]
-    [(comparison-bin-op cop)
-     (emit-insts st
-       (varargs list
-         (case cop
-           [(equal-op) (eq-i64-inst)]
-           [(not-equal-op) (ne-i64-inst)]
-           [(less-than-op) (lt-u-i64-inst)]
-           [(less-than-or-equal-op) (le-u-i64-inst)]
-           [(greater-than-op) (gt-u-i64-inst)]
-           [(greater-than-or-equal-op) (ge-u-i64-inst)])
-         (extend-i32-u-i64-inst)))]
-    [(logical-bin-op lop)
-     (emit-inst st
-       (case lop
-         [(and-op) (and-i64-inst)]
-         [(ior-op) (or-i64-inst)]))]))
+(define (emit-numeric-bin-op [nop : NumericBinOp] [st : EmitState]) : EmitState
+  (emit-inst st
+    (case nop
+      [(add-op) (add-i64-inst)]
+      [(sub-op) (sub-i64-inst)]
+      [(mult-op) (mul-i64-inst)]
+      [(quotient-op) (div-u-i64-inst)]
+      [(remainder-op) (rem-u-i64-inst)]
+      [(bitwise-and-op) (and-i64-inst)]
+      [(bitwise-ior-op) (or-i64-inst)]
+      [(logical-shift-left-op) (shl-i64-inst)]
+      [(logical-shift-right-op) (shr-u-i64-inst)])))
+
+(define (emit-comparison-bin-op [cop : ComparisonBinOp] [st : EmitState]) : EmitState
+  (emit-insts st
+    (varargs list
+      (case cop
+        [(equal-op) (eq-i64-inst)]
+        [(not-equal-op) (ne-i64-inst)]
+        [(less-than-op) (lt-u-i64-inst)]
+        [(less-than-or-equal-op) (le-u-i64-inst)]
+        [(greater-than-op) (gt-u-i64-inst)]
+        [(greater-than-or-equal-op) (ge-u-i64-inst)])
+      (extend-i32-u-i64-inst))))

@@ -50,12 +50,12 @@
             (right file)))
       files)))
 
-(define (compile-prim-files [prim-files : (List Bytes)] [abi : SystemAbi])
+(define (compile-prim-files [prim-files : (List Bytes)] [abi : SyscallAbi])
   : (Either Bytes AssemblyFragments)
   (compile-prim-files* prim-files abi (empty)))
 
 
-(define (compile-prim-files* [prim-files : (List Bytes)] [abi : SystemAbi] [acc : (List TextFragment)])
+(define (compile-prim-files* [prim-files : (List Bytes)] [abi : SyscallAbi] [acc : (List TextFragment)])
   : (Either Bytes AssemblyFragments)
   (case prim-files
     [(empty)
@@ -91,34 +91,45 @@
   (case (parse-args input)
     [(left v) (just v)]
     [(right (args abi object-file-name binary-file-name module-name module-files))
-     (match-define (tuple2 yaspl-files low-level-files) (split-module-files module-files))
-     (match-define (tuple2 prim-files core-files) (split-low-level-files low-level-files))
-     (case (parse-module-files yaspl-files)
-       [(left v) (just (parser-error->bytes v))]
-       [(right modules)
-        (case (compile-modules modules)
-          [(left v) (just (module-compilation-error->bytes v))]
-          [(right yaspl-tlos)
-           (case (compile-prim-files prim-files abi)
-             [(left v) (just v)]
-             [(right prim-fragments)
-              (case (compile-module-files core-files (empty))
+     (case
+       (ann (Either Bytes SyscallAbi)
+         (case abi
+           [(osx-abi) (right (osx-syscall-abi))]
+           [(linux-abi) (right (linux-syscall-abi))]
+           [(yasplos-abi) (left #"yasplos-abi is not supported by compiler-main")]
+           [(wasm-abi) (left #"wasm-abi is not supported by compiler-main")]))
+       [(left err) (just err)]
+       [(right syscall-abi)
+        (match-define (tuple2 yaspl-files low-level-files) (split-module-files module-files))
+        (match-define (tuple2 prim-files core-files) (split-low-level-files low-level-files))
+        (case (parse-module-files yaspl-files)
+          [(left v) (just (parser-error->bytes v))]
+          [(right modules)
+           (case (compile-modules modules)
+             [(left v) (just (module-compilation-error->bytes v))]
+             [(right yaspl-tlos)
+              (case (compile-prim-files prim-files syscall-abi)
                 [(left v) (just v)]
-                [(right core-tlos)
-                 (let ([assembly
-                         (append-fragments
-                           prim-fragments
-                           (append-fragments
-                             (yaspl-runtime
-                               (top-level-name (mod-name (varargs list module-name)) #"main_closure")
-                               abi)
-                             (convert-objects (append core-tlos yaspl-tlos))))])
-                   (begin
-                     (write-library-object-file
-                       assembly
-                       abi
-                       object-file-name)
-                     (link-files (varargs list object-file-name) abi binary-file-name)))])])])])]))
+                [(right prim-fragments)
+                 (case (compile-module-files core-files (empty))
+                   [(left v) (just v)]
+                   [(right core-tlos)
+                    (let ([assembly
+                            (append-fragments
+                              prim-fragments
+                              (append-fragments
+                                (yaspl-runtime
+                                  (top-level-name (mod-name (varargs list module-name)) #"main_closure")
+                                  syscall-abi)
+                                (convert-objects (append core-tlos yaspl-tlos))))])
+                      (begin
+                        (write-library-object-file
+                          assembly
+                          (syscall-abi->system-abi syscall-abi)
+                          object-file-name)
+                        (link-files (varargs list object-file-name)
+                                    (syscall-abi->system-abi syscall-abi)
+                                    binary-file-name)))])])])])])]))
 
 (define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
   (case (run (args->list args))

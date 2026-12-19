@@ -14,6 +14,7 @@
   (prim-implementation)
   (prim-types)
   (system-abi)
+  (top-level-name)
   (types)
   (x86-64-runtime)
   (yaspl intermediate-to-wasm)
@@ -55,37 +56,51 @@
                           (file-descriptor-type) (file-descriptor-type))
             (int-type)))
 
+(define (write-x86-64-main-stub
+          [name : TopLevelName]
+          [abi : SyscallAbi]
+          [output-file : Bytes]) : (Maybe Bytes)
+  (let ([fragments
+          (append-fragments
+            (yaspl-runtime name abi)
+            (convert-objects (optimize-tlos (prim-implementation))))])
+    (begin
+      (write-library-object-file fragments (syscall-abi->system-abi abi) output-file)
+      (nothing))))
+
 (define (run [input : (List Bytes)]) : (Maybe Bytes)
   (case (parse-args input)
     [(left v) (just v)]
     [(right (args abi output-file module-sig-file))
-     (case (deserialize-module-signature (sourced-bytes-from-file module-sig-file))
-       [(left v) (just v)]
-       [(right (module-signature _ values _ _ _ _))
-        (case (dict-ref values #"main")
-          [(nothing)
-           (just #"No main function exported")]
-          [(just (value-signature type name))
-           (if (type=? type (main-type))
-               (case abi
-                 [(wasm-abi)
-                  (case (serialize-wasm-object (compile-main-stub->wasm-object name))
-                    [(left err) (just err)]
-                    [(right wasm-obj-bytes)
-                     (begin
-                       (call-with-output-file/void output-file
-                         (lambda ([p : OutputPort])
-                           (write-all-bytes wasm-obj-bytes p)))
-                       (nothing))])]
-                 [_
-                  (let ([fragments
-                          (append-fragments
-                            (yaspl-runtime name abi)
-                            (convert-objects (optimize-tlos (prim-implementation))))])
-                    (begin
-                      (write-library-object-file fragments abi output-file)
-                      (nothing)))])
-               (just #"Main function has wrong type"))])])]))
+     (case abi
+       [(yasplos-abi)
+        (just #"yasplos-abi is not supported by main-stub-main")]
+       [_
+        (case (deserialize-module-signature (sourced-bytes-from-file module-sig-file))
+          [(left v) (just v)]
+          [(right (module-signature _ values _ _ _ _))
+           (case (dict-ref values #"main")
+             [(nothing)
+              (just #"No main function exported")]
+             [(just (value-signature type name))
+              (if (type=? type (main-type))
+                  (case abi
+                    [(wasm-abi)
+                     (case (serialize-wasm-object (compile-main-stub->wasm-object name))
+                       [(left err) (just err)]
+                       [(right wasm-obj-bytes)
+                        (begin
+                          (call-with-output-file/void output-file
+                            (lambda ([p : OutputPort])
+                              (write-all-bytes wasm-obj-bytes p)))
+                          (nothing))])]
+                    [(osx-abi)
+                     (write-x86-64-main-stub name (osx-syscall-abi) output-file)]
+                    [(linux-abi)
+                     (write-x86-64-main-stub name (linux-syscall-abi) output-file)]
+                    [(yasplos-abi)
+                     (just #"yasplos-abi is not supported by main-stub-main")])
+                  (just #"Main function has wrong type"))])])])]))
 
 (define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
   (case (run (args->list args))
