@@ -451,11 +451,11 @@ yaspl_test(
         "//libraries/data:maybe",
         "//libraries/data:source-location",
         "//libraries/data:tuples",
+        "//libraries/formats:wasm-linker",
         "//libraries/formats:web-assembly",
         "//libraries/formats:web-assembly-object",
         "//libraries/formats:web-assembly-object-writer",
         "//libraries/yaspl:math-operations",
-        "//libraries/yaspl:wasm-linker",
     ],
 )
 

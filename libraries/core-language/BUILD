@@ -176,12 +176,12 @@ yaspl_test(
         "//libraries/data:numbers",
         "//libraries/data:source-location",
         "//libraries/data:tuples",
+        "//libraries/formats:wasm-linker",
         "//libraries/formats:web-assembly",
         "//libraries/formats:web-assembly-object",
         "//libraries/formats:web-assembly-object-writer",
         "//libraries/yaspl:math-operations",
         "//libraries/yaspl:var",
-        "//libraries/yaspl:wasm-linker",
     ],
 )
 

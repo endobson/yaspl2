@@ -1,0 +1,641 @@
+#:module (formats wasm-linker-index)
+#:import {
+  (bytes)
+  (data index-tree)
+  (data lifted-primitives)
+  (dict)
+  (either)
+  (formats wasm-linker-types)
+  (formats web-assembly)
+  (formats web-assembly-object)
+  (list)
+  (maybe)
+  (numbers)
+  (prim)
+  (set)
+}
+(export
+  (#:values index-all-objects validate-and-merge-features collect-env-limits collect-all-symbols))
+
+;; Phases 1 and 2 of the Wasm static linker:
+;;   - Input indexing (`IndexTree`) & structural/bounds validation per object
+;;   - `target_features` compatibility checking & merging
+;;   - Environment memory/table limit aggregation
+;;   - Global symbol table construction & root discovery
+(types
+  (define-type IndexedImports
+    (indexed-imports
+      [f-imps : (IndexTree Import)]
+      [g-imps : (IndexTree Import)]
+      [mem-lim : (Maybe Limits)]
+      [table-lim : (Maybe Limits)]))
+
+  (define-type ObjFeatures
+    (obj-features
+      [enabled : (Set Bytes)]
+      [required : (Set Bytes)]
+      [disallowed : (Set Bytes)]))
+
+  (define-type FeatureMergeState
+    (feature-merge-state
+      [enabled-counts : (Dict Bytes LiftedInt)]
+      [required : (Set Bytes)]
+      [disallowed : (Set Bytes)]))
+
+  (define-type SymbolCollectionState
+    (symbol-collection-state
+      [defs : (Dict Bytes GlobalDef)]
+      [seen-exports : (Set Bytes)]
+      [rev-exports : (List ExportTarget)]
+      [rev-root-funcs : (List ObjItem)]
+      [rev-root-segs : (List ObjItem)]
+      [rev-root-globals : (List ObjItem)])))
+
+;; Phase 1: Index and validate each input object
+
+(define (valid-limits? [lim : Limits] [limit-max : Int]) : Boolean
+  (case lim
+    [(limits-min mn)
+     (and (>= mn 0) (<= mn limit-max))]
+    [(limits-min-max mn mx)
+     (and (>= mn 0) (and (<= mn mx) (<= mx limit-max)))]))
+
+(define (index-imports
+          [imps : (List Import)]
+          [obj-idx : Int]
+          [num-types : Int]
+          [rev-f-imps : (List Import)]
+          [rev-g-imps : (List Import)]
+          [mem-lim : (Maybe Limits)]
+          [table-lim : (Maybe Limits)])
+  : (Either Bytes IndexedImports)
+  (case imps
+    [(empty)
+     (right
+       (indexed-imports
+         (list->index-tree (reverse rev-f-imps))
+         (list->index-tree (reverse rev-g-imps))
+         mem-lim
+         table-lim))]
+    [(cons imp rest)
+     (case imp
+       [(import _ _ (function-import tidx))
+        (if (or (< tidx 0) (>= tidx num-types))
+            (left (obj-idx-err #"Import function type index out of bounds" obj-idx #"type" tidx))
+            (index-imports
+              rest obj-idx num-types
+              (cons imp rev-f-imps)
+              rev-g-imps
+              mem-lim
+              table-lim))]
+       [(import _ _ (global-import _))
+        (index-imports
+          rest obj-idx num-types
+          rev-f-imps
+          (cons imp rev-g-imps)
+          mem-lim
+          table-lim)]
+       [(import mod name (memory-import lim))
+        (if (not (and (bytes=? mod #"env") (bytes=? name #"__linear_memory")))
+            (left (obj-err (bytes-append (varargs list #"Unsupported memory import: " mod #"." name)) obj-idx))
+            (case mem-lim
+              [(just _) (left (obj-err #"Duplicate memory import in object" obj-idx))]
+              [(nothing)
+               (if (not (valid-limits? lim (wasm-max-memory-pages)))
+                   (left (obj-err #"Memory import limits out of range" obj-idx))
+                   (index-imports
+                     rest obj-idx num-types
+                     rev-f-imps rev-g-imps
+                     (just lim) table-lim))]))]
+       [(import mod name (table-import _reftype lim))
+        (if (not (and (bytes=? mod #"env") (bytes=? name #"__indirect_function_table")))
+            (left (obj-err (bytes-append (varargs list #"Unsupported table import: " mod #"." name)) obj-idx))
+            (case table-lim
+              [(just _) (left (obj-err #"Duplicate table import in object" obj-idx))]
+              [(nothing)
+               (if (not (valid-limits? lim (wasm-u32-max)))
+                   (left (obj-err #"Table import limits out of range" obj-idx))
+                   (index-imports
+                     rest obj-idx num-types
+                     rev-f-imps rev-g-imps
+                     mem-lim (just lim)))]))])]))
+
+(define (validate-object-functions
+          [funcs : (List WasmObjectFunction)]
+          [obj-idx : Int]
+          [num-types : Int])
+  : (Maybe Bytes)
+  (case funcs
+    [(empty) (nothing)]
+    [(cons (wasm-object-function tidx _ _) rest)
+     (if (or (< tidx 0) (>= tidx num-types))
+         (just (obj-idx-err #"Function type index out of bounds in object" obj-idx #"type" tidx))
+         (validate-object-functions rest obj-idx num-types))]))
+
+(define (validate-object-segments
+          [segs : (List WasmObjectDataSegment)]
+          [obj-idx : Int]
+          [seg-idx : Int])
+  : (Maybe Bytes)
+  (case segs
+    [(empty) (nothing)]
+    [(cons (wasm-object-data-segment name p2align flags _ _) rest)
+     (if (not (= flags 0))
+         (just (obj-seg-err #"Unsupported non-zero data segment flags in object" obj-idx seg-idx name))
+         (if (or (< p2align 0) (> p2align 30))
+             (just (obj-seg-err #"Data segment p2align out of bounds in object" obj-idx seg-idx name))
+             (validate-object-segments rest obj-idx (+ seg-idx 1))))]))
+
+(define (validate-global-init-inst
+          [inst : Instruction]
+          [expected-ty : ValueType]
+          [g-imps : (IndexTree Import)]
+          [obj-idx : Int]
+          [global-idx : Int]) : (Maybe Bytes)
+  (case inst
+    [(const-i32-inst v)
+     (if (not (value-type=? expected-ty (i32)))
+         (just (obj-idx-err #"i32.const initializer does not match global value type" obj-idx #"global" global-idx))
+         (if (or (< v (- 0 #x80000000)) (> v #x7FFFFFFF))
+             (just (obj-idx-err #"i32.const value out of signed 32-bit range in global initializer" obj-idx #"global" global-idx))
+             (nothing)))]
+    [(const-i64-inst _)
+     (if (not (value-type=? expected-ty (i64)))
+         (just (obj-idx-err #"i64.const initializer does not match global value type" obj-idx #"global" global-idx))
+         (nothing))]
+    [(global-get-inst imp-idx)
+     (case (index-tree-ref g-imps imp-idx)
+       [(nothing)
+        (just (obj-idx-err #"Global initializer global.get index out of import bounds" obj-idx #"global" global-idx))]
+       [(just (import mod _name (global-import (global-type mut imp-ty))))
+        (if (bytes=? mod #"env")
+            (just (obj-idx-err #"Global initializer global.get cannot reference env global import" obj-idx #"global" global-idx))
+            (if mut
+                (just (obj-idx-err #"Global initializer global.get cannot reference mutable global import" obj-idx #"global" global-idx))
+                (if (not (value-type=? imp-ty expected-ty))
+                    (just (obj-idx-err #"Global initializer global.get type does not match global value type" obj-idx #"global" global-idx))
+                    (nothing))))]
+       [(just _)
+        (just (obj-idx-err #"Global initializer global.get target is not a global import" obj-idx #"global" global-idx))])]
+    [_ (just (obj-idx-err #"Unsupported instruction in global initializer expression" obj-idx #"global" global-idx))]))
+
+(define (validate-object-globals
+          [globals : (List Global)]
+          [g-imps : (IndexTree Import)]
+          [obj-idx : Int]
+          [global-idx : Int])
+  : (Maybe Bytes)
+  (case globals
+    [(empty) (nothing)]
+    [(cons (global (global-type _ ty) init-insts) rest)
+     (case init-insts
+       [(empty)
+        (just (obj-idx-err #"Global initializer expression cannot be empty" obj-idx #"global" global-idx))]
+       [(cons inst (empty))
+        (case (validate-global-init-inst inst ty g-imps obj-idx global-idx)
+          [(just err) (just err)]
+          [(nothing) (validate-object-globals rest g-imps obj-idx (+ global-idx 1))])]
+       [(cons _ (cons _ _))
+        (just (obj-idx-err #"Global initializer expression must contain exactly one instruction" obj-idx #"global" global-idx))])]))
+
+(define (index-one-object [obj : WasmObject] [obj-idx : Int]) : (Either Bytes IndexedObject)
+  (match-define (wasm-object types imports funcs globals segs syms _features) obj)
+  (match-define type-tree (list->index-tree types))
+  (match-define num-types (index-tree-size type-tree))
+  (case (index-imports imports obj-idx num-types (empty) (empty) (nothing) (nothing))
+    [(left err) (left err)]
+    [(right (indexed-imports f-imps g-imps mem-lim table-lim))
+     (case (validate-object-functions funcs obj-idx num-types)
+       [(just err) (left err)]
+       [(nothing)
+        (case (validate-object-globals globals g-imps obj-idx 0)
+          [(just err) (left err)]
+          [(nothing)
+           (case (validate-object-segments segs obj-idx 0)
+             [(just err) (left err)]
+             [(nothing)
+              (right
+                (indexed-object
+                  type-tree
+                  f-imps
+                  (list->index-tree funcs)
+                  g-imps
+                  (list->index-tree globals)
+                  (list->index-tree segs)
+                  (list->index-tree syms)
+                  mem-lim
+                  table-lim))])])])]))
+
+(define (index-all-objects [objs : (List WasmObject)])
+  : (Either Bytes (IndexTree IndexedObject))
+  (index-all-objects/loop objs 0 (empty)))
+
+(define (index-all-objects/loop
+          [objs : (List WasmObject)]
+          [idx : Int]
+          [rev-acc : (List IndexedObject)])
+  : (Either Bytes (IndexTree IndexedObject))
+  (case objs
+    [(empty) (right (list->index-tree (reverse rev-acc)))]
+    [(cons obj rest)
+     (case (index-one-object obj idx)
+       [(left err) (left err)]
+       [(right iobj)
+        (index-all-objects/loop rest (+ idx 1) (cons iobj rev-acc))])]))
+
+;; target_features compatibility validation & merging (`Linking.md`)
+
+(define (collect-object-features
+          [feats : (List WasmTargetFeature)]
+          [obj-idx : Int]
+          [st : ObjFeatures]) : (Either Bytes ObjFeatures)
+  (match-define (obj-features en req dis) st)
+  (case feats
+    [(empty) (right st)]
+    [(cons (wasm-target-feature policy name) rest)
+     (case policy
+       [(feature-used)
+        (if (set-member? dis name)
+            (left (obj-err (bytes-append (varargs list #"Conflicting target feature in object: " name)) obj-idx))
+            (collect-object-features rest obj-idx (obj-features (set-add en name) req dis)))]
+       [(feature-required)
+        (if (set-member? dis name)
+            (left (obj-err (bytes-append (varargs list #"Conflicting target feature in object: " name)) obj-idx))
+            (collect-object-features
+              rest obj-idx (obj-features (set-add en name) (set-add req name) dis)))]
+       [(feature-disallowed)
+        (if (set-member? en name)
+            (left (obj-err (bytes-append (varargs list #"Conflicting target feature in object: " name)) obj-idx))
+            (collect-object-features rest obj-idx (obj-features en req (set-add dis name))))])]))
+
+(define (bump-feature-counts
+          [names : (List Bytes)]
+          [counts : (Dict Bytes LiftedInt)]) : (Dict Bytes LiftedInt)
+  (case names
+    [(empty) counts]
+    [(cons name rest)
+     (let ([prev
+            (case (dict-ref counts name)
+              [(nothing) 0]
+              [(just (lifted-int c)) c])])
+       (bump-feature-counts rest (dict-set counts name (lifted-int (+ prev 1)))))]))
+
+(define (merge-all-features
+          [objs : (List WasmObject)]
+          [obj-idx : Int]
+          [st : FeatureMergeState]) : (Either Bytes FeatureMergeState)
+  (match-define (feature-merge-state counts req dis) st)
+  (case objs
+    [(empty) (right st)]
+    [(cons obj rest)
+     (case (collect-object-features
+             (wasm-object-target-features obj)
+             obj-idx
+             (obj-features (make-set bytes-cmp) (make-set bytes-cmp) (make-set bytes-cmp)))
+       [(left err) (left err)]
+       [(right (obj-features o-en o-req o-dis))
+        (merge-all-features
+          rest
+          (+ obj-idx 1)
+          (feature-merge-state
+            (bump-feature-counts (set->list o-en) counts)
+            (set-union req o-req)
+            (set-union dis o-dis)))])]))
+
+(define (check-no-disallowed-enabled
+          [dis-list : (List Bytes)]
+          [counts : (Dict Bytes LiftedInt)]) : (Maybe Bytes)
+  (case dis-list
+    [(empty) (nothing)]
+    [(cons name rest)
+     (if (dict-has-key? counts name)
+         (just (bytes-append (varargs list #"Disallowed target feature enabled by object: " name)))
+         (check-no-disallowed-enabled rest counts))]))
+
+(define (check-all-required-enabled
+          [req-list : (List Bytes)]
+          [counts : (Dict Bytes LiftedInt)]
+          [num-objs : Int]) : (Maybe Bytes)
+  (case req-list
+    [(empty) (nothing)]
+    [(cons name rest)
+     (let ([c
+            (case (dict-ref counts name)
+              [(nothing) 0]
+              [(just (lifted-int n)) n])])
+       (if (< c num-objs)
+           (just (bytes-append (varargs list #"Required target feature missing from object: " name)))
+           (check-all-required-enabled rest counts num-objs)))]))
+
+(define (validate-and-merge-features
+          [objs : (List WasmObject)]
+          [num-objs : Int]) : (Either Bytes (List Bytes))
+  (case (merge-all-features
+          objs
+          0
+          (feature-merge-state
+            (make-dict bytes-cmp)
+            (make-set bytes-cmp)
+            (make-set bytes-cmp)))
+    [(left err) (left err)]
+    [(right (feature-merge-state counts req dis))
+     (case (check-no-disallowed-enabled (set->list dis) counts)
+       [(just err) (left err)]
+       [(nothing)
+        (case (check-all-required-enabled (set->list req) counts num-objs)
+          [(just err) (left err)]
+          [(nothing) (right (reverse (set->list (dict-keys counts))))])])]))
+
+;; Environment memory and table limit aggregation
+
+(define (merge-max-bound [cur : (Maybe LiftedInt)] [new-max : Int]) : (Maybe LiftedInt)
+  (case cur
+    [(nothing) (just (lifted-int new-max))]
+    [(just (lifted-int cur-max)) (just (lifted-int (min cur-max new-max)))]))
+
+(define (merge-mem-limits [acc : EnvLimits] [lim-opt : (Maybe Limits)]) : EnvLimits
+  (case lim-opt
+    [(nothing) acc]
+    [(just lim)
+     (match-define (env-limits min-mem max-mem min-table max-table has-table?) acc)
+     (case lim
+       [(limits-min mn)
+        (env-limits (max min-mem mn) max-mem min-table max-table has-table?)]
+       [(limits-min-max mn mx)
+        (env-limits (max min-mem mn) (merge-max-bound max-mem mx) min-table max-table has-table?)])]))
+
+(define (merge-table-limits [acc : EnvLimits] [lim-opt : (Maybe Limits)]) : EnvLimits
+  (case lim-opt
+    [(nothing) acc]
+    [(just lim)
+     (match-define (env-limits min-mem max-mem min-table max-table _has-table?) acc)
+     (case lim
+       [(limits-min mn)
+        (env-limits min-mem max-mem (max min-table mn) max-table #t)]
+       [(limits-min-max mn mx)
+        (env-limits min-mem max-mem (max min-table mn) (merge-max-bound max-table mx) #t)])]))
+
+(define (collect-env-limits [objs : (IndexTree IndexedObject)]) : (Either Bytes EnvLimits)
+  (collect-env-limits/loop objs 0 (index-tree-size objs) (env-limits 0 (nothing) 0 (nothing) #f)))
+
+(define (collect-env-limits/loop
+          [objs : (IndexTree IndexedObject)]
+          [obj-idx : Int]
+          [num-objs : Int]
+          [acc : EnvLimits]) : (Either Bytes EnvLimits)
+  (if (>= obj-idx num-objs)
+      (right acc)
+      (case (index-tree-ref objs obj-idx)
+        [(nothing) (left (obj-err #"Missing object collecting environment limits" obj-idx))]
+        [(just iobj)
+         (let ([acc1 (merge-mem-limits acc (indexed-object-mem-limits iobj))])
+           (let ([acc2 (merge-table-limits acc1 (indexed-object-table-limits iobj))])
+             (collect-env-limits/loop objs (+ obj-idx 1) num-objs acc2)))])))
+
+;; Phase 2: Global symbol table & root collection
+
+(define (validate-symbol-flags
+          [flags : Int]
+          [obj-idx : Int]
+          [sym-idx : Int]
+          [name : Bytes]) : (Maybe Bytes)
+  (if (or (< flags 0) (> flags (wasm-u32-max)))
+      (just (obj-sym-err #"Symbol flags out of u32 range" obj-idx sym-idx name))
+      (if (or (> flags #xFF) (not (= (bitwise-and flags #x08) 0)))
+          (just (obj-sym-err #"Unsupported symbol flag bits" obj-idx sym-idx name))
+          (let ([binding (bitwise-and flags (wasm-sym-binding-mask))])
+            (if (= binding (wasm-sym-binding-weak))
+                (just (obj-sym-err #"Unsupported weak symbol binding (WASM_SYM_BINDING_WEAK)" obj-idx sym-idx name))
+                (if (= binding (wasm-sym-binding-common))
+                    (just (obj-sym-err #"Unsupported common symbol binding (WASM_SYM_BINDING_COMMON)" obj-idx sym-idx name))
+                    (if (wasm-sym-undefined? flags)
+                        (if (wasm-sym-local? flags)
+                            (just (obj-sym-err #"Undefined symbol cannot have local binding" obj-idx sym-idx name))
+                            (if (wasm-sym-exported? flags)
+                                (just (obj-sym-err #"Undefined symbol cannot be exported" obj-idx sym-idx name))
+                                (nothing)))
+                        (nothing))))))))
+
+(define (add-global-def
+          [defs : (Dict Bytes GlobalDef)]
+          [name : Bytes]
+          [def : GlobalDef]
+          [obj-idx : Int]
+          [sym-idx : Int]) : (Either Bytes (Dict Bytes GlobalDef))
+  (if (bytes=? name #"__heap_base")
+      (left (obj-sym-err #"Cannot define reserved linker symbol: __heap_base" obj-idx sym-idx name))
+      (case (dict-ref defs name)
+        [(just _)
+         (left (obj-sym-err (bytes-append (varargs list #"Duplicate symbol definition: " name)) obj-idx sym-idx name))]
+        [(nothing)
+         (right (dict-set defs name def))])))
+
+(define (add-export-name
+          [seen : (Set Bytes)]
+          [name : Bytes]
+          [obj-idx : Int]
+          [sym-idx : Int]) : (Either Bytes (Set Bytes))
+  (if (set-member? seen name)
+      (left (obj-sym-err (bytes-append (varargs list #"Duplicate export name: " name)) obj-idx sym-idx name))
+      (right (set-add seen name))))
+
+(define (collect-func-symbol
+          [obj-idx : Int]
+          [sym-idx : Int]
+          [n-f-imps : Int]
+          [n-funcs : Int]
+          [flags : Int]
+          [index : Int]
+          [name : Bytes]
+          [st : SymbolCollectionState]) : (Either Bytes SymbolCollectionState)
+  (match-define
+    (symbol-collection-state defs seen-exports rev-exports rev-root-funcs rev-root-segs rev-root-globals)
+    st)
+  (if (wasm-sym-undefined? flags)
+      (if (or (< index 0) (>= index n-f-imps))
+          (left (obj-sym-err #"Undefined function symbol import index out of bounds" obj-idx sym-idx name))
+          (right st))
+      (if (or (< index n-f-imps) (>= index (+ n-f-imps n-funcs)))
+          (left (obj-sym-err #"Defined function symbol index out of bounds" obj-idx sym-idx name))
+          (let ([def-idx (- index n-f-imps)])
+            (let ([item (obj-item obj-idx def-idx)])
+              (case (if (wasm-sym-local? flags)
+                        (ann (Either Bytes (Dict Bytes GlobalDef)) (right defs))
+                        (add-global-def defs name (global-func-def obj-idx def-idx) obj-idx sym-idx))
+                [(left err) (left err)]
+                [(right next-defs)
+                 (let ([next-rf
+                        (if (or (wasm-sym-exported? flags) (wasm-sym-no-strip? flags))
+                            (cons item rev-root-funcs)
+                            rev-root-funcs)])
+                   (if (wasm-sym-exported? flags)
+                       (case (add-export-name seen-exports name obj-idx sym-idx)
+                         [(left err) (left err)]
+                         [(right next-seen)
+                          (right
+                            (symbol-collection-state
+                              next-defs next-seen
+                              (cons (export-func-target item name) rev-exports)
+                              next-rf rev-root-segs rev-root-globals))])
+                       (right
+                         (symbol-collection-state
+                           next-defs seen-exports rev-exports
+                           next-rf rev-root-segs rev-root-globals))))]))))))
+
+(define (collect-data-symbol
+          [obj-idx : Int]
+          [sym-idx : Int]
+          [seg-tree : (IndexTree WasmObjectDataSegment)]
+          [flags : Int]
+          [name : Bytes]
+          [mdef : (Maybe WasmDataSymbolDef)]
+          [st : SymbolCollectionState]) : (Either Bytes SymbolCollectionState)
+  (match-define
+    (symbol-collection-state defs seen-exports rev-exports rev-root-funcs rev-root-segs rev-root-globals)
+    st)
+  (if (wasm-sym-exported? flags)
+      (left (obj-sym-err #"Exported data symbols are not supported" obj-idx sym-idx name))
+      (if (wasm-sym-undefined? flags)
+          (case mdef
+            [(just _) (left (obj-sym-err #"Undefined data symbol cannot have definition" obj-idx sym-idx name))]
+            [(nothing) (right st)])
+          (case mdef
+            [(nothing) (left (obj-sym-err #"Defined data symbol missing segment definition" obj-idx sym-idx name))]
+            [(just (wasm-data-symbol-def seg-idx offset size))
+             (let ([n-segs (index-tree-size seg-tree)])
+               (if (or (< seg-idx 0) (>= seg-idx n-segs))
+                   (left (obj-sym-err #"Data symbol segment index out of bounds" obj-idx sym-idx name))
+                   (case (index-tree-ref seg-tree seg-idx)
+                     [(nothing) (left (obj-sym-err #"Missing segment entry for data symbol" obj-idx sym-idx name))]
+                     [(just seg)
+                      (let ([seg-len (bytes-length (wasm-object-data-segment-data seg))])
+                        (if (or (< offset 0)
+                                (or (< size 0)
+                                    (or (> offset seg-len) (> size (- seg-len offset)))))
+                            (left (obj-sym-err #"Data symbol offset/size exceeds segment length" obj-idx sym-idx name))
+                            (case (if (wasm-sym-local? flags)
+                                      (ann (Either Bytes (Dict Bytes GlobalDef)) (right defs))
+                                      (add-global-def defs name (global-data-def obj-idx seg-idx offset) obj-idx sym-idx))
+                              [(left err) (left err)]
+                              [(right next-defs)
+                               (let ([next-rs
+                                      (if (wasm-sym-no-strip? flags)
+                                          (cons (obj-item obj-idx seg-idx) rev-root-segs)
+                                          rev-root-segs)])
+                                 (right
+                                   (symbol-collection-state
+                                     next-defs seen-exports rev-exports
+                                     rev-root-funcs next-rs rev-root-globals)))])))])))]))))
+
+(define (collect-global-symbol
+          [obj-idx : Int]
+          [sym-idx : Int]
+          [n-g-imps : Int]
+          [n-globals : Int]
+          [flags : Int]
+          [index : Int]
+          [name : Bytes]
+          [st : SymbolCollectionState]) : (Either Bytes SymbolCollectionState)
+  (match-define
+    (symbol-collection-state defs seen-exports rev-exports rev-root-funcs rev-root-segs rev-root-globals)
+    st)
+  (if (wasm-sym-undefined? flags)
+      (if (or (< index 0) (>= index n-g-imps))
+          (left (obj-sym-err #"Undefined global symbol import index out of bounds" obj-idx sym-idx name))
+          (right st))
+      (if (or (< index n-g-imps) (>= index (+ n-g-imps n-globals)))
+          (left (obj-sym-err #"Defined global symbol index out of bounds" obj-idx sym-idx name))
+          (let ([def-idx (- index n-g-imps)])
+            (let ([item (obj-item obj-idx def-idx)])
+              (case (if (wasm-sym-local? flags)
+                        (ann (Either Bytes (Dict Bytes GlobalDef)) (right defs))
+                        (add-global-def defs name (global-global-def obj-idx def-idx) obj-idx sym-idx))
+                [(left err) (left err)]
+                [(right next-defs)
+                 (let ([next-rg
+                        (if (or (wasm-sym-exported? flags) (wasm-sym-no-strip? flags))
+                            (cons item rev-root-globals)
+                            rev-root-globals)])
+                   (if (wasm-sym-exported? flags)
+                       (case (add-export-name seen-exports name obj-idx sym-idx)
+                         [(left err) (left err)]
+                         [(right next-seen)
+                          (right
+                            (symbol-collection-state
+                              next-defs next-seen
+                              (cons (export-global-target item name) rev-exports)
+                              rev-root-funcs rev-root-segs next-rg))])
+                       (right
+                         (symbol-collection-state
+                           next-defs seen-exports rev-exports
+                           rev-root-funcs rev-root-segs next-rg))))]))))))
+
+(define (collect-object-symbols
+          [obj-idx : Int]
+          [iobj : IndexedObject]
+          [sym-idx : Int]
+          [st : SymbolCollectionState]) : (Either Bytes SymbolCollectionState)
+  (match-define
+    (indexed-object _types f-imps funcs g-imps globals segs sym-tree _mem _tab)
+    iobj)
+  (match-define n-syms (index-tree-size sym-tree))
+  (if (>= sym-idx n-syms)
+      (right st)
+      (case (index-tree-ref sym-tree sym-idx)
+        [(nothing) (left (obj-idx-err #"Missing symbol entry during collection" obj-idx #"symbol" sym-idx))]
+        [(just sym)
+         (case sym
+           [(wasm-func-symbol flags index name)
+            (case (validate-symbol-flags flags obj-idx sym-idx name)
+              [(just err) (left err)]
+              [(nothing)
+               (case (collect-func-symbol
+                       obj-idx sym-idx
+                       (index-tree-size f-imps) (index-tree-size funcs)
+                       flags index name st)
+                 [(left err) (left err)]
+                 [(right next-st) (collect-object-symbols obj-idx iobj (+ sym-idx 1) next-st)])])]
+           [(wasm-data-symbol flags name mdef)
+            (case (validate-symbol-flags flags obj-idx sym-idx name)
+              [(just err) (left err)]
+              [(nothing)
+               (case (collect-data-symbol obj-idx sym-idx segs flags name mdef st)
+                 [(left err) (left err)]
+                 [(right next-st) (collect-object-symbols obj-idx iobj (+ sym-idx 1) next-st)])])]
+           [(wasm-global-symbol flags index name)
+            (case (validate-symbol-flags flags obj-idx sym-idx name)
+              [(just err) (left err)]
+              [(nothing)
+               (case (collect-global-symbol
+                       obj-idx sym-idx
+                       (index-tree-size g-imps) (index-tree-size globals)
+                       flags index name st)
+                 [(left err) (left err)]
+                 [(right next-st) (collect-object-symbols obj-idx iobj (+ sym-idx 1) next-st)])])])])))
+
+(define (collect-all-symbols [objs : (IndexTree IndexedObject)]) : (Either Bytes CollectedSymbols)
+  (collect-all-symbols/loop
+    objs 0 (index-tree-size objs)
+    (symbol-collection-state
+      (make-dict bytes-cmp)
+      (set-add (make-set bytes-cmp) #"memory")
+      (empty) (empty) (empty) (empty))))
+
+(define (collect-all-symbols/loop
+          [objs : (IndexTree IndexedObject)]
+          [obj-idx : Int]
+          [num-objs : Int]
+          [st : SymbolCollectionState]) : (Either Bytes CollectedSymbols)
+  (if (>= obj-idx num-objs)
+      (case st
+        [(symbol-collection-state defs _seen rev-exports rev-rf rev-rs rev-rg)
+         (right
+           (collected-symbols
+             defs (reverse rev-exports) (reverse rev-rf) (reverse rev-rs) (reverse rev-rg)))])
+      (case (index-tree-ref objs obj-idx)
+        [(nothing) (left (obj-err #"Missing indexed object during symbol collection" obj-idx))]
+        [(just iobj)
+         (case (collect-object-symbols obj-idx iobj 0 st)
+           [(left err) (left err)]
+           [(right next-st)
+            (collect-all-symbols/loop objs (+ obj-idx 1) num-objs next-st)])])))

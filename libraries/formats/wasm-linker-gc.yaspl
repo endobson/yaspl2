@@ -1,0 +1,373 @@
+#:module (formats wasm-linker-gc)
+#:import {
+  (bytes)
+  (data index-tree)
+  (dict)
+  (either)
+  (formats wasm-linker-types)
+  (formats web-assembly)
+  (formats web-assembly-object)
+  (list)
+  (maybe)
+  (prim)
+  (tuples)
+}
+(export
+  (#:values run-linker-gc))
+
+;; Phase 3 of the Wasm static linker: relocation-driven reachability GC and
+;; type deduplication using compact sub-records (`GcFuncState`, `GcGlobalState`)
+;; and cached `(obj-idx, sym-idx)` symbol resolution (`sym-cache`).
+(types
+  (define-type GcFuncState
+    (gc-func-state
+      [live-defs : (OrderedSet ObjItem)]
+      [host-imports : (OrderedDict HostImportKey Type)]
+      [table-funcs : (OrderedSet ResolvedFunc)]))
+
+  (define-type GcGlobalState
+    (gc-global-state
+      [live-defs : (OrderedSet ObjItem)]
+      [host-imports : (OrderedDict HostImportKey GlobalType)]))
+
+  (define-type GcState
+    (gc-state
+      [types : TypeTable]
+      [funcs : GcFuncState]
+      [globals : GcGlobalState]
+      [live-segs : (OrderedSet ObjItem)]
+      [sym-cache : (Dict ObjItem ResolvedSymbol)]
+      [work : (WorkQueue WorkItem)]))
+
+  (define-type WorkItem
+    (work-func [item : ObjItem])
+    (work-seg [item : ObjItem])
+    (work-global [item : ObjItem])))
+
+(define (empty-gc-state) : GcState
+  (gc-state
+    (make-type-table)
+    (gc-func-state
+      (make-ordered-set obj-item-cmp)
+      (make-ordered-dict host-import-key-cmp)
+      (make-ordered-set resolved-func-cmp))
+    (gc-global-state
+      (make-ordered-set obj-item-cmp)
+      (make-ordered-dict host-import-key-cmp))
+    (make-ordered-set obj-item-cmp)
+    (make-dict obj-item-cmp)
+    (empty-work-queue)))
+
+(define (gc-register-type [st : GcState] [t : Type]) : GcState
+  (match-define (gc-state types funcs globals segs cache work) st)
+  (if (dict-has-key? (type-table-dict types) t)
+      st
+      (gc-state (type-table-register types t) funcs globals segs cache work)))
+
+(define (gc-resolve-symbol
+          [objs : (IndexTree IndexedObject)]
+          [global-defs : (Dict Bytes GlobalDef)]
+          [obj-idx : Int]
+          [sym-idx : Int]
+          [st : GcState]) : (Either Bytes (Tuple2 ResolvedSymbol GcState))
+  (match-define (gc-state types funcs globals segs cache work) st)
+  (match-define key (obj-item obj-idx sym-idx))
+  (case (dict-ref cache key)
+    [(just res) (right (tuple2 res st))]
+    [(nothing)
+     (case (resolve-symbol objs global-defs obj-idx sym-idx)
+       [(left err) (left err)]
+       [(right res)
+        (right (tuple2 res (gc-state types funcs globals segs (dict-set cache key res) work)))])]))
+
+(define (mark-def-func [st : GcState] [item : ObjItem]) : GcState
+  (match-define (gc-state types funcs globals segs cache work) st)
+  (match-define (gc-func-state live-defs host-imps table-funcs) funcs)
+  (if (ordered-set-member? live-defs item)
+      st
+      (gc-state
+        types
+        (gc-func-state (ordered-set-add-new live-defs item) host-imps table-funcs)
+        globals
+        segs
+        cache
+        (work-queue-push work (work-func item)))))
+
+(define (mark-seg [st : GcState] [item : ObjItem]) : GcState
+  (match-define (gc-state types funcs globals segs cache work) st)
+  (if (ordered-set-member? segs item)
+      st
+      (gc-state
+        types funcs globals
+        (ordered-set-add-new segs item)
+        cache
+        (work-queue-push work (work-seg item)))))
+
+(define (mark-def-global [st : GcState] [item : ObjItem]) : GcState
+  (match-define (gc-state types funcs globals segs cache work) st)
+  (match-define (gc-global-state live-defs host-imps) globals)
+  (if (ordered-set-member? live-defs item)
+      st
+      (gc-state
+        types funcs
+        (gc-global-state (ordered-set-add-new live-defs item) host-imps)
+        segs cache
+        (work-queue-push work (work-global item)))))
+
+(define (mark-resolved-func [st : GcState] [rf : ResolvedFunc]) : (Either Bytes GcState)
+  (case rf
+    [(resolved-def-func item)
+     (right (mark-def-func st item))]
+    [(resolved-host-func key ft)
+     (match-define (gc-state types funcs globals segs cache work) st)
+     (match-define (gc-func-state live-defs host-imps table-funcs) funcs)
+     (case (ordered-dict-ref host-imps key)
+       [(just existing-ft)
+        (if (type=? existing-ft ft)
+            (right st)
+            (case key
+              [(host-import-key mod name)
+               (left (bytes-append (varargs list #"Conflicting function import signature: " mod #"." name)))]))]
+       [(nothing)
+        (right
+          (gc-state
+            (type-table-register types ft)
+            (gc-func-state live-defs (ordered-dict-add-new host-imps key ft) table-funcs)
+            globals segs cache work))])]))
+
+(define (mark-table-func [st : GcState] [rf : ResolvedFunc]) : (Either Bytes GcState)
+  (case (mark-resolved-func st rf)
+    [(left err) (left err)]
+    [(right next-st)
+     (match-define (gc-state types funcs globals segs cache work) next-st)
+     (match-define (gc-func-state live-defs host-imps table-funcs) funcs)
+     (if (ordered-set-member? table-funcs rf)
+         (right next-st)
+         (right
+           (gc-state
+             types
+             (gc-func-state live-defs host-imps (ordered-set-add-new table-funcs rf))
+             globals segs cache work)))]))
+
+(define (mark-resolved-global [st : GcState] [rg : ResolvedGlobal]) : (Either Bytes GcState)
+  (case rg
+    [(resolved-def-global item)
+     (right (mark-def-global st item))]
+    [(resolved-host-global key gt)
+     (match-define (gc-state types funcs globals segs cache work) st)
+     (match-define (gc-global-state live-defs host-imps) globals)
+     (case (ordered-dict-ref host-imps key)
+       [(just existing-gt)
+        (if (global-type=? existing-gt gt)
+            (right st)
+            (case key
+              [(host-import-key mod name)
+               (left (bytes-append (varargs list #"Conflicting global import type: " mod #"." name)))]))]
+       [(nothing)
+        (right
+          (gc-state
+            types funcs
+            (gc-global-state live-defs (ordered-dict-add-new host-imps key gt))
+            segs cache work))])]))
+
+(define (mark-root-funcs [st : GcState] [items : (List ObjItem)]) : GcState
+  (case items
+    [(empty) st]
+    [(cons item rest) (mark-root-funcs (mark-def-func st item) rest)]))
+
+(define (mark-root-segs [st : GcState] [items : (List ObjItem)]) : GcState
+  (case items
+    [(empty) st]
+    [(cons item rest) (mark-root-segs (mark-seg st item) rest)]))
+
+(define (mark-root-globals [st : GcState] [items : (List ObjItem)]) : GcState
+  (case items
+    [(empty) st]
+    [(cons item rest) (mark-root-globals (mark-def-global st item) rest)]))
+
+(define (process-table-index-reloc
+          [objs : (IndexTree IndexedObject)]
+          [global-defs : (Dict Bytes GlobalDef)]
+          [obj-idx : Int]
+          [sym-idx : Int]
+          [st : GcState]) : (Either Bytes GcState)
+  (case (gc-resolve-symbol objs global-defs obj-idx sym-idx st)
+    [(left err) (left err)]
+    [(right (tuple2 res st2))
+     (case res
+       [(resolved-sym-func rf) (mark-table-func st2 rf)]
+       [_ (left (obj-idx-err #"Expected function symbol in table index relocation" obj-idx #"symbol" sym-idx))])]))
+
+(define (process-mem-addr-reloc
+          [objs : (IndexTree IndexedObject)]
+          [global-defs : (Dict Bytes GlobalDef)]
+          [obj-idx : Int]
+          [sym-idx : Int]
+          [st : GcState]) : (Either Bytes GcState)
+  (case (gc-resolve-symbol objs global-defs obj-idx sym-idx st)
+    [(left err) (left err)]
+    [(right (tuple2 res st2))
+     (case res
+       [(resolved-sym-data (resolved-def-data seg-item _off))
+        (right (mark-seg st2 seg-item))]
+       [(resolved-sym-data (resolved-heap-base))
+        (right st2)]
+       [_ (left (obj-idx-err #"Expected data symbol in memory address relocation" obj-idx #"symbol" sym-idx))])]))
+
+(define (process-reloc
+          [objs : (IndexTree IndexedObject)]
+          [global-defs : (Dict Bytes GlobalDef)]
+          [obj-idx : Int]
+          [r : WasmRelocation]
+          [st : GcState]) : (Either Bytes GcState)
+  (match-define (wasm-relocation rtype _offset index _addend) r)
+  (case rtype
+    [(r-wasm-type-index-leb)
+     (case (index-tree-ref objs obj-idx)
+       [(nothing) (left (obj-idx-err #"Object index out of bounds" obj-idx #"type" index))]
+       [(just iobj)
+        (case (index-tree-ref (indexed-object-types iobj) index)
+          [(nothing) (left (obj-idx-err #"Type index out of bounds in relocation" obj-idx #"type" index))]
+          [(just t) (right (gc-register-type st t))])])]
+    [(r-wasm-function-index-leb)
+     (case (gc-resolve-symbol objs global-defs obj-idx index st)
+       [(left err) (left err)]
+       [(right (tuple2 res st2))
+        (case res
+          [(resolved-sym-func rf) (mark-resolved-func st2 rf)]
+          [_ (left (obj-idx-err #"Expected function symbol in function relocation" obj-idx #"symbol" index))])])]
+    [(r-wasm-table-index-sleb)
+     (process-table-index-reloc objs global-defs obj-idx index st)]
+    [(r-wasm-table-index-i32)
+     (process-table-index-reloc objs global-defs obj-idx index st)]
+    [(r-wasm-table-index-sleb64)
+     (process-table-index-reloc objs global-defs obj-idx index st)]
+    [(r-wasm-table-index-i64)
+     (process-table-index-reloc objs global-defs obj-idx index st)]
+    [(r-wasm-global-index-leb)
+     (case (gc-resolve-symbol objs global-defs obj-idx index st)
+       [(left err) (left err)]
+       [(right (tuple2 res st2))
+        (case res
+          [(resolved-sym-global rg) (mark-resolved-global st2 rg)]
+          [_ (left (obj-idx-err #"Expected global symbol in global relocation" obj-idx #"symbol" index))])])]
+    [(r-wasm-memory-addr-leb)
+     (process-mem-addr-reloc objs global-defs obj-idx index st)]
+    [(r-wasm-memory-addr-sleb)
+     (process-mem-addr-reloc objs global-defs obj-idx index st)]
+    [(r-wasm-memory-addr-i32)
+     (process-mem-addr-reloc objs global-defs obj-idx index st)]
+    [(r-wasm-memory-addr-leb64)
+     (process-mem-addr-reloc objs global-defs obj-idx index st)]
+    [(r-wasm-memory-addr-sleb64)
+     (process-mem-addr-reloc objs global-defs obj-idx index st)]
+    [(r-wasm-memory-addr-i64)
+     (process-mem-addr-reloc objs global-defs obj-idx index st)]))
+
+(define (process-relocs
+          [objs : (IndexTree IndexedObject)]
+          [global-defs : (Dict Bytes GlobalDef)]
+          [obj-idx : Int]
+          [relocs : (List WasmRelocation)]
+          [st : GcState]) : (Either Bytes GcState)
+  (case relocs
+    [(empty) (right st)]
+    [(cons r rest)
+     (case (process-reloc objs global-defs obj-idx r st)
+       [(left err) (left err)]
+       [(right next-st) (process-relocs objs global-defs obj-idx rest next-st)])]))
+
+(define (process-global-init-insts
+          [insts : (List Instruction)]
+          [obj-idx : Int]
+          [g-imps : (IndexTree Import)]
+          [st : GcState]) : (Either Bytes GcState)
+  (case insts
+    [(empty) (right st)]
+    [(cons inst rest)
+     (case inst
+       [(global-get-inst imp-idx)
+        (case (index-tree-ref g-imps imp-idx)
+          [(nothing)
+           (left (obj-idx-err #"Global initializer global.get index out of import bounds" obj-idx #"import" imp-idx))]
+          [(just (import mod imp-name (global-import gt)))
+           (case (mark-resolved-global st (resolved-host-global (host-import-key mod imp-name) gt))
+             [(left err) (left err)]
+             [(right next-st) (process-global-init-insts rest obj-idx g-imps next-st)])]
+          [(just _)
+           (left (obj-idx-err #"Global initializer global.get target is not a global import" obj-idx #"import" imp-idx))])]
+       [_ (process-global-init-insts rest obj-idx g-imps st)])]))
+
+(define (gc-state->result [st : GcState]) : GcResult
+  (match-define (gc-state types funcs globals segs cache _work) st)
+  (match-define (gc-func-state live-def-funcs host-func-imps table-funcs) funcs)
+  (match-define (gc-global-state live-def-globals host-global-imps) globals)
+  (gc-result
+    (type-table-dict types)
+    (type-table->list types)
+    (ordered-set->list live-def-funcs)
+    (ordered-dict-entries host-func-imps)
+    (ordered-dict-keys host-func-imps)
+    (ordered-set->list table-funcs)
+    (ordered-set->list live-def-globals)
+    (ordered-dict-entries host-global-imps)
+    (ordered-dict-keys host-global-imps)
+    (ordered-set->list segs)
+    cache))
+
+(define (run-gc
+          [objs : (IndexTree IndexedObject)]
+          [global-defs : (Dict Bytes GlobalDef)]
+          [st : GcState]) : (Either Bytes GcResult)
+  (case (work-queue-pop (gc-state-work st))
+    [(nothing) (right (gc-state->result st))]
+    [(just (tuple2 w next-work))
+     (match-define (gc-state types funcs globals segs cache _old-work) st)
+     (let ([popped-st (gc-state types funcs globals segs cache next-work)])
+       (case w
+         [(work-func (obj-item obj-idx def-idx))
+          (case (index-tree-ref objs obj-idx)
+            [(nothing) (left (obj-idx-err #"Object index out of bounds during GC" obj-idx #"func" def-idx))]
+            [(just iobj)
+             (case (index-tree-ref (indexed-object-def-funcs iobj) def-idx)
+               [(nothing) (left (obj-idx-err #"Function index out of bounds during GC" obj-idx #"func" def-idx))]
+               [(just (wasm-object-function tidx _body relocs))
+                (case (index-tree-ref (indexed-object-types iobj) tidx)
+                  [(nothing) (left (obj-idx-err #"Function type index out of bounds during GC" obj-idx #"type" tidx))]
+                  [(just ft)
+                   (case (process-relocs objs global-defs obj-idx relocs (gc-register-type popped-st ft))
+                     [(left err) (left err)]
+                     [(right next-st) (run-gc objs global-defs next-st)])])])])]
+         [(work-seg (obj-item obj-idx seg-idx))
+          (case (index-tree-ref objs obj-idx)
+            [(nothing) (left (obj-idx-err #"Object index out of bounds during GC" obj-idx #"segment" seg-idx))]
+            [(just iobj)
+             (case (index-tree-ref (indexed-object-segments iobj) seg-idx)
+               [(nothing) (left (obj-idx-err #"Segment index out of bounds during GC" obj-idx #"segment" seg-idx))]
+               [(just (wasm-object-data-segment _name _p2align _flags _data relocs))
+                (case (process-relocs objs global-defs obj-idx relocs popped-st)
+                  [(left err) (left err)]
+                  [(right next-st) (run-gc objs global-defs next-st)])])])]
+         [(work-global (obj-item obj-idx def-idx))
+          (case (index-tree-ref objs obj-idx)
+            [(nothing) (left (obj-idx-err #"Object index out of bounds during GC" obj-idx #"global" def-idx))]
+            [(just iobj)
+             (case (index-tree-ref (indexed-object-def-globals iobj) def-idx)
+               [(nothing) (left (obj-idx-err #"Global index out of bounds during GC" obj-idx #"global" def-idx))]
+               [(just (global _gt init-insts))
+                (case (process-global-init-insts
+                        init-insts obj-idx (indexed-object-global-imports iobj) popped-st)
+                  [(left err) (left err)]
+                  [(right next-st) (run-gc objs global-defs next-st)])])])]))]))
+
+(define (run-linker-gc
+          [objs : (IndexTree IndexedObject)]
+          [syms : CollectedSymbols]) : (Either Bytes GcResult)
+  (match-define (collected-symbols global-defs _exports root-funcs root-segs root-globals) syms)
+  (match-define seeded
+    (mark-root-globals
+      (mark-root-segs
+        (mark-root-funcs (empty-gc-state) root-funcs)
+        root-segs)
+      root-globals))
+  (run-gc objs global-defs seeded))
