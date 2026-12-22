@@ -1,0 +1,255 @@
+#:module (tools objdump wasm-objdump)
+#:import {
+  (bytes)
+  (formats web-assembly)
+  (formats web-assembly-object)
+  (io)
+  (join-list)
+  (list)
+  (maybe)
+  (numbers)
+  (prim)
+}
+(export
+  (#:values format-wasm-object print-wasm-object))
+
+;; Human-readable dumper for relocatable WebAssembly `.o` object files.
+(types)
+
+(define (join-list-bytes [xs : (List Bytes)] [sep : Bytes]) : (JoinList Bytes)
+  (case xs
+    [(empty) (empty-jl)]
+    [(cons x (empty)) (single-jl x)]
+    [(cons x rest)
+     (cons-jl x (cons-jl sep (join-list-bytes rest sep)))]))
+
+(define (value-type->bytes [vt : ValueType]) : Bytes
+  (case vt
+    [(i32) #"i32"]
+    [(i64) #"i64"]
+    [(f32) #"f32"]
+    [(f64) #"f64"]
+    [(funcref) #"funcref"]))
+
+(define (format-type [t : Type]) : Bytes
+  (match-define (function-type inputs outputs) t)
+  (bytes-append
+    (jl->list
+      (varargs append-jl*
+        (single-jl #"(")
+        (join-list-bytes (map value-type->bytes inputs) #", ")
+        (single-jl #") -> (")
+        (join-list-bytes (map value-type->bytes outputs) #", ")
+        (single-jl #")")))))
+
+(define (format-limits [lim : Limits]) : Bytes
+  (case lim
+    [(limits-min min)
+     (bytes-append (varargs list #"min=" (integer->decimal-bytes min)))]
+    [(limits-min-max min max)
+     (bytes-append
+       (varargs list #"min=" (integer->decimal-bytes min) #" max=" (integer->decimal-bytes max)))]))
+
+(define (format-global-type [gt : GlobalType]) : Bytes
+  (match-define (global-type mut vt) gt)
+  (bytes-append
+    (varargs list (if mut #"mut " #"const ") (value-type->bytes vt))))
+
+(define (format-import [imp : Import]) : Bytes
+  (match-define (import mod name desc) imp)
+  (match-define desc-bytes
+    (case desc
+      [(function-import idx)
+       (bytes-append (varargs list #"func type=" (integer->decimal-bytes idx)))]
+      [(table-import _rt lim)
+       (bytes-append (varargs list #"table funcref " (format-limits lim)))]
+      [(memory-import lim)
+       (bytes-append (varargs list #"memory " (format-limits lim)))]
+      [(global-import gt)
+       (bytes-append (varargs list #"global " (format-global-type gt)))]))
+  (bytes-append (varargs list mod #"." name #" : " desc-bytes)))
+
+(define (reloc-type->name [t : WasmRelocType]) : Bytes
+  (case t
+    [(r-wasm-function-index-leb) #"R_WASM_FUNCTION_INDEX_LEB"]
+    [(r-wasm-table-index-sleb) #"R_WASM_TABLE_INDEX_SLEB"]
+    [(r-wasm-table-index-i32) #"R_WASM_TABLE_INDEX_I32"]
+    [(r-wasm-memory-addr-leb) #"R_WASM_MEMORY_ADDR_LEB"]
+    [(r-wasm-memory-addr-sleb) #"R_WASM_MEMORY_ADDR_SLEB"]
+    [(r-wasm-memory-addr-i32) #"R_WASM_MEMORY_ADDR_I32"]
+    [(r-wasm-type-index-leb) #"R_WASM_TYPE_INDEX_LEB"]
+    [(r-wasm-global-index-leb) #"R_WASM_GLOBAL_INDEX_LEB"]
+    [(r-wasm-memory-addr-leb64) #"R_WASM_MEMORY_ADDR_LEB64"]
+    [(r-wasm-memory-addr-sleb64) #"R_WASM_MEMORY_ADDR_SLEB64"]
+    [(r-wasm-memory-addr-i64) #"R_WASM_MEMORY_ADDR_I64"]
+    [(r-wasm-table-index-sleb64) #"R_WASM_TABLE_INDEX_SLEB64"]
+    [(r-wasm-table-index-i64) #"R_WASM_TABLE_INDEX_I64"]))
+
+(define (hex-u32-padded [v : Int]) : Bytes
+  (match-define hex (integer->hex-bytes v))
+  (match-define pad-len (- 8 (bytes-length hex)))
+  (if (<= pad-len 0)
+      hex
+      (bytes-append (varargs list (make-bytes/fill pad-len (u8 48)) hex))))
+
+(define (reloc-index-label [t : WasmRelocType]) : Bytes
+  (case t
+    [(r-wasm-type-index-leb) #" type="]
+    [(r-wasm-function-index-leb) #" sym="]
+    [(r-wasm-table-index-sleb) #" sym="]
+    [(r-wasm-table-index-i32) #" sym="]
+    [(r-wasm-memory-addr-leb) #" sym="]
+    [(r-wasm-memory-addr-sleb) #" sym="]
+    [(r-wasm-memory-addr-i32) #" sym="]
+    [(r-wasm-global-index-leb) #" sym="]
+    [(r-wasm-memory-addr-leb64) #" sym="]
+    [(r-wasm-memory-addr-sleb64) #" sym="]
+    [(r-wasm-memory-addr-i64) #" sym="]
+    [(r-wasm-table-index-sleb64) #" sym="]
+    [(r-wasm-table-index-i64) #" sym="]))
+
+(define (format-relocs [relocs : (List WasmRelocation)]) : (JoinList Bytes)
+  (concat-map-jl/list
+    (lambda ([r : WasmRelocation]) : (JoinList Bytes)
+      (match-define (wasm-relocation rtype offset index addend) r)
+      (varargs join-list
+        #"    "
+        (hex-u32-padded offset)
+        #" "
+        (reloc-type->name rtype)
+        (reloc-index-label rtype)
+        (integer->decimal-bytes index)
+        (if (wasm-reloc-has-addend? rtype)
+            (bytes-append (varargs list #" addend=" (integer->decimal-bytes addend)))
+            #"")
+        #"\n"))
+    relocs))
+
+(define [A] (format-indexed [xs : (List A)] [idx : Int] [f : (Int A -> (JoinList Bytes))]) : (JoinList Bytes)
+  (case xs
+    [(empty) (empty-jl)]
+    [(cons x rest)
+     (append-jl (f idx x) (format-indexed rest (+ idx 1) f))]))
+
+(define (format-func [idx : Int] [fn : WasmObjectFunction]) : (JoinList Bytes)
+  (match-define (wasm-object-function type-idx body relocs) fn)
+  (varargs append-jl*
+    (varargs join-list
+      (integer->decimal-bytes idx)
+      #": type="
+      (integer->decimal-bytes type-idx)
+      #" size="
+      (integer->decimal-bytes (bytes-length body))
+      #" relocs="
+      (integer->decimal-bytes (length relocs))
+      #"\n")
+    (format-relocs relocs)))
+
+(define (format-global [idx : Int] [g : Global]) : (JoinList Bytes)
+  (match-define (global gt init) g)
+  (varargs join-list
+    (integer->decimal-bytes idx)
+    #": "
+    (format-global-type gt)
+    #" init-insts="
+    (integer->decimal-bytes (length init))
+    #"\n"))
+
+(define (format-data-segment [idx : Int] [seg : WasmObjectDataSegment]) : (JoinList Bytes)
+  (match-define (wasm-object-data-segment name p2align flags data relocs) seg)
+  (varargs append-jl*
+    (varargs join-list
+      (integer->decimal-bytes idx)
+      #": "
+      name
+      #" align=2^"
+      (integer->decimal-bytes p2align)
+      #" flags=0x"
+      (integer->hex-bytes flags)
+      #" size="
+      (integer->decimal-bytes (bytes-length data))
+      #" relocs="
+      (integer->decimal-bytes (length relocs))
+      #"\n")
+    (format-relocs relocs)))
+
+(define (format-sym-flags [flags : Int]) : Bytes
+  (bytes-append
+    (varargs list
+      (if (wasm-sym-local? flags) #" local" #"")
+      (if (= (bitwise-and flags (wasm-sym-binding-mask)) (wasm-sym-binding-weak)) #" weak" #"")
+      (if (not (= (bitwise-and flags (wasm-sym-visibility-hidden)) 0)) #" hidden" #"")
+      (if (wasm-sym-undefined? flags) #" undef" #"")
+      (if (wasm-sym-exported? flags) #" export" #"")
+      (if (wasm-sym-explicit-name? flags) #" explicit" #"")
+      (if (wasm-sym-no-strip? flags) #" no-strip" #""))))
+
+(define (format-symbol [idx : Int] [sym : WasmSymbol]) : (JoinList Bytes)
+  (match-define flags (wasm-symbol-flags sym))
+  (match-define name (wasm-symbol-name sym))
+  (match-define kind-and-loc
+    (case sym
+      [(wasm-func-symbol _ fidx _)
+       (bytes-append (varargs list #"func index=" (integer->decimal-bytes fidx)))]
+      [(wasm-global-symbol _ gidx _)
+       (bytes-append (varargs list #"global index=" (integer->decimal-bytes gidx)))]
+      [(wasm-data-symbol _ _ def)
+       (case def
+         [(nothing) #"data undef"]
+         [(just (wasm-data-symbol-def seg-idx offset size))
+          (bytes-append
+            (varargs list
+              #"data seg="
+              (integer->decimal-bytes seg-idx)
+              #"+"
+              (integer->decimal-bytes offset)
+              #" size="
+              (integer->decimal-bytes size)))])]))
+  (varargs join-list
+    (integer->decimal-bytes idx)
+    #": "
+    kind-and-loc
+    #" flags=0x"
+    (integer->hex-bytes flags)
+    (format-sym-flags flags)
+    #" | "
+    name
+    #"\n"))
+
+(define (format-target-feature [f : WasmTargetFeature]) : (JoinList Bytes)
+  (match-define (wasm-target-feature policy name) f)
+  (match-define prefix
+    (case policy
+      [(feature-used) #"+"]
+      [(feature-required) #"="]
+      [(feature-disallowed) #"-"]))
+  (varargs join-list prefix name #"\n"))
+
+;; Format a parsed `WasmObject` into a human-readable textual summary.
+(define (format-wasm-object [obj : WasmObject]) : Bytes
+  (match-define (wasm-object types imports funcs globals data-segs syms features) obj)
+  (bytes-append
+    (jl->list
+      (varargs append-jl*
+        (single-jl #"-- Types --\n")
+        (format-indexed types 0
+          (lambda ([idx : Int] [t : Type]) : (JoinList Bytes)
+            (varargs join-list (integer->decimal-bytes idx) #": " (format-type t) #"\n")))
+        (single-jl #"\n-- Imports --\n")
+        (format-indexed imports 0
+          (lambda ([idx : Int] [imp : Import]) : (JoinList Bytes)
+            (varargs join-list (integer->decimal-bytes idx) #": " (format-import imp) #"\n")))
+        (single-jl #"\n-- Functions --\n")
+        (format-indexed funcs 0 format-func)
+        (single-jl #"\n-- Globals --\n")
+        (format-indexed globals 0 format-global)
+        (single-jl #"\n-- Data Segments --\n")
+        (format-indexed data-segs 0 format-data-segment)
+        (single-jl #"\n-- Symbol Table --\n")
+        (format-indexed syms 0 format-symbol)
+        (single-jl #"\n-- Target Features --\n")
+        (concat-map-jl/list format-target-feature features)))))
+
+;; Write a human-readable dump of `obj` to `output`.
+(define (print-wasm-object [obj : WasmObject] [output : OutputPort]) : Void
+  (write-all-bytes (format-wasm-object obj) output))

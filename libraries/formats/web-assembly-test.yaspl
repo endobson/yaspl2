@@ -2,6 +2,7 @@
 #:import {
   (bytes)
   (data lifted-primitives)
+  (data ordering)
   (either)
   (formats web-assembly)
   (join-list)
@@ -257,9 +258,8 @@
             (lambda () (expect-equal/int end expected-end)))))])))
 
 (define (test-bytes-le-helpers) : (Maybe FailedAssertion)
-  (match-define buf (make-bytes 10))
+  (match-define buf (make-bytes 6))
   (begin
-    (bytes-set!/i64-le buf 1 (bitwise-ior (logical-shift-left #x01020304 32) #x05060708))
     ((and-check
        (varargs list
          (check-just-bytes (bytes/i32-le 0) #"\x00\x00\x00\x00")
@@ -271,18 +271,14 @@
          ;; Construct -2147483649 via shift so the x86-64 compiler doesn't fold a negative imm64.
          (check-nothing-bytes (bytes/i32-le (- 0 (+ (logical-shift-left 1 31) 1))))
          (check-nothing-bytes (bytes/i32-le 4294967296))
-         (lambda () (expect-equal/bytes (bytes/i64-le 0) #"\x00\x00\x00\x00\x00\x00\x00\x00"))
-         (lambda () (expect-equal/bytes (bytes/i64-le (- 0 1)) #"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF"))
          (lambda ()
-           (expect-equal/bytes
-             (bytes/i64-le (- 0 (logical-shift-left 1 63)))
-             #"\x00\x00\x00\x00\x00\x00\x00\x80"))
+           (expect-equal/boolean (bytes-set!/i32-le buf 1 #x12345678) #t))
          (lambda ()
-           (expect-equal/bytes
-             (bytes/i64-le 9223372036854775807)
-             #"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x7F"))
+           (expect-equal/bytes buf #"\x00\x78\x56\x34\x12\x00"))
          (lambda ()
-           (expect-equal/bytes buf #"\x00\x08\x07\x06\x05\x04\x03\x02\x01\x00")))))))
+           (expect-equal/boolean (bytes-set!/i32-le buf 1 #x100000000) #f))
+         (lambda ()
+           (expect-equal/bytes buf #"\x00\x78\x56\x34\x12\x00")))))))
 
 (define (check-reloc-entry
           [r : WasmRelocation]
@@ -385,6 +381,7 @@
           [rt : WasmRelocType]
           [expected-code : Int]
           [expected-addend : Boolean]
+          [expected-s32-addend : Boolean]
           [expected-width : Int]) : (-> (Maybe FailedAssertion))
   (lambda ()
     (match-define code (wasm-reloc-type->code rt))
@@ -396,24 +393,25 @@
              [(nothing) (just (failure #"Expected Just from code->wasm-reloc-type"))]
              [(just rt2) (expect-equal/int (wasm-reloc-type->code rt2) expected-code)]))
          (lambda () (expect-equal/boolean (wasm-reloc-has-addend? rt) expected-addend))
+         (lambda () (expect-equal/boolean (wasm-reloc-has-s32-addend? rt) expected-s32-addend))
          (lambda () (expect-equal/int (wasm-reloc-byte-width rt) expected-width)))))))
 
 (define (test-reloc-type-metadata) : (Maybe FailedAssertion)
   ((and-check
      (varargs list
-       (check-reloc-meta (r-wasm-function-index-leb) 0 #f 5)
-       (check-reloc-meta (r-wasm-table-index-sleb) 1 #f 5)
-       (check-reloc-meta (r-wasm-table-index-i32) 2 #f 4)
-       (check-reloc-meta (r-wasm-memory-addr-leb) 3 #t 5)
-       (check-reloc-meta (r-wasm-memory-addr-sleb) 4 #t 5)
-       (check-reloc-meta (r-wasm-memory-addr-i32) 5 #t 4)
-       (check-reloc-meta (r-wasm-type-index-leb) 6 #f 5)
-       (check-reloc-meta (r-wasm-global-index-leb) 7 #f 5)
-       (check-reloc-meta (r-wasm-memory-addr-leb64) 14 #t 10)
-       (check-reloc-meta (r-wasm-memory-addr-sleb64) 15 #t 10)
-       (check-reloc-meta (r-wasm-memory-addr-i64) 16 #t 8)
-       (check-reloc-meta (r-wasm-table-index-sleb64) 18 #f 10)
-       (check-reloc-meta (r-wasm-table-index-i64) 19 #f 8)
+       (check-reloc-meta (r-wasm-function-index-leb) 0 #f #f 5)
+       (check-reloc-meta (r-wasm-table-index-sleb) 1 #f #f 5)
+       (check-reloc-meta (r-wasm-table-index-i32) 2 #f #f 4)
+       (check-reloc-meta (r-wasm-memory-addr-leb) 3 #t #t 5)
+       (check-reloc-meta (r-wasm-memory-addr-sleb) 4 #t #t 5)
+       (check-reloc-meta (r-wasm-memory-addr-i32) 5 #t #t 4)
+       (check-reloc-meta (r-wasm-type-index-leb) 6 #f #f 5)
+       (check-reloc-meta (r-wasm-global-index-leb) 7 #f #f 5)
+       (check-reloc-meta (r-wasm-memory-addr-leb64) 14 #t #f 10)
+       (check-reloc-meta (r-wasm-memory-addr-sleb64) 15 #t #f 10)
+       (check-reloc-meta (r-wasm-memory-addr-i64) 16 #t #f 8)
+       (check-reloc-meta (r-wasm-table-index-sleb64) 18 #f #f 10)
+       (check-reloc-meta (r-wasm-table-index-i64) 19 #f #f 8)
        (lambda () (expect-equal/boolean (case (code->wasm-reloc-type (- 0 1)) [(nothing) #t] [_ #f]) #t))
        (lambda () (expect-equal/boolean (case (code->wasm-reloc-type 8) [(nothing) #t] [_ #f]) #t))
        (lambda () (expect-equal/boolean (case (code->wasm-reloc-type 13) [(nothing) #t] [_ #f]) #t))
@@ -861,16 +859,142 @@
            [(left err) (expect-equal/bytes err #"Truncated Wasm section")]
            [(right _) (just (failure #"Expected truncated section failure"))]))))))
 
+(define (expect-ordering [actual : Ordering] [expected : Ordering]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (tuple2 actual expected)
+      [(tuple2 (less-than) (less-than)) (nothing)]
+      [(tuple2 (equal-to) (equal-to)) (nothing)]
+      [(tuple2 (greater-than) (greater-than)) (nothing)]
+      [_ (just (failure #"Ordering did not match expected"))])))
+
+(define (check-uleb-len [v : Int]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (expect-equal/int (unsigned-leb128-length v) (bytes-length (uleb v)))))
+
+(define (check-sleb-len [v : Int]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (expect-equal/int (signed-leb128-length v) (bytes-length (sleb v)))))
+
+(define (test-leb128-length-and-patchers) : (Maybe FailedAssertion)
+  (match-define int64-min (- 0 (logical-shift-left 1 63)))
+  (match-define buf5 (make-bytes 7))
+  (match-define buf10 (make-bytes 12))
+  ((and-check
+     (varargs list
+       (check-uleb-len 0)
+       (check-uleb-len 127)
+       (check-uleb-len 128)
+       (check-uleb-len #xFFFFFFFF)
+       (check-uleb-len #x7FFFFFFFFFFFFFFF)
+       (check-sleb-len 0)
+       (check-sleb-len 63)
+       (check-sleb-len 64)
+       (check-sleb-len (- 0 1))
+       (check-sleb-len (- 0 64))
+       (check-sleb-len (- 0 65))
+       (check-sleb-len 127)
+       (check-sleb-len 128)
+       (check-sleb-len #xFFFFFFFF)
+       (check-sleb-len #x7FFFFFFFFFFFFFFF)
+       (check-sleb-len int64-min)
+       (lambda ()
+         (match-define ok (bytes-set!/uleb128-5 buf5 1 #x12345))
+         ((and-check
+            (varargs list
+              (lambda () (expect-equal/boolean ok #t))
+              (check-just-bytes (unsigned-leb128/5 #x12345) (subbytes buf5 1 6))))))
+       (lambda () (expect-equal/boolean (bytes-set!/uleb128-5 buf5 1 (- 0 1)) #f))
+       (lambda ()
+         (match-define ok (bytes-set!/sleb128-5 buf5 1 (- 0 #x80000000)))
+         ((and-check
+            (varargs list
+              (lambda () (expect-equal/boolean ok #t))
+              (check-just-bytes (signed-leb128/5 (- 0 #x80000000)) (subbytes buf5 1 6))))))
+       (lambda () (expect-equal/boolean (bytes-set!/sleb128-5 buf5 1 #x80000000) #f))
+       (lambda ()
+         (match-define ok (bytes-set!/uleb128-10 buf10 1 #x7FFFFFFFFFFFFFFF))
+         ((and-check
+            (varargs list
+              (lambda () (expect-equal/boolean ok #t))
+              (check-just-bytes (unsigned-leb128/10 #x7FFFFFFFFFFFFFFF) (subbytes buf10 1 11))))))
+       (lambda () (expect-equal/boolean (bytes-set!/uleb128-10 buf10 1 (logical-shift-left 1 63)) #f))
+       (lambda ()
+         (begin
+           (bytes-set!/sleb128-10 buf10 1 (logical-shift-left 1 63))
+           (expect-equal/bytes
+             (subbytes buf10 1 11)
+             (signed-leb128/10 (logical-shift-left 1 63)))))))))
+
+(define (test-type-and-value-type-cmp) : (Maybe FailedAssertion)
+  (match-define t-empty (function-type (empty) (empty)))
+  (match-define t-i32 (function-type (varargs list (i32)) (empty)))
+  (match-define t-i64 (function-type (varargs list (i64)) (empty)))
+  (match-define t-i32-i64 (function-type (varargs list (i32) (i64)) (empty)))
+  (match-define t-i32->i32 (function-type (varargs list (i32)) (varargs list (i32))))
+  (match-define t-i32->i64 (function-type (varargs list (i32)) (varargs list (i64))))
+  ((and-check
+     (varargs list
+       (expect-ordering (value-type-cmp (i32) (i32)) (equal-to))
+       (expect-ordering (value-type-cmp (i32) (i64)) (less-than))
+       (expect-ordering (value-type-cmp (funcref) (f64)) (greater-than))
+       (expect-ordering (value-type-cmp (f32) (f64)) (less-than))
+       (expect-ordering (type-cmp t-i32->i32 t-i32->i32) (equal-to))
+       (expect-ordering (type-cmp t-empty t-i32) (less-than))
+       (expect-ordering (type-cmp t-i32 t-i64) (less-than))
+       (expect-ordering (type-cmp t-i64 t-i32) (greater-than))
+       (expect-ordering (type-cmp t-i32 t-i32-i64) (less-than))
+       (expect-ordering (type-cmp t-i32 t-i32->i32) (less-than))
+       (expect-ordering (type-cmp t-i32->i32 t-i32->i64) (less-than))
+       (expect-ordering (type-cmp t-i32->i64 t-i32->i32) (greater-than))))))
+
+(define (test-encode-either-errors-and-start) : (Maybe FailedAssertion)
+  ((and-check
+     (varargs list
+       (lambda ()
+         (case (encode-function-body/relocs/either
+                 (empty)
+                 (varargs list (reloc-call-indirect-inst 0 1)))
+           [(left err) (expect-equal/bytes err #"reloc-call-indirect only supports table index 0")]
+           [(right _) (just (failure #"Expected reloc-call-indirect non-zero table error"))]))
+       (lambda ()
+         (case (encode-function-body/relocs/either
+                 (empty)
+                 (varargs list (reloc-return-call-indirect-inst 0 2)))
+           [(left err) (expect-equal/bytes err #"reloc-call-indirect only supports table index 0")]
+           [(right _) (just (failure #"Expected reloc-return-call-indirect non-zero table error"))]))
+       (lambda ()
+         (case (encode-function-body/relocs/either
+                 (empty)
+                 (varargs list (const-i32-inst #x80000000)))
+           [(left err) (expect-equal/bytes err #"i32.const value out of signed 32-bit range")]
+           [(right _) (just (failure #"Expected i32.const out-of-range error"))]))
+       (lambda ()
+         (case (encode-function-body/relocs/either
+                 (empty)
+                 (varargs list (reloc-call-inst 0 (- 0 1))))
+           [(left err) (expect-equal/bytes err #"relocatable instruction index out of u32 range")]
+           [(right _) (just (failure #"Expected negative reloc index error"))]))
+       (lambda ()
+         (expect-equal/bytes (bytes-append (jl->list (encode-start-section (no-start)))) #""))
+       (lambda ()
+         (expect-equal/bytes
+           (bytes-append (jl->list (encode-start-section (just (lifted-int 3)))))
+           #"\x08\x01\x03"))))))
+
 (define (reloc-tests) : (List TestCase)
   (varargs list
     (test-case #"decode LEB128 boundaries and errors" test-decode-leb128-boundaries)
+    (test-case #"LEB128 length and in-place patchers" test-leb128-length-and-patchers)
     (test-case #"bytes LE helpers" test-bytes-le-helpers)
     (test-case #"all reloc instructions" test-all-reloc-instructions)
     (test-case #"load16/store16 encode-function-body/relocs" test-load16-store16-encode-relocs)
     (test-case #"reloc type metadata" test-reloc-type-metadata)
+    (test-case #"value and type ordering" test-type-and-value-type-cmp)
     (test-case #"value and type equality" test-value-and-type-equality)
     (test-case #"global and limits equality" test-global-and-limits-equality)
     (test-case #"import equality" test-import-equality)
+    (test-case #"encode-function-body/relocs/either errors and start section"
+               test-encode-either-errors-and-start)
     (test-case #"wasm section parsing" test-wasm-section-parsing)))
 
 (define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int

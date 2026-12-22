@@ -26,7 +26,7 @@ yaspl_binary(
         "//libraries/data:either",
         "//libraries/data:list",
         "//libraries/data:maybe",
-        "//libraries/formats:web-assembly-object",
+        "//libraries/formats:web-assembly-object-writer",
         "//libraries/yaspl:x86-64-assembly",
     ],
 )
@@ -43,7 +43,7 @@ yaspl_bootstrap_binary(
         "//libraries/data:either",
         "//libraries/data:list",
         "//libraries/data:maybe",
-        "//libraries/formats:web-assembly-object",
+        "//libraries/formats:web-assembly-object-writer",
         "//libraries/yaspl:x86-64-assembly",
     ],
 )
@@ -453,6 +453,7 @@ yaspl_test(
         "//libraries/data:tuples",
         "//libraries/formats:web-assembly",
         "//libraries/formats:web-assembly-object",
+        "//libraries/formats:web-assembly-object-writer",
         "//libraries/yaspl:math-operations",
         "//libraries/yaspl:wasm-linker",
     ],
