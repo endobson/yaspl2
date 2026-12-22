@@ -63,6 +63,8 @@
   (syscalls)
   (tuples)
   (yaspl math-operations)
+  (yaspl wasm-abi)
+  (yaspl wasm-codegen)
 }
 (export
   (#:values
@@ -74,7 +76,7 @@
 ;;
 ;; ABI & object layout:
 ;;   - Plain direct-call ABI: every user function has Wasm type
-;;     `(i64 x N) -> (i64)` and raw unmangled global symbol name.
+;;     `(i64 x N) -> (result i64)` and raw unmangled global symbol name.
 ;;   - Always imports `"env"."__linear_memory"` (`limits-min 0`); never imports
 ;;     `"__indirect_function_table"` and emits empty `target-features`.
 ;;   - Emits only the `"wasi_snapshot_preview1"` imports actually referenced
@@ -92,19 +94,6 @@
       [needs-exit : Boolean]
       [needs-write : Boolean]))
 
-  ;; Deduplicated Wasm Type section builder keyed by encoded type bytes.
-  ;; Invariant: `(length rev-types) == next-idx`, and `rev-types` stores
-  ;; distinct types in reverse index order.
-  (define-type TypeTable
-    (type-table
-      [type-indices : (Dict Bytes LiftedInt)]
-      [rev-types : (List Type)]
-      [next-idx : Int]))
-
-  ;; Object-local function index and symbol table index for an imported/defined function.
-  (define-type FuncRef
-    (func-ref [func-idx : Int] [sym-idx : Int]))
-
   ;; Registration metadata for a defined user function in the module.
   (define-type FuncInfo
     (func-info
@@ -112,7 +101,6 @@
       [sym-idx : Int]
       [type-idx : Int]
       [arity : Int]
-      [param-types : (List p:Type)]
       [return-type : p:Type]))
 
   ;; Accumulator used while registering WASI imports, optional `_start`, and user functions.
@@ -136,13 +124,7 @@
 
   ;; Lexical variable binding inside a function body (Wasm local index + prim-language Type).
   (define-type LocalBinding
-    (local-binding [idx : Int] [type : p:Type]))
-
-  ;; Instruction builder and monotonic `i64` local allocator for a single function body.
-  (define-type EmitState
-    (emit-state
-      [next-local : Int]
-      [insts : (JoinList Instruction)])))
+    (local-binding [idx : Int] [type : p:Type])))
 
 ;; Lower a `prim-language` library module to a relocatable `WasmObject` (no `_start`).
 (define (compile-prim-module->wasm-object [mod : p:Module]) : (Either Bytes WasmObject)
@@ -152,24 +134,6 @@
 ;; with an exported `NO_STRIP` `_start : () -> ()` entrypoint calling `main(argc)`.
 (define (compile-prim-binary-module->wasm-object [mod : p:Module]) : (Either Bytes WasmObject)
   (compile-prim-module* mod #t))
-
-;; --- Type table deduplication ---
-
-(define (empty-type-table) : TypeTable
-  (type-table (make-dict bytes-cmp) (empty) 0))
-
-(define (intern-type [tt : TypeTable] [t : Type]) : (Tuple2 LiftedInt TypeTable)
-  (match-define (type-table indices rev-types next-idx) tt)
-  (match-define key (bytes-append (jl->list (encode-type-section (varargs list t)))))
-  (case (dict-ref indices key)
-    [(just idx) (tuple2 idx tt)]
-    [(nothing)
-     (tuple2
-       (lifted-int next-idx)
-       (type-table
-         (dict-set indices key (lifted-int next-idx))
-         (cons t rev-types)
-         (+ next-idx 1)))]))
 
 ;; --- Syscall pre-scan (recursive across all statements and expressions) ---
 
@@ -228,57 +192,54 @@
 
 ;; --- Module indexing: WASI imports, optional _start, and user functions ---
 
+(define (register-wasi-import/required
+          [name : Bytes]
+          [ty : Type]
+          [st : ModuleIndexState]) : (Tuple2 FuncRef ModuleIndexState)
+  (case st
+    [(module-index-state types rev-imports rev-syms funcs next-fidx next-sidx)
+     (match-define (tuple2 (lifted-int tidx) types1) (intern-type types ty))
+     (match-define imp (import (wasm-wasi-module-name) name (function-import tidx)))
+     (match-define sym (wasm-func-symbol (wasm-sym-undefined) next-fidx name))
+     (tuple2
+       (func-ref next-fidx next-sidx)
+       (module-index-state
+         types1
+         (cons imp rev-imports)
+         (cons sym rev-syms)
+         funcs
+         (+ next-fidx 1)
+         (+ next-sidx 1)))]))
+
 (define (register-wasi-import
           [needed? : Boolean]
           [name : Bytes]
           [ty : Type]
           [st : ModuleIndexState]) : (Tuple2 (Maybe FuncRef) ModuleIndexState)
   (if needed?
-      (case st
-        [(module-index-state types rev-imports rev-syms funcs next-fidx next-sidx)
-         (match-define (tuple2 (lifted-int tidx) types1) (intern-type types ty))
-         (match-define imp (import #"wasi_snapshot_preview1" name (function-import tidx)))
-         (match-define sym (wasm-func-symbol (wasm-sym-undefined) next-fidx name))
-         (tuple2
-           (just (func-ref next-fidx next-sidx))
-           (module-index-state
-             types1
-             (cons imp rev-imports)
-             (cons sym rev-syms)
-             funcs
-             (+ next-fidx 1)
-             (+ next-sidx 1)))])
+      (case (register-wasi-import/required name ty st)
+        [(tuple2 ref st1) (tuple2 (just ref) st1)])
       (tuple2 (nothing) st)))
 
-(define (register-start-func [include-start? : Boolean] [st : ModuleIndexState])
-  : (Tuple2 (Maybe LiftedInt) ModuleIndexState)
-  (if include-start?
-      (case st
-        [(module-index-state types rev-imports rev-syms funcs next-fidx next-sidx)
-         (match-define (tuple2 (lifted-int start-tidx) types1)
-           (intern-type types (function-type (empty) (empty))))
-         (match-define start-sym
-           (wasm-func-symbol
-             (bitwise-ior (wasm-sym-exported) (wasm-sym-no-strip))
-             next-fidx
-             #"_start"))
-         (tuple2
-           (just (lifted-int start-tidx))
-           (module-index-state
-             types1
-             rev-imports
-             (cons start-sym rev-syms)
-             funcs
-             (+ next-fidx 1)
-             (+ next-sidx 1)))])
-      (tuple2 (nothing) st)))
-
-(define (make-i64-list [n : Int]) : (List ValueType)
-  (build-list n (lambda ([_ : Int]) : ValueType (i64))))
-
-(define (extract-arg-type [arg : (Tuple2 Bytes p:Type)]) : p:Type
-  (case arg
-    [(tuple2 _ ty) ty]))
+(define (register-start-func/required [st : ModuleIndexState]) : (Tuple2 LiftedInt ModuleIndexState)
+  (case st
+    [(module-index-state types rev-imports rev-syms funcs next-fidx next-sidx)
+     (match-define (tuple2 (lifted-int start-tidx) types1)
+       (intern-type types (function-type (empty) (empty))))
+     (match-define start-sym
+       (wasm-func-symbol
+         (bitwise-ior (wasm-sym-exported) (wasm-sym-no-strip))
+         next-fidx
+         (wasm-runtime-start-symbol-name)))
+     (tuple2
+       (lifted-int start-tidx)
+       (module-index-state
+         types1
+         rev-imports
+         (cons start-sym rev-syms)
+         funcs
+         (+ next-fidx 1)
+         (+ next-sidx 1)))]))
 
 (define (register-user-functions
           [defs : (List FunctionDefinition)]
@@ -287,14 +248,14 @@
   (case defs
     [(empty) (right st)]
     [(cons (function-definition name args ret-ty _body) rest)
-     (if (and include-start? (bytes=? name #"_start"))
+     (if (and include-start? (bytes=? name (wasm-runtime-start-symbol-name)))
          (left #"Cannot define function named _start in prim binary")
          (case st
            [(module-index-state types rev-imports rev-syms funcs next-fidx next-sidx)
             (match-define arity (length args))
-            (match-define fn-ty (function-type (make-i64-list arity) (varargs list (i64))))
+            (match-define fn-ty (function-type (emit-i64-locals 0 arity) (varargs list (i64))))
             (match-define (tuple2 (lifted-int tidx) types1) (intern-type types fn-ty))
-            (match-define info (func-info next-fidx next-sidx tidx arity (map extract-arg-type args) ret-ty))
+            (match-define info (func-info next-fidx next-sidx tidx arity ret-ty))
             (case (dict-maybe-add funcs name info)
               [(nothing)
                (left (bytes-append (varargs list #"Duplicate function name: " name)))]
@@ -313,147 +274,160 @@
 
 ;; --- Top-level module lowering ---
 
+(define (find-function-def [defs : (List FunctionDefinition)] [target : Bytes])
+  : (Maybe FunctionDefinition)
+  (case defs
+    [(empty) (nothing)]
+    [(cons d rest)
+     (case d
+       [(function-definition name _ _ _)
+        (if (bytes=? name target)
+            (just d)
+            (find-function-def rest target))])]))
+
+(define (validate-binary-main [defs : (List FunctionDefinition)]) : (Maybe Bytes)
+  (case (find-function-def defs #"main")
+    [(nothing) (just #"Binary module must define main")]
+    [(just (function-definition _ args ret-ty _))
+     (case args
+       [(cons (tuple2 _ arg-ty) (empty))
+        (case arg-ty
+          [(int64-type)
+           (case ret-ty
+             [(int64-type) (nothing)]
+             [(int8-type) (nothing)]
+             [_ (just #"main function must return int64 or int8")])]
+          [_ (just #"main function argument must have type int64")])]
+       [_ (just #"main function must take 1 argument")])]))
+
 (define (compile-prim-module* [mod : p:Module] [include-start? : Boolean])
   : (Either Bytes WasmObject)
   (match-define (p:module _ _ defs) mod)
   (match-define (syscall-usage has-exit has-write)
     (scan-functions-syscalls defs (syscall-usage #f #f)))
-  (match-define needs-args-sizes-get include-start?)
-  (match-define needs-proc-exit (or include-start? has-exit))
-  (match-define needs-fd-write has-write)
   (match-define init-st
     (module-index-state
       (empty-type-table)
-      (varargs list (import #"env" #"__linear_memory" (memory-import (limits-min 0))))
+      (varargs list (wasm-env-memory-import))
       (empty)
       (make-dict bytes-cmp)
       0
       0))
-  (match-define (tuple2 args-sizes-get-ref st1)
-    (register-wasi-import
-      needs-args-sizes-get
+  (if include-start?
+      (compile-prim-binary* defs has-write init-st)
+      (compile-prim-library* defs has-exit has-write init-st)))
+
+(define (compile-prim-binary*
+          [defs : (List FunctionDefinition)]
+          [has-write : Boolean]
+          [init-st : ModuleIndexState]) : (Either Bytes WasmObject)
+  (match-define (tuple2 asg-ref st1)
+    (register-wasi-import/required
       #"args_sizes_get"
       (function-type (varargs list (i32) (i32)) (varargs list (i32)))
       init-st))
-  (match-define (tuple2 proc-exit-ref st2)
-    (register-wasi-import
-      needs-proc-exit
+  (match-define (tuple2 pe-ref st2)
+    (register-wasi-import/required
       #"proc_exit"
       (function-type (varargs list (i32)) (empty))
       st1))
   (match-define (tuple2 fd-write-ref st3)
     (register-wasi-import
-      needs-fd-write
+      has-write
       #"fd_write"
       (function-type (varargs list (i32) (i32) (i32) (i32)) (varargs list (i32)))
       st2))
-  (match-define (tuple2 maybe-start-tidx st4)
-    (register-start-func include-start? st3))
-  (case (register-user-functions defs include-start? st4)
+  (match-define (tuple2 (lifted-int start-tidx) st4) (register-start-func/required st3))
+  (case (register-user-functions defs #t st4)
     [(left err) (left err)]
-    [(right (module-index-state (type-table _ rev-types _) rev-imports rev-syms funcs _ _))
+    [(right (module-index-state types rev-imports rev-syms funcs _ _))
+     (case (validate-binary-main defs)
+       [(just err) (left err)]
+       [(nothing)
+        (match-define cenv (compile-env funcs (just pe-ref) fd-write-ref))
+        (case (compile-user-functions defs cenv)
+          [(left err) (left err)]
+          [(right user-funcs)
+           (case (dict-ref funcs #"main")
+             [(nothing) (left #"Binary module must define main")]
+             [(just (func-info main-fidx main-sidx _ _ _))
+              (match-define all-funcs
+                (cons
+                  (build-start-function start-tidx asg-ref pe-ref main-fidx main-sidx)
+                  user-funcs))
+              (right
+                (wasm-object
+                  (type-table->list types)
+                  (reverse rev-imports)
+                  all-funcs
+                  (empty)
+                  (empty)
+                  (reverse rev-syms)
+                  (empty)))])])])]))
+
+(define (compile-prim-library*
+          [defs : (List FunctionDefinition)]
+          [has-exit : Boolean]
+          [has-write : Boolean]
+          [init-st : ModuleIndexState]) : (Either Bytes WasmObject)
+  (match-define (tuple2 proc-exit-ref st1)
+    (register-wasi-import
+      has-exit
+      #"proc_exit"
+      (function-type (varargs list (i32)) (empty))
+      init-st))
+  (match-define (tuple2 fd-write-ref st2)
+    (register-wasi-import
+      has-write
+      #"fd_write"
+      (function-type (varargs list (i32) (i32) (i32) (i32)) (varargs list (i32)))
+      st1))
+  (case (register-user-functions defs #f st2)
+    [(left err) (left err)]
+    [(right (module-index-state types rev-imports rev-syms funcs _ _))
      (match-define cenv (compile-env funcs proc-exit-ref fd-write-ref))
      (case (compile-user-functions defs cenv)
        [(left err) (left err)]
        [(right user-funcs)
-        (case (build-final-functions
-                include-start?
-                maybe-start-tidx
-                args-sizes-get-ref
-                proc-exit-ref
-                funcs
-                user-funcs)
-          [(left err) (left err)]
-          [(right all-funcs)
-           (right
-             (wasm-object
-               (reverse rev-types)
-               (reverse rev-imports)
-               all-funcs
-               (empty)
-               (empty)
-               (reverse rev-syms)
-               (empty)))])])]))
+        (right
+          (wasm-object
+            (type-table->list types)
+            (reverse rev-imports)
+            user-funcs
+            (empty)
+            (empty)
+            (reverse rev-syms)
+            (empty)))])]))
 
 (define (build-start-function
-          [maybe-start-tidx : (Maybe LiftedInt)]
-          [args-sizes-get-ref : (Maybe FuncRef)]
-          [proc-exit-ref : (Maybe FuncRef)]
+          [start-tidx : Int]
+          [asg-ref : FuncRef]
+          [pe-ref : FuncRef]
           [main-fidx : Int]
-          [main-sidx : Int]
-          [user-funcs : (List WasmObjectFunction)])
-  : (Either Bytes (List WasmObjectFunction))
-  (case maybe-start-tidx
-    [(nothing) (left #"Internal error: missing _start type index")]
-    [(just (lifted-int start-tidx))
-     (case args-sizes-get-ref
-       [(nothing) (left #"Internal error: missing args_sizes_get import")]
-       [(just (func-ref asg-fidx asg-sidx))
-        (case proc-exit-ref
-          [(nothing) (left #"Internal error: missing proc_exit import")]
-          [(just (func-ref pe-fidx pe-sidx))
-           (match-define start-insts
-             (varargs list
-               (const-i32-inst 0)
-               (const-i32-inst 4)
-               (reloc-call-inst asg-sidx asg-fidx)
-               (const-i32-inst 0)
-               (ne-i32-inst)
-               (if-inst
-                 (empty-block-type)
-                 (varargs list (unreachable-inst))
-                 (empty))
-               (const-i32-inst 0)
-               (load-i32-inst 2 0)
-               (extend-i32-u-i64-inst)
-               (reloc-call-inst main-sidx main-fidx)
-               (wrap-i64-i32-inst)
-               (reloc-call-inst pe-sidx pe-fidx)
-               (unreachable-inst)))
-           (match-define (tuple2 start-body start-relocs)
-             (encode-function-body/relocs (empty) start-insts))
-           (right (cons (wasm-object-function start-tidx start-body start-relocs) user-funcs))])])]))
-
-(define (build-final-functions
-          [include-start? : Boolean]
-          [maybe-start-tidx : (Maybe LiftedInt)]
-          [args-sizes-get-ref : (Maybe FuncRef)]
-          [proc-exit-ref : (Maybe FuncRef)]
-          [funcs : (Dict Bytes FuncInfo)]
-          [user-funcs : (List WasmObjectFunction)])
-  : (Either Bytes (List WasmObjectFunction))
-  (if include-start?
-      (case (dict-ref funcs #"main")
-        [(nothing) (left #"Binary module must define main")]
-        [(just (func-info main-fidx main-sidx _ main-arity main-param-types main-ret-type))
-         (if (= main-arity 1)
-             (case main-param-types
-               [(cons (int64-type) (empty))
-                (case main-ret-type
-                  [(int64-type)
-                   (build-start-function
-                     maybe-start-tidx args-sizes-get-ref proc-exit-ref main-fidx main-sidx user-funcs)]
-                  [(int8-type)
-                   (build-start-function
-                     maybe-start-tidx args-sizes-get-ref proc-exit-ref main-fidx main-sidx user-funcs)]
-                  [_ (left #"main function must return int64 or int8")])]
-               [_ (left #"main function argument must have type int64")])
-             (left #"main function must take 1 argument"))])
-      (right user-funcs)))
+          [main-sidx : Int]) : WasmObjectFunction
+  (match-define (func-ref asg-fidx asg-sidx) asg-ref)
+  (match-define (func-ref pe-fidx pe-sidx) pe-ref)
+  (match-define start-insts
+    (varargs list
+      (const-i32-inst (scratch-argc-addr))
+      (const-i32-inst (scratch-argv-buf-size-addr))
+      (reloc-call-inst asg-sidx asg-fidx)
+      (if-inst
+        (empty-block-type)
+        (varargs list (unreachable-inst))
+        (empty))
+      (const-i32-inst (scratch-argc-addr))
+      (load-i32-inst 2 0)
+      (extend-i32-u-i64-inst)
+      (reloc-call-inst main-sidx main-fidx)
+      (wrap-i64-i32-inst)
+      (reloc-call-inst pe-sidx pe-fidx)
+      (unreachable-inst)))
+  (match-define (tuple2 start-body start-relocs)
+    (encode-function-body/relocs (empty) start-insts))
+  (wasm-object-function start-tidx start-body start-relocs))
 
 ;; --- Function body lowering ---
-
-(define (emit-inst [st : EmitState] [inst : Instruction]) : EmitState
-  (match-define (emit-state next-local insts) st)
-  (emit-state next-local (snoc-jl insts inst)))
-
-(define (emit-insts [st : EmitState] [new-insts : (List Instruction)]) : EmitState
-  (match-define (emit-state next-local insts) st)
-  (emit-state next-local (append-jl insts (list->jl new-insts))))
-
-(define (alloc-local [st : EmitState]) : (Tuple2 LiftedInt EmitState)
-  (match-define (emit-state next-local insts) st)
-  (tuple2 (lifted-int next-local) (emit-state (+ next-local 1) insts)))
 
 (define (bind-params
           [args : (List (Tuple2 Bytes p:Type))]
@@ -481,14 +455,14 @@
   (match-define (function-definition name args _ret-ty body) def)
   (case (dict-ref (compile-env-funcs cenv) name)
     [(nothing) (left (bytes-append (varargs list #"Internal error: unregistered function: " name)))]
-    [(just (func-info _ _ tidx arity _ _))
+    [(just (func-info _ _ tidx arity _))
      (case (bind-params args 0 (make-dict bytes-cmp))
        [(left err) (left err)]
        [(right init-lenv)
-        (case (compile-statements body init-lenv (emit-state arity (empty-jl)) cenv)
+        (case (compile-statements body init-lenv (empty-emit-state arity) cenv)
           [(left err) (left err)]
           [(right (tuple2 _final-lenv (emit-state final-next-local insts)))
-           (match-define extra-locals (make-i64-list (- final-next-local arity)))
+           (match-define extra-locals (emit-i64-locals arity final-next-local))
            (match-define (tuple2 body-bytes relocs)
              (encode-function-body/relocs extra-locals (jl->list (snoc-jl insts (unreachable-inst)))))
            (right (wasm-object-function tidx body-bytes relocs))])])]))
@@ -558,10 +532,10 @@
        [(right (tuple2 _cond-ty st1))
         (match-define (emit-state nl1 cond-insts)
           (emit-insts st1 (varargs list (const-i64-inst 0) (ne-i64-inst))))
-        (case (compile-statements then-stmts lenv (emit-state nl1 (empty-jl)) cenv)
+        (case (compile-statements then-stmts lenv (empty-emit-state nl1) cenv)
           [(left err) (left err)]
           [(right (tuple2 _then-lenv (emit-state nl2 then-insts)))
-           (case (compile-statements else-stmts lenv (emit-state nl2 (empty-jl)) cenv)
+           (case (compile-statements else-stmts lenv (empty-emit-state nl2) cenv)
              [(left err) (left err)]
              [(right (tuple2 _else-lenv (emit-state nl3 else-insts)))
               (match-define if-op
@@ -569,20 +543,17 @@
               (right (tuple2 lenv (emit-state nl3 (snoc-jl cond-insts if-op))))])])])]
     [(while cond body-stmts)
      (match-define (emit-state nl0 outer-insts) st)
-     (case (compile-expr cond lenv (emit-state nl0 (empty-jl)) cenv)
+     (case (compile-expr cond lenv (empty-emit-state nl0) cenv)
        [(left err) (left err)]
        [(right (tuple2 _cond-ty (emit-state nl1 cond-insts)))
-        (case (compile-statements body-stmts lenv (emit-state nl1 (empty-jl)) cenv)
+        (case (compile-statements body-stmts lenv (empty-emit-state nl1) cenv)
           [(left err) (left err)]
           [(right (tuple2 _body-lenv (emit-state nl2 body-insts)))
            (match-define loop-body
-             (append
-               (jl->list cond-insts)
-               (cons
-                 (eqz-i64-inst)
-                 (cons
-                   (br-if-inst 1)
-                   (append (jl->list body-insts) (varargs list (br-inst 0)))))))
+             (jl->list
+               (append-jl
+                 (snoc-jl (snoc-jl cond-insts (eqz-i64-inst)) (br-if-inst 1))
+                 (snoc-jl body-insts (br-inst 0)))))
            (match-define while-inst
              (block-inst
                (empty-block-type)
@@ -613,32 +584,6 @@
        [(left err) (left err)]
        [(right (tuple2 _ty st1))
         (compile-exprs rest lenv st1 cenv)])]))
-
-(define (numeric-bin-op->inst [op : NumericBinOp]) : Instruction
-  (case op
-    [(add-op) (add-i64-inst)]
-    [(sub-op) (sub-i64-inst)]
-    [(mult-op) (mul-i64-inst)]
-    [(quotient-op) (div-s-i64-inst)]
-    [(remainder-op) (rem-s-i64-inst)]
-    [(bitwise-and-op) (and-i64-inst)]
-    [(bitwise-ior-op) (or-i64-inst)]
-    [(logical-shift-left-op) (shl-i64-inst)]
-    [(logical-shift-right-op) (shr-u-i64-inst)]))
-
-(define (comparison-bin-op->inst [op : ComparisonBinOp]) : Instruction
-  (case op
-    [(less-than-op) (lt-s-i64-inst)]
-    [(less-than-or-equal-op) (le-s-i64-inst)]
-    [(equal-op) (eq-i64-inst)]
-    [(greater-than-or-equal-op) (ge-s-i64-inst)]
-    [(greater-than-op) (gt-s-i64-inst)]
-    [(not-equal-op) (ne-i64-inst)]))
-
-(define (logical-bin-op->inst [op : LogicalBinOp]) : Instruction
-  (case op
-    [(and-op) (and-i64-inst)]
-    [(ior-op) (or-i64-inst)]))
 
 (define (compile-cast [conv : Conversion] [st : EmitState]) : (Tuple2 p:Type EmitState)
   (case conv
@@ -724,19 +669,19 @@
                               (value-block-type (i64))
                               (varargs list (const-i64-inst (- 0 28)))
                               (varargs list
-                                (const-i32-inst 8)
+                                (const-i32-inst (scratch-iovec-buf-addr))
                                 (local-get-inst buf-local)
                                 (wrap-i64-i32-inst)
                                 (store-i32-inst 2 0)
-                                (const-i32-inst 12)
+                                (const-i32-inst (scratch-iovec-len-addr))
                                 (local-get-inst len-local)
                                 (wrap-i64-i32-inst)
                                 (store-i32-inst 2 0)
                                 (local-get-inst fd-local)
                                 (wrap-i64-i32-inst)
-                                (const-i32-inst 8)
+                                (const-i32-inst (scratch-iovec-buf-addr))
                                 (const-i32-inst 1)
-                                (const-i32-inst 16)
+                                (const-i32-inst (scratch-nwritten-addr))
                                 (reloc-call-inst fw-sidx fw-fidx)
                                 (extend-i32-u-i64-inst)
                                 (local-tee-inst errno-local)
@@ -744,7 +689,7 @@
                                 (if-inst
                                   (value-block-type (i64))
                                   (varargs list
-                                    (const-i32-inst 16)
+                                    (const-i32-inst (scratch-nwritten-addr))
                                     (load-i32-inst 2 0)
                                     (extend-i32-u-i64-inst))
                                   (varargs list
@@ -770,7 +715,7 @@
     [(call-expr fn-name args)
      (case (dict-ref (compile-env-funcs cenv) fn-name)
        [(nothing) (left (bytes-append (varargs list #"Unknown function: " fn-name)))]
-       [(just (func-info fidx sidx _ arity _ ret-ty))
+       [(just (func-info fidx sidx _ arity ret-ty))
         (if (= (length args) arity)
             (case (compile-exprs args lenv st cenv)
               [(left err) (left err)]
@@ -827,7 +772,7 @@
           [(right (tuple2 _right-ty st2))
            (case op
              [(numeric-bin-op nop)
-              (right (tuple2 (int64-type) (emit-inst st2 (numeric-bin-op->inst nop))))]
+              (right (tuple2 (int64-type) (emit-inst st2 (numeric-bin-op->wasm-inst nop #f))))]
              [(comparison-bin-op cop)
               (right
                 (tuple2
@@ -835,9 +780,9 @@
                   (emit-insts
                     st2
                     (varargs list
-                      (comparison-bin-op->inst cop)
+                      (comparison-bin-op->wasm-inst cop #f)
                       (extend-i32-u-i64-inst)))))]
              [(logical-bin-op lop)
-              (right (tuple2 (boolean-type) (emit-inst st2 (logical-bin-op->inst lop))))])])])]
+              (right (tuple2 (boolean-type) (emit-inst st2 (logical-bin-op->wasm-inst lop))))])])])]
     [(syscall-expr sc args)
      (compile-syscall sc args lenv st cenv)]))
