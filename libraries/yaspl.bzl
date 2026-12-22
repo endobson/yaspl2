@@ -343,7 +343,7 @@ def _yaspl_wasm_toolchain_impl(ctx):
       library_compiler = ctx.attr.library_compiler[DefaultInfo].files_to_run,
       main_stub = ctx.attr.main_stub[DefaultInfo].files_to_run,
       linker = ctx.attr.linker[DefaultInfo].files_to_run,
-      runtime_objects = depset(),
+      runtime_objects = ctx.attr.runtime_objects.files if ctx.attr.runtime_objects else depset(),
       wasm_runner = ctx.file.wasm_runner,
       node = node_info.node,
       node_files = list(node_info.tool_files),
@@ -357,6 +357,7 @@ yaspl_wasm_toolchain = rule(
     "library_compiler": _bootstrap_library_compiler,
     "main_stub": _bootstrap_main_stub,
     "linker": _bootstrap_linker,
+    "runtime_objects": attr.label(default = None),
     "wasm_runner": attr.label(
       default = Label("//libraries/yaspl:wasi-runner.mjs"),
       allow_single_file = True,
