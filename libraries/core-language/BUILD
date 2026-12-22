@@ -19,7 +19,6 @@ yaspl_bootstrap_binary(
         ":compiler-lib",
         "//libraries:io",
         "//libraries:machine-code-writer",
-        "//libraries:module-signature-serialization",
         "//libraries:system-abi",
         "//libraries/core-language/conversions:lifted-to-module-signature",
         "//libraries/core-language/conversions:lower-to-wasm",
@@ -27,7 +26,6 @@ yaspl_bootstrap_binary(
         "//libraries/data:either",
         "//libraries/data:list",
         "//libraries/data:maybe",
-        "//libraries/formats:web-assembly-object-writer",
     ],
 )
 
