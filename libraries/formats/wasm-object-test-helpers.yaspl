@@ -1,0 +1,147 @@
+#:module (formats wasm-object-test-helpers)
+#:import {
+  (bytes)
+  (either)
+  (formats web-assembly)
+  (formats web-assembly-object)
+  (formats web-assembly-object-writer)
+  (list)
+  (maybe)
+  (prim)
+  (yunit)
+}
+(export
+  (#:values
+    expect-defined-data-sym
+    expect-defined-data-sym/size
+    expect-defined-func-sym
+    expect-left-contains
+    expect-undef-data-sym
+    find-data-segment
+    find-env-import
+    find-symbol
+    has-env-import?
+    require-wasm-section
+    roundtrip-wasm-object))
+
+;; Shared `yunit` and `WasmObject` inspection helpers used across Wasm test suites.
+(types)
+
+;; Serializes `obj` and immediately parses it back to validate round-trip fidelity.
+(define (roundtrip-wasm-object [obj : WasmObject]) : (Either Bytes WasmObject)
+  (case (serialize-wasm-object obj)
+    [(left err) (left err)]
+    [(right bs) (deserialize-wasm-object bs)]))
+
+;; Finds an import from the `"env"` module matching `target`.
+(define (find-env-import [imps : (List Import)] [target : Bytes]) : (Maybe Import)
+  (findf
+    (lambda ([imp : Import]) : Boolean
+      (case imp
+        [(import mod name _)
+         (and (bytes=? mod #"env") (bytes=? name target))]))
+    imps))
+
+;; Returns `#t` when `imps` contains an `"env"` import named `target`.
+(define (has-env-import? [imps : (List Import)] [target : Bytes]) : Boolean
+  (case (find-env-import imps target)
+    [(just _) #t]
+    [(nothing) #f]))
+
+;; Finds the first `WasmSymbol` named `target` in `syms`.
+(define (find-symbol [syms : (List WasmSymbol)] [target : Bytes]) : (Maybe WasmSymbol)
+  (findf
+    (lambda ([sym : WasmSymbol]) : Boolean
+      (bytes=? (wasm-symbol-name sym) target))
+    syms))
+
+;; Finds the first `WasmObjectDataSegment` named `target` in `segs`.
+(define (find-data-segment [segs : (List WasmObjectDataSegment)] [target : Bytes])
+  : (Maybe WasmObjectDataSegment)
+  (findf
+    (lambda ([seg : WasmObjectDataSegment]) : Boolean
+      (bytes=? (wasm-object-data-segment-name seg) target))
+    segs))
+
+;; Asserts that `res` is a `(left err)` whose message contains `substr`.
+(define [A] (expect-left-contains [res : (Either Bytes A)] [substr : Bytes])
+  : (Maybe FailedAssertion)
+  (case res
+    [(right _)
+     (just (failure (bytes-append (varargs list #"Expected error containing: " substr))))]
+    [(left err)
+     (if (bytes-contains? err substr)
+         (nothing)
+         (just (failure
+                 (bytes-append
+                   (varargs list #"Unexpected error: " err #" expected substring: " substr)))))]))
+
+;; Asserts that `syms` defines a non-undefined function symbol named `target`.
+(define (expect-defined-func-sym [syms : (List WasmSymbol)] [target : Bytes])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (find-symbol syms target)
+      [(nothing) (just (failure (bytes-append (varargs list #"Missing func symbol: " target))))]
+      [(just (wasm-func-symbol flags _ _))
+       (expect-equal/boolean (wasm-sym-undefined? flags) #f)]
+      [(just _) (just (failure (bytes-append (varargs list #"Expected func symbol: " target))))])))
+
+;; Asserts that `syms` defines a non-undefined data symbol named `target` with a definition.
+(define (expect-defined-data-sym [syms : (List WasmSymbol)] [target : Bytes])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (find-symbol syms target)
+      [(nothing) (just (failure (bytes-append (varargs list #"Missing data symbol: " target))))]
+      [(just (wasm-data-symbol flags _ mdef))
+       (case (expect-equal/boolean (wasm-sym-undefined? flags) #f)
+         [(just err) (just err)]
+         [(nothing)
+          (case mdef
+            [(just _) (nothing)]
+            [(nothing) (just (failure (bytes-append (varargs list #"Missing data def: " target))))])])]
+      [(just _) (just (failure (bytes-append (varargs list #"Expected data symbol: " target))))])))
+
+;; Asserts that `syms` defines a data symbol named `target` at offset 0 with size `expected-size`.
+(define (expect-defined-data-sym/size
+          [syms : (List WasmSymbol)]
+          [target : Bytes]
+          [expected-size : Int]) : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (find-symbol syms target)
+      [(nothing) (just (failure (bytes-append (varargs list #"Missing data symbol: " target))))]
+      [(just (wasm-data-symbol flags _ mdef))
+       (case (expect-equal/boolean (wasm-sym-undefined? flags) #f)
+         [(just err) (just err)]
+         [(nothing)
+          (case mdef
+            [(nothing)
+             (just (failure (bytes-append (varargs list #"Missing data def: " target))))]
+            [(just (wasm-data-symbol-def _ off sz))
+             ((and-check
+                (varargs list
+                  (lambda () (expect-equal/int off 0))
+                  (lambda () (expect-equal/int sz expected-size)))))])])]
+      [(just _) (just (failure (bytes-append (varargs list #"Expected data symbol: " target))))])))
+
+;; Asserts that `syms` contains an undefined data symbol named `target` with no definition.
+(define (expect-undef-data-sym [syms : (List WasmSymbol)] [target : Bytes])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (find-symbol syms target)
+      [(nothing) (just (failure (bytes-append (varargs list #"Missing undef data symbol: " target))))]
+      [(just (wasm-data-symbol flags _ mdef))
+       (case (expect-equal/boolean (wasm-sym-undefined? flags) #t)
+         [(just err) (just err)]
+         [(nothing)
+          (case mdef
+            [(nothing) (nothing)]
+            [(just _)
+             (just (failure (bytes-append (varargs list #"Unexpected def on undef sym: " target))))])])]
+      [(just _) (just (failure (bytes-append (varargs list #"Expected data symbol: " target))))])))
+
+;; Looks up section `sec-id` in `secs` or returns a clean test `FailedAssertion` labeled `label`.
+(define (require-wasm-section [secs : (List WasmSection)] [sec-id : Int] [label : Bytes])
+  : (Either FailedAssertion Bytes)
+  (case (find-wasm-section secs sec-id)
+    [(just payload) (right payload)]
+    [(nothing) (left (failure (bytes-append (varargs list #"Missing Wasm section: " label))))]))

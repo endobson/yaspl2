@@ -263,6 +263,60 @@
                       (lambda () (expect-equal/bytes an en))))]))
              pairs)))]))
 
+(define (check-complex-types [actual : (List Type)] [expected : (List Type)]) : (Maybe FailedAssertion)
+  (case (zip actual expected)
+    [(nothing) (just (failure #"Type count mismatch"))]
+    [(just pairs)
+     ((and-check
+        (map (lambda ([p : (Tuple2 Type Type)]) : (-> (Maybe FailedAssertion))
+               (case p
+                 [(tuple2 a e) (lambda () (expect-equal/boolean (type=? a e) #t))]))
+             pairs)))]))
+
+(define (check-complex-imports [actual : (List Import)] [expected : (List Import)])
+  : (Maybe FailedAssertion)
+  (case (zip actual expected)
+    [(nothing) (just (failure #"Import count mismatch"))]
+    [(just pairs)
+     ((and-check
+        (map (lambda ([p : (Tuple2 Import Import)]) : (-> (Maybe FailedAssertion))
+               (case p
+                 [(tuple2 a e) (lambda () (expect-equal/boolean (import=? a e) #t))]))
+             pairs)))]))
+
+(define (check-const-inst-eq [actual : Instruction] [expected : Instruction])
+  : (-> (Maybe FailedAssertion))
+  (lambda ()
+    (case (tuple2 actual expected)
+      [(tuple2 (const-i32-inst a) (const-i32-inst e)) (expect-equal/int a e)]
+      [(tuple2 (const-i64-inst a) (const-i64-inst e)) (expect-equal/int a e)]
+      [(tuple2 (global-get-inst a) (global-get-inst e)) (expect-equal/int a e)]
+      [_ (just (failure #"Global initializer instruction mismatch"))])))
+
+(define (check-complex-globals [actual : (List Global)] [expected : (List Global)])
+  : (Maybe FailedAssertion)
+  (case (zip actual expected)
+    [(nothing) (just (failure #"Global count mismatch"))]
+    [(just pairs)
+     ((and-check
+        (map (lambda ([p : (Tuple2 Global Global)]) : (-> (Maybe FailedAssertion))
+               (case p
+                 [(tuple2 (global agt ainit) (global egt einit))
+                  (lambda ()
+                    (case (expect-equal/boolean (global-type=? agt egt) #t)
+                      [(just err) (just err)]
+                      [(nothing)
+                       (case (zip ainit einit)
+                         [(nothing) (just (failure #"Global init length mismatch"))]
+                         [(just insts)
+                          ((and-check
+                             (map (lambda ([ip : (Tuple2 Instruction Instruction)])
+                                    : (-> (Maybe FailedAssertion))
+                                    (case ip
+                                      [(tuple2 ai ei) (check-const-inst-eq ai ei)]))
+                                  insts)))])]))]))
+             pairs)))]))
+
 (define (test-complex-roundtrip) : (Maybe FailedAssertion)
   (match-define orig (make-complex-object))
   (case (serialize-wasm-object orig)
@@ -281,9 +335,9 @@
               (match-define (wasm-object ots oimps ofs ogs osegs osyms ofeats) orig)
               ((and-check
                  (varargs list
-                   (lambda () (expect-equal/int (length ts) (length ots)))
-                   (lambda () (expect-equal/int (length imps) (length oimps)))
-                   (lambda () (expect-equal/int (length gs) (length ogs)))
+                   (lambda () (check-complex-types ts ots))
+                   (lambda () (check-complex-imports imps oimps))
+                   (lambda () (check-complex-globals gs ogs))
                    (lambda () (check-complex-funcs fs ofs))
                    (lambda () (check-complex-segs segs osegs))
                    (lambda () (check-complex-syms syms osyms))
@@ -500,7 +554,7 @@
          #"Function symbol flags out of u32 range")
        (check-serialize-fails
          (wasm-object ts imps fs gs segs
-           (varargs list (wasm-func-symbol 0 4294967296 #"bad")) feats)
+           (varargs list (wasm-func-symbol 0 #x100000000 #"bad")) feats)
          #"Function symbol index out of u32 range")
        (check-serialize-fails
          (wasm-object ts imps fs gs segs
@@ -593,14 +647,14 @@
          (wasm-object ts imps fs gs
            (varargs list
              (wasm-object-data-segment #".data" 2 0 #"abcd"
-               (varargs list (wasm-relocation (r-wasm-memory-addr-i32) 0 4294967296 0))))
+               (varargs list (wasm-relocation (r-wasm-memory-addr-i32) 0 #x100000000 0))))
            (empty) feats)
          #"Relocation symbol or type index out of u32 range")
        (check-serialize-fails
          (wasm-object ts imps fs gs
            (varargs list
              (wasm-object-data-segment #".data" 2 0 #"abcd"
-               (varargs list (wasm-relocation (r-wasm-memory-addr-i32) 0 0 2147483648))))
+               (varargs list (wasm-relocation (r-wasm-memory-addr-i32) 0 0 #x80000000))))
            (empty) feats)
          #"32-bit relocation addend out of signed 32-bit range")
        (check-serialize-fails
@@ -646,7 +700,7 @@
          #"Unsupported instruction in global constant expression")
        (check-serialize-fails
          (wasm-object ts imps fs
-           (varargs list (global (global-type #t (i32)) (varargs list (const-i32-inst 2147483648))))
+           (varargs list (global (global-type #t (i32)) (varargs list (const-i32-inst #x80000000))))
            segs (empty) feats)
          #"i32.const value out of signed 32-bit range")
        (check-serialize-fails
@@ -1044,6 +1098,83 @@
            (bytes-append (jl->list (encode-target-features-section features)))
            #"\x00\x2B\x0Ftarget_features\x02\x2B\x0Fmutable-globals\x2D\x07atomics"))))))
 
+(define (test-negative-reloc-addends) : (Maybe FailedAssertion)
+  (match-define t0 (function-type (empty) (empty)))
+  (match-define f-relocs
+    (varargs list
+      (wasm-relocation (r-wasm-memory-addr-sleb64) 2 0 (- 0 16))))
+  (match-define f-body
+    #"\x00\x42\xF0\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x7F\x1A\x0B")
+  (match-define d-relocs
+    (varargs list
+      (wasm-relocation (r-wasm-memory-addr-i32) 0 0 (- 0 4))
+      (wasm-relocation (r-wasm-memory-addr-i64) 8 0 (- 0 #x80))))
+  (match-define obj
+    (wasm-object
+      (varargs list t0)
+      (empty)
+      (varargs list (wasm-object-function 0 f-body f-relocs))
+      (empty)
+      (varargs list
+        (wasm-object-data-segment #".data.neg" 3 0 (make-bytes 16) d-relocs))
+      (varargs list
+        (wasm-data-symbol (wasm-sym-binding-global) #"d_neg" (just (wasm-data-symbol-def 0 0 16)))
+        (wasm-func-symbol (wasm-sym-exported) 0 #"f_neg"))
+      (empty)))
+  (case (serialize-wasm-object obj)
+    [(left err) (just (failure err))]
+    [(right bs)
+     (case (deserialize-wasm-object bs)
+       [(left err) (just (failure err))]
+       [(right (wasm-object _ _ fs _ segs _ _))
+        (case (tuple2 fs segs)
+          [(tuple2 (cons (wasm-object-function _ _ decoded-frelocs) (empty))
+                   (cons (wasm-object-data-segment _ _ _ _ decoded-drelocs) (empty)))
+           ((and-check
+              (varargs list
+                (check-reloc-list decoded-frelocs f-relocs)
+                (check-reloc-list decoded-drelocs d-relocs))))]
+          [_ (just (failure #"Expected 1 func and 1 data segment in negative addend roundtrip"))])])]))
+
+(define (test-symbol-flag-predicates) : (Maybe FailedAssertion)
+  (match-define f-none 0)
+  (match-define f-undef (wasm-sym-undefined))
+  (match-define f-exp (wasm-sym-exported))
+  (match-define f-expl (wasm-sym-explicit-name))
+  (match-define f-nostrip (wasm-sym-no-strip))
+  (match-define f-local (wasm-sym-binding-local))
+  (match-define f-combo
+    (bitwise-ior f-local (bitwise-ior f-exp (bitwise-ior f-expl f-nostrip))))
+  (match-define f-local-undef (bitwise-ior f-local f-undef))
+  (match-define f-common-exp (bitwise-ior (wasm-sym-binding-common) f-exp))
+  ((and-check
+     (varargs list
+       ;; Individual predicates on zero
+       (lambda () (expect-equal/boolean (wasm-sym-undefined? f-none) #f))
+       (lambda () (expect-equal/boolean (wasm-sym-exported? f-none) #f))
+       (lambda () (expect-equal/boolean (wasm-sym-explicit-name? f-none) #f))
+       (lambda () (expect-equal/boolean (wasm-sym-no-strip? f-none) #f))
+       (lambda () (expect-equal/boolean (wasm-sym-local? f-none) #f))
+       ;; Individual flags
+       (lambda () (expect-equal/boolean (wasm-sym-undefined? f-undef) #t))
+       (lambda () (expect-equal/boolean (wasm-sym-exported? f-exp) #t))
+       (lambda () (expect-equal/boolean (wasm-sym-explicit-name? f-expl) #t))
+       (lambda () (expect-equal/boolean (wasm-sym-no-strip? f-nostrip) #t))
+       (lambda () (expect-equal/boolean (wasm-sym-local? f-local) #t))
+       ;; Combined flags
+       (lambda () (expect-equal/boolean (wasm-sym-undefined? f-combo) #f))
+       (lambda () (expect-equal/boolean (wasm-sym-exported? f-combo) #t))
+       (lambda () (expect-equal/boolean (wasm-sym-explicit-name? f-combo) #t))
+       (lambda () (expect-equal/boolean (wasm-sym-no-strip? f-combo) #t))
+       (lambda () (expect-equal/boolean (wasm-sym-local? f-combo) #t))
+       ;; Binding mask checks: only local binding (2) satisfies wasm-sym-local?
+       (lambda () (expect-equal/boolean (wasm-sym-local? (wasm-sym-binding-global)) #f))
+       (lambda () (expect-equal/boolean (wasm-sym-local? (wasm-sym-binding-weak)) #f))
+       (lambda () (expect-equal/boolean (wasm-sym-local? (wasm-sym-binding-common)) #f))
+       (lambda () (expect-equal/boolean (wasm-sym-local? f-common-exp) #f))
+       (lambda () (expect-equal/boolean (wasm-sym-local? f-local-undef) #t))
+       (lambda () (expect-equal/boolean (wasm-sym-undefined? f-local-undef) #t))))))
+
 (define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
   (yunit/main stderr
     (varargs list
@@ -1051,7 +1182,9 @@
       (test-case #"4 GiB p2align=30 roundtrip" test-4gib-p2align-roundtrip)
       (test-case #"minimal wasm object roundtrip" test-minimal-object)
       (test-case #"unsorted relocs canonicalized" test-unsorted-relocs-canonicalized)
+      (test-case #"negative reloc addend roundtrip" test-negative-reloc-addends)
       (test-case #"external object variants" test-external-object-variants)
       (test-case #"symbol helpers and target features" test-symbol-helpers-and-features)
+      (test-case #"symbol flag predicate helpers" test-symbol-flag-predicates)
       (test-case #"serialization errors" test-serialization-errors)
       (test-case #"invalid wasm objects rejected" test-invalid-inputs))))
