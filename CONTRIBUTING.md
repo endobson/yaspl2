@@ -115,7 +115,7 @@ bazel test --keep_going --platforms=//constraints/platforms:wasm32_wasi --define
 bazel build --define yaspl_bootstrap=true //:all_binaries
 ```
 
-(Note that `libraries/yaspl/intermediate-to-wasm.yaspl`, `libraries/yaspl/wasm-runtime.yaspl`, `libraries/yaspl/wasm-linker.yaspl`, `libraries/formats/web-assembly-object.yaspl`, `libraries/prim-language/prim-to-wasm.yaspl`, and `libraries/core-language/conversions/lower-to-wasm.yaspl` are compiled into the bootstrap `library_compiler`, `main_stub`, `linker`, `prim_language_library_compiler`, and `core_language_compiler` binaries, so changes to them require `--define yaspl_bootstrap=true`—or refreshing `prebuilt/saved/` via `./scripts/prebuild-binaries.sh`—to take effect on `wasm32_wasi` builds.)
+(Note that `libraries/yaspl/intermediate-to-wasm.yaspl`, `libraries/yaspl/wasm-runtime.yaspl`, `libraries/formats/wasm-linker*.yaspl`, `libraries/formats/web-assembly-object.yaspl`, `libraries/prim-language/prim-to-wasm.yaspl`, and `libraries/core-language/conversions/lower-to-wasm.yaspl` are compiled into the bootstrap `library_compiler`, `main_stub`, `linker`, `prim_language_library_compiler`, and `core_language_compiler` binaries, so changes to them require `--define yaspl_bootstrap=true`—or refreshing `prebuilt/saved/` via `./scripts/prebuild-binaries.sh`—to take effect on `wasm32_wasi` builds.)
 
 See [`docs/execution-model.md`](docs/execution-model.md#cross-backend-semantic-differences) for known Wasm vs. x86-64 semantic differences (bounds checking, narrow integer casts, WASI vs. POSIX errnos, and `panic` behavior).
 
