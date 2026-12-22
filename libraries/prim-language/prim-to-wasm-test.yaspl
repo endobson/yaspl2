@@ -5,6 +5,7 @@
   (data source-location)
   (either)
   (formats wasm-linker)
+  (formats wasm-object-test-helpers)
   (formats web-assembly)
   (formats web-assembly-object)
   (formats web-assembly-object-writer)
@@ -53,11 +54,6 @@
 (define (src->sbytes [src : Bytes]) : SourcedBytes
   (sourced-bytes (unnamed-source) src))
 
-(define (roundtrip-obj [obj : WasmObject]) : (Either Bytes WasmObject)
-  (case (serialize-wasm-object obj)
-    [(left err) (left err)]
-    [(right bs) (deserialize-wasm-object bs)]))
-
 (define (link-obj [obj : WasmObject]) : (Either Bytes Bytes)
   (case (serialize-wasm-object obj)
     [(left err) (left err)]
@@ -89,17 +85,6 @@
         [_ #f]))
     imps))
 
-(define (find-func-sym [syms : (List WasmSymbol)] [target : Bytes]) : (Maybe WasmSymbol)
-  (case syms
-    [(empty) (nothing)]
-    [(cons sym rest)
-     (case sym
-       [(wasm-func-symbol _ _ name)
-        (if (bytes=? name target)
-            (just sym)
-            (find-func-sym rest target))]
-       [_ (find-func-sym rest target)])]))
-
 (define (has-custom-section? [secs : (List WasmSection)] [target : Bytes]) : Boolean
   (ormap
     (lambda ([sec : WasmSection]) : Boolean
@@ -113,18 +98,6 @@
                  #f)])
           #f))
     secs))
-
-(define (expect-left [res : (Either Bytes WasmObject)] [substr : Bytes])
-  : (Maybe FailedAssertion)
-  (case res
-    [(right _)
-     (just (failure (bytes-append (varargs list #"Expected error containing: " substr))))]
-    [(left err)
-     (if (bytes-contains? err substr)
-         (nothing)
-         (just (failure
-                 (bytes-append
-                   (varargs list #"Unexpected error: " err #" expected substring: " substr)))))]))
 
 (define (expect-func-reloc
           [body : Bytes]
@@ -151,7 +124,7 @@
   (case (compile-prim-library->wasm-object (src->sbytes src))
     [(left err) (just (failure err))]
     [(right obj)
-     (case (roundtrip-obj obj)
+     (case (roundtrip-wasm-object obj)
        [(left err) (just (failure err))]
        [(right (wasm-object types imps funcs globals segs syms features))
         (case (link-obj obj)
@@ -177,7 +150,7 @@
   (case (compile-prim-library->wasm-object (src->sbytes src))
     [(left err) (just (failure err))]
     [(right obj)
-     (case (roundtrip-obj obj)
+     (case (roundtrip-wasm-object obj)
        [(left err) (just (failure err))]
        [(right (wasm-object types imps funcs _ _ syms features))
         (case funcs
@@ -195,7 +168,7 @@
                 (lambda () (expect-equal/int (length main-relocs) 2))
                 (lambda () (expect-equal/int (length f-relocs) 0))
                 (lambda ()
-                  (case (find-func-sym syms #"main")
+                  (case (find-symbol syms #"main")
                     [(just (wasm-func-symbol flags idx _))
                      ((and-check
                         (varargs list
@@ -203,7 +176,7 @@
                           (lambda () (expect-equal/int idx 0)))))]
                     [_ (just (failure #"Missing main func symbol"))]))
                 (lambda ()
-                  (case (find-func-sym syms #"f")
+                  (case (find-symbol syms #"f")
                     [(just (wasm-func-symbol flags idx _))
                      ((and-check
                         (varargs list
@@ -227,7 +200,7 @@
   (case (compile-prim-binary->wasm-object (src->sbytes src))
     [(left err) (just (failure err))]
     [(right obj)
-     (case (roundtrip-obj obj)
+     (case (roundtrip-wasm-object obj)
        [(left err) (just (failure err))]
        [(right (wasm-object types imps funcs _ _ syms features))
         (case (link-obj obj)
@@ -263,7 +236,7 @@
                    (lambda () (expect-equal/int (length syms) 5))
                    (lambda () (expect-equal/int (length features) 0))
                    (lambda ()
-                     (case (find-func-sym syms #"_start")
+                     (case (find-symbol syms #"_start")
                        [(just (wasm-func-symbol flags idx _))
                         ((and-check
                            (varargs list
@@ -272,11 +245,11 @@
                              (lambda () (expect-equal/int idx 2)))))]
                        [_ (just (failure #"Missing _start symbol"))]))
                    (lambda ()
-                     (case (find-func-sym syms #"main")
+                     (case (find-symbol syms #"main")
                        [(just (wasm-func-symbol _ idx _)) (expect-equal/int idx 3)]
                        [_ (just (failure #"Missing main symbol"))]))
                    (lambda ()
-                     (case (find-func-sym syms #"f")
+                     (case (find-symbol syms #"f")
                        [(just (wasm-func-symbol _ idx _)) (expect-equal/int idx 4)]
                        [_ (just (failure #"Missing f symbol"))]))
                    ;; Linked Wasm checks: 2 imports, 3 defined funcs, 2 exports, no target_features
@@ -304,7 +277,7 @@
   (case (compile-prim-binary->wasm-object (src->sbytes src))
     [(left err) (just (failure err))]
     [(right obj)
-     (case (roundtrip-obj obj)
+     (case (roundtrip-wasm-object obj)
        [(left err) (just (failure err))]
        [(right (wasm-object types _ funcs _ _ _ _))
         (case (link-obj obj)
@@ -376,7 +349,7 @@
                   (expect-equal/boolean
                     (has-func-import? exit-imps #"wasi_snapshot_preview1" #"fd_write") #f))
                 (lambda ()
-                  (case (find-func-sym exit-syms #"proc_exit")
+                  (case (find-symbol exit-syms #"proc_exit")
                     [(just (wasm-func-symbol flags idx _))
                      ((and-check
                         (varargs list
@@ -395,7 +368,7 @@
                   (expect-equal/boolean
                     (has-func-import? write-imps #"wasi_snapshot_preview1" #"args_sizes_get") #f))
                 (lambda ()
-                  (case (find-func-sym write-syms #"fd_write")
+                  (case (find-symbol write-syms #"fd_write")
                     [(just (wasm-func-symbol flags idx _))
                      ((and-check
                         (varargs list
@@ -414,7 +387,7 @@
                   (expect-equal/boolean
                     (has-func-import? nested-imps #"wasi_snapshot_preview1" #"args_sizes_get") #f))
                 (lambda ()
-                  (case (roundtrip-obj nested-obj)
+                  (case (roundtrip-wasm-object nested-obj)
                     [(left err) (just (failure err))]
                     [(right _) (nothing)])))))])])]))
 
@@ -425,7 +398,7 @@
   (case (compile-prim-binary->wasm-object (src->sbytes src))
     [(left err) (just (failure err))]
     [(right obj)
-     (case (roundtrip-obj obj)
+     (case (roundtrip-wasm-object obj)
        [(left err) (just (failure err))]
        [(right (wasm-object _ _ funcs _ _ _ _))
         (case (link-obj obj)
@@ -454,7 +427,7 @@
   (case (compile-prim-binary->wasm-object (src->sbytes src))
     [(left err) (just (failure err))]
     [(right obj)
-     (case (roundtrip-obj obj)
+     (case (roundtrip-wasm-object obj)
        [(left err) (just (failure err))]
        [(right (wasm-object _ _ funcs _ _ _ _))
         (case (link-obj obj)
@@ -477,7 +450,7 @@
   (case (compile-prim-binary->wasm-object (src->sbytes src))
     [(left err) (just (failure err))]
     [(right obj)
-     (case (roundtrip-obj obj)
+     (case (roundtrip-wasm-object obj)
        [(left err) (just (failure err))]
        [(right (wasm-object _ _ funcs _ _ _ _))
         (case (link-obj obj)
@@ -558,7 +531,7 @@
   (case (compile-prim-binary->wasm-object (src->sbytes src))
     [(left err) (just (failure err))]
     [(right obj1)
-     (case (roundtrip-obj obj1)
+     (case (roundtrip-wasm-object obj1)
        [(left err) (just (failure err))]
        [(right _)
         (case (link-obj obj1)
@@ -567,7 +540,7 @@
            (case (compile-prim-binary-module->wasm-object all-binops-mod)
              [(left err) (just (failure err))]
              [(right obj2)
-              (case (roundtrip-obj obj2)
+              (case (roundtrip-wasm-object obj2)
                 [(left err) (just (failure err))]
                 [(right _)
                  (case (link-obj obj2)
@@ -581,7 +554,7 @@
   (case (compile-prim-binary->wasm-object (src->sbytes src))
     [(left err) (just (failure err))]
     [(right obj)
-     (case (roundtrip-obj obj)
+     (case (roundtrip-wasm-object obj)
        [(left err) (just (failure err))]
        [(right (wasm-object _ _ funcs _ _ syms _))
         (case (link-obj obj)
@@ -598,7 +571,7 @@
                       (lambda () (expect-func-reloc start-body r-main 4 4))
                       (lambda () (expect-func-reloc start-body r-pe 1 1))
                       (lambda ()
-                        (case (find-func-sym syms #"main")
+                        (case (find-symbol syms #"main")
                           [(just (wasm-func-symbol _ idx _)) (expect-equal/int idx 4)]
                           [_ (just (failure #"Missing main sym"))])))))]
                 [_ (just (failure #"Expected 3 relocs in _start"))])]
@@ -612,10 +585,10 @@
   (match-define user-start #"(module user_start (types) (define (_start [x : int64]) : int64 (return x)) (define (main [x : int64]) : int64 (return x)))")
   ((and-check
      (varargs list
-       (lambda () (expect-left (compile-prim-binary->wasm-object (src->sbytes no-main)) #"main"))
-       (lambda () (expect-left (compile-prim-binary->wasm-object (src->sbytes zero-main)) #"1 argument"))
-       (lambda () (expect-left (compile-prim-binary->wasm-object (src->sbytes two-main)) #"1 argument"))
-       (lambda () (expect-left (compile-prim-binary->wasm-object (src->sbytes user-start)) #"_start"))))))
+       (lambda () (expect-left-contains (compile-prim-binary->wasm-object (src->sbytes no-main)) #"main"))
+       (lambda () (expect-left-contains (compile-prim-binary->wasm-object (src->sbytes zero-main)) #"1 argument"))
+       (lambda () (expect-left-contains (compile-prim-binary->wasm-object (src->sbytes two-main)) #"1 argument"))
+       (lambda () (expect-left-contains (compile-prim-binary->wasm-object (src->sbytes user-start)) #"_start"))))))
 
 ;; 12. Defensive AST validation errors (directly bypassing type-checker)
 (define (test-defensive-ast-errors) : (Maybe FailedAssertion)
@@ -698,18 +671,18 @@
             (return (array-index-expr (array-type (value-type (int8-type))) (var-expr #"p") (int-literal 0))))))))
   ((and-check
      (varargs list
-       (lambda () (expect-left (compile-prim-library-module->wasm-object dup-fn) #"Duplicate function"))
-       (lambda () (expect-left (compile-prim-library-module->wasm-object dup-param) #"Duplicate parameter"))
-       (lambda () (expect-left (compile-prim-library-module->wasm-object dup-local) #"Duplicate variable"))
-       (lambda () (expect-left (compile-prim-library-module->wasm-object unknown-callee) #"Unknown function"))
-       (lambda () (expect-left (compile-prim-library-module->wasm-object bad-arity-call) #"Wrong number of arguments"))
-       (lambda () (expect-left (compile-prim-library-module->wasm-object unbound-var) #"Unbound variable"))
-       (lambda () (expect-left (compile-prim-library-module->wasm-object unbound-assign) #"Unbound variable"))
-       (lambda () (expect-left (compile-prim-library-module->wasm-object bad-exit-args) #"exit syscall"))
-       (lambda () (expect-left (compile-prim-library-module->wasm-object bad-write-args) #"write syscall"))
-       (lambda () (expect-left (compile-prim-library-module->wasm-object bad-deref) #"non-value pointer"))
-       (lambda () (expect-left (compile-prim-library-module->wasm-object bad-ptr-set) #"non-value pointer"))
-       (lambda () (expect-left (compile-prim-library-module->wasm-object bad-array-index) #"fixed size"))))))
+       (lambda () (expect-left-contains (compile-prim-library-module->wasm-object dup-fn) #"Duplicate function"))
+       (lambda () (expect-left-contains (compile-prim-library-module->wasm-object dup-param) #"Duplicate parameter"))
+       (lambda () (expect-left-contains (compile-prim-library-module->wasm-object dup-local) #"Duplicate variable"))
+       (lambda () (expect-left-contains (compile-prim-library-module->wasm-object unknown-callee) #"Unknown function"))
+       (lambda () (expect-left-contains (compile-prim-library-module->wasm-object bad-arity-call) #"Wrong number of arguments"))
+       (lambda () (expect-left-contains (compile-prim-library-module->wasm-object unbound-var) #"Unbound variable"))
+       (lambda () (expect-left-contains (compile-prim-library-module->wasm-object unbound-assign) #"Unbound variable"))
+       (lambda () (expect-left-contains (compile-prim-library-module->wasm-object bad-exit-args) #"exit syscall"))
+       (lambda () (expect-left-contains (compile-prim-library-module->wasm-object bad-write-args) #"write syscall"))
+       (lambda () (expect-left-contains (compile-prim-library-module->wasm-object bad-deref) #"non-value pointer"))
+       (lambda () (expect-left-contains (compile-prim-library-module->wasm-object bad-ptr-set) #"non-value pointer"))
+       (lambda () (expect-left-contains (compile-prim-library-module->wasm-object bad-array-index) #"fixed size"))))))
 
 ;; 13. Duplicate parameter/variable/shadowing type-checker rejection
 (define (test-duplicate-bindings-errors) : (Maybe FailedAssertion)
@@ -726,17 +699,17 @@
   ((and-check
      (varargs list
        (lambda ()
-         (expect-left (compile-prim-library->wasm-object (src->sbytes dup-param)) #"Duplicate parameter name"))
+         (expect-left-contains (compile-prim-library->wasm-object (src->sbytes dup-param)) #"Duplicate parameter name"))
        (lambda ()
-         (expect-left (compile-prim-binary->wasm-object (src->sbytes dup-param)) #"Duplicate parameter name"))
+         (expect-left-contains (compile-prim-binary->wasm-object (src->sbytes dup-param)) #"Duplicate parameter name"))
        (lambda ()
-         (expect-left (compile-prim-binary->wasm-object (src->sbytes redecl-param)) #"Duplicate variable name"))
+         (expect-left-contains (compile-prim-binary->wasm-object (src->sbytes redecl-param)) #"Duplicate variable name"))
        (lambda ()
-         (expect-left (compile-prim-binary->wasm-object (src->sbytes dup-local)) #"Duplicate variable name"))
+         (expect-left-contains (compile-prim-binary->wasm-object (src->sbytes dup-local)) #"Duplicate variable name"))
        (lambda ()
-         (expect-left (compile-prim-binary->wasm-object (src->sbytes shadow-if)) #"Duplicate variable name"))
+         (expect-left-contains (compile-prim-binary->wasm-object (src->sbytes shadow-if)) #"Duplicate variable name"))
        (lambda ()
-         (expect-left (compile-prim-binary->wasm-object (src->sbytes shadow-while)) #"Duplicate variable name"))))))
+         (expect-left-contains (compile-prim-binary->wasm-object (src->sbytes shadow-while)) #"Duplicate variable name"))))))
 
 ;; 14. Binary mode main parameter & return type validation vs unrestricted library mode
 (define (test-main-signature-validation) : (Maybe FailedAssertion)
@@ -755,27 +728,27 @@
   ((and-check
      (varargs list
        (lambda ()
-         (expect-left
+         (expect-left-contains
            (compile-prim-binary->wasm-object (src->sbytes bad-param-bool))
            #"argument must have type int64"))
        (lambda ()
-         (expect-left
+         (expect-left-contains
            (compile-prim-binary->wasm-object (src->sbytes bad-param-i8))
            #"argument must have type int64"))
        (lambda ()
-         (expect-left
+         (expect-left-contains
            (compile-prim-binary->wasm-object (src->sbytes bad-param-ptr))
            #"argument must have type int64"))
        (lambda ()
-         (expect-left
+         (expect-left-contains
            (compile-prim-binary->wasm-object (src->sbytes bad-param-uptr))
            #"argument must have type int64"))
        (lambda ()
-         (expect-left
+         (expect-left-contains
            (compile-prim-binary->wasm-object (src->sbytes bad-ret-ptr))
            #"must return int64 or int8"))
        (lambda ()
-         (expect-left
+         (expect-left-contains
            (compile-prim-binary->wasm-object (src->sbytes bad-ret-bool))
            #"must return int64 or int8"))
        ;; Library mode remains unrestricted on `main`

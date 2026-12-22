@@ -38,6 +38,7 @@
   (dict)
   (either)
   (formats wasm-linker)
+  (formats wasm-object-test-helpers)
   (formats web-assembly)
   (formats web-assembly-object)
   (formats web-assembly-object-writer)
@@ -94,58 +95,15 @@
     [(left err) (left err)]
     [(right lifted) (lifted-module->wasm-object lifted)]))
 
-(define (roundtrip-wasm-object [obj : WasmObject]) : (Either Bytes WasmObject)
-  (case (serialize-wasm-object obj)
-    [(left err) (left err)]
-    [(right bs) (deserialize-wasm-object bs)]))
-
 (define (lower-and-roundtrip [mod : lv:Module]) : (Either Bytes WasmObject)
   (case (lifted-module->wasm-object mod)
     [(left err) (left err)]
     [(right obj) (roundtrip-wasm-object obj)]))
 
-(define (expect-left-wasm [res : (Either Bytes WasmObject)] [substr : Bytes])
-  : (Maybe FailedAssertion)
-  (case res
-    [(right _)
-     (just (failure (bytes-append (varargs list #"Expected error containing: " substr))))]
-    [(left err)
-     (if (bytes-contains? err substr)
-         (nothing)
-         (just (failure
-                 (bytes-append
-                   (varargs list #"Unexpected error: " err #" expected substring: " substr)))))]))
-
-(define (find-env-import [imps : (List Import)] [target : Bytes]) : (Maybe Import)
-  (findf
-    (lambda ([imp : Import]) : Boolean
-      (case imp
-        [(import mod name _)
-         (and (bytes=? mod #"env") (bytes=? name target))]))
-    imps))
-
-(define (has-env-import? [imps : (List Import)] [target : Bytes]) : Boolean
-  (case (find-env-import imps target)
-    [(just _) #t]
-    [(nothing) #f]))
-
 (define (count-symbols-named [syms : (List WasmSymbol)] [target : Bytes]) : Int
   (count (lambda ([sym : WasmSymbol]) : Boolean
            (bytes=? (wasm-symbol-name sym) target))
          syms))
-
-(define (find-symbol [syms : (List WasmSymbol)] [target : Bytes]) : (Maybe WasmSymbol)
-  (findf
-    (lambda ([sym : WasmSymbol]) : Boolean
-      (bytes=? (wasm-symbol-name sym) target))
-    syms))
-
-(define (find-data-segment [segs : (List WasmObjectDataSegment)] [target : Bytes])
-  : (Maybe WasmObjectDataSegment)
-  (findf
-    (lambda ([seg : WasmObjectDataSegment]) : Boolean
-      (bytes=? (wasm-object-data-segment-name seg) target))
-    segs))
 
 (define (find-func-by-name [obj : WasmObject] [target : Bytes]) : (Maybe WasmObjectFunction)
   (case (find-symbol (wasm-object-symbols obj) target)
@@ -199,52 +157,6 @@
       (and (reloc-type=? rt (r-wasm-type-index-leb))
            (and (= idx expected-type-idx) (= addend 0))))
     relocs))
-
-(define (expect-defined-func-sym [syms : (List WasmSymbol)] [target : Bytes])
-  : (-> (Maybe FailedAssertion))
-  (lambda ()
-    (case (find-symbol syms target)
-      [(nothing) (just (failure (bytes-append (varargs list #"Missing func symbol: " target))))]
-      [(just (wasm-func-symbol flags _ _))
-       (expect-equal/boolean (wasm-sym-undefined? flags) #f)]
-      [(just _) (just (failure (bytes-append (varargs list #"Expected func symbol: " target))))])))
-
-(define (expect-defined-data-sym
-          [syms : (List WasmSymbol)]
-          [target : Bytes]
-          [expected-size : Int]) : (-> (Maybe FailedAssertion))
-  (lambda ()
-    (case (find-symbol syms target)
-      [(nothing) (just (failure (bytes-append (varargs list #"Missing data symbol: " target))))]
-      [(just (wasm-data-symbol flags _ mdef))
-       (case (expect-equal/boolean (wasm-sym-undefined? flags) #f)
-         [(just err) (just err)]
-         [(nothing)
-          (case mdef
-            [(nothing)
-             (just (failure (bytes-append (varargs list #"Missing data def: " target))))]
-            [(just (wasm-data-symbol-def _ off sz))
-             ((and-check
-                (varargs list
-                  (lambda () (expect-equal/int off 0))
-                  (lambda () (expect-equal/int sz expected-size)))))])])]
-      [(just _) (just (failure (bytes-append (varargs list #"Expected data symbol: " target))))])))
-
-(define (expect-undef-data-sym [syms : (List WasmSymbol)] [target : Bytes])
-  : (-> (Maybe FailedAssertion))
-  (lambda ()
-    (case (find-symbol syms target)
-      [(nothing)
-       (just (failure (bytes-append (varargs list #"Missing undef data symbol: " target))))]
-      [(just (wasm-data-symbol flags _ mdef))
-       (case (expect-equal/boolean (wasm-sym-undefined? flags) #t)
-         [(just err) (just err)]
-         [(nothing)
-          (case mdef
-            [(nothing) (nothing)]
-            [(just _)
-             (just (failure (bytes-append (varargs list #"Unexpected def on undef: " target))))])])]
-      [(just _) (just (failure (bytes-append (varargs list #"Expected data symbol: " target))))])))
 
 (define (expect-func-body-contains
           [obj : WasmObject]
@@ -426,12 +338,12 @@
         ((and-check
            (varargs list
              (expect-defined-func-sym syms #"ycmod_f")
-             (expect-defined-data-sym syms #"ycmod_f_H_closure" 16)
-             (expect-defined-data-sym syms #"ycmod_g_U_def" 8)
-             (expect-defined-data-sym syms #"ycmod_g_U_page" 64)
-             (expect-defined-data-sym syms #"ycmod_g_U_zero" 0)
-             (expect-defined-data-sym syms #"ycmod_bytes_H_0" 21)
-             (expect-defined-data-sym syms #"ycmod_bytes_H_1" 16)
+             (expect-defined-data-sym/size syms #"ycmod_f_H_closure" 16)
+             (expect-defined-data-sym/size syms #"ycmod_g_U_def" 8)
+             (expect-defined-data-sym/size syms #"ycmod_g_U_page" 64)
+             (expect-defined-data-sym/size syms #"ycmod_g_U_zero" 0)
+             (expect-defined-data-sym/size syms #"ycmod_bytes_H_0" 21)
+             (expect-defined-data-sym/size syms #"ycmod_bytes_H_1" 16)
              (expect-undef-data-sym syms (trivial-closure-variant-descriptor-symbol))
              (expect-undef-data-sym syms (bytes-variant-descriptor-symbol))
              ;; Verify closure-constant segment layout & relocations
@@ -572,7 +484,7 @@
              (lambda () (expect-equal/int (count-symbols-named syms #"ext_global") 1))
              (lambda () (expect-equal/int (count-symbols-named syms #"yrmod_local_U_g") 1))
              (expect-undef-data-sym syms #"ext_global")
-             (expect-defined-data-sym syms #"yrmod_local_U_g" 8)
+             (expect-defined-data-sym/size syms #"yrmod_local_U_g" 8)
              (lambda ()
                (case (find-func-by-name obj #"yrmod_caller")
                  [(nothing) (just (failure #"Missing yrmod_caller"))]
@@ -1226,12 +1138,12 @@
            ((and-check
               (varargs list
                 (expect-defined-func-sym syms #"ycolmod_foo")
-                (expect-defined-data-sym syms #"ycolmod_foo_H_closure" 16)
+                (expect-defined-data-sym/size syms #"ycolmod_foo_H_closure" 16)
                 (expect-defined-func-sym syms #"ycolmod_foo_U_closure")
-                (expect-defined-data-sym syms #"ycolmod_foo_U_closure_H_closure" 16)
+                (expect-defined-data-sym/size syms #"ycolmod_foo_U_closure_H_closure" 16)
                 (expect-defined-func-sym syms #"ycolmod_bar")
-                (expect-defined-data-sym syms #"ycolmod_bar_H_closure" 16)
-                (expect-defined-data-sym syms #"ycolmod_bar_U_closure" 8))))])])]))
+                (expect-defined-data-sym/size syms #"ycolmod_bar_H_closure" 16)
+                (expect-defined-data-sym/size syms #"ycolmod_bar_U_closure" 8))))])])]))
 
 (define (check-lifted-module-signature
           [parser : (Parser CoreNonTerm CoreTerm Form)])
@@ -1376,55 +1288,55 @@
            [(left _) (nothing)]
            [(right _) (just (failure #"Expected frontend type error"))]))
        (lambda ()
-         (expect-left-wasm
+         (expect-left-contains
            (lifted-module->wasm-object bad-p2align-high)
            #"Mutable data constant alignment out of Wasm32 range"))
        (lambda ()
-         (expect-left-wasm
+         (expect-left-contains
            (lifted-module->wasm-object bad-p2align-neg)
            #"Mutable data constant alignment out of Wasm32 range"))
        (lambda ()
-         (expect-left-wasm
+         (expect-left-contains
            (lifted-module->wasm-object dup-func-mod)
            #"Duplicate defined function symbol"))
        (lambda ()
-         (expect-left-wasm
+         (expect-left-contains
            (lifted-module->wasm-object dup-const-mod)
            #"Duplicate defined constant symbol"))
        (lambda ()
-         (expect-left-wasm
+         (expect-left-contains
            (lifted-module->wasm-object const-clashes-func-mod)
            #"Duplicate defined constant symbol"))
        (lambda ()
-         (expect-left-wasm
+         (expect-left-contains
            (lifted-module->wasm-object neg-size-mod)
            #"Mutable data constant size out of Wasm32 range"))
        (lambda ()
-         (expect-left-wasm
+         (expect-left-contains
            (lifted-module->wasm-object huge-size-mod)
            #"Mutable data constant size out of Wasm32 range"))
        (lambda ()
-         (expect-left-wasm
+         (expect-left-contains
            (lifted-module->wasm-object missing-closure-fn-mod)
            #"Missing function symbol"))
        (lambda ()
-         (expect-left-wasm
+         (expect-left-contains
            (lifted-module->wasm-object unbound-local-mod)
            #"Unbound local variable"))
        (lambda ()
-         (expect-left-wasm
+         (expect-left-contains
            (lifted-module->wasm-object unsized-deref-mod)
            #"Pointer type must be of sized type"))
        (lambda ()
-         (expect-left-wasm
+         (expect-left-contains
            (lifted-module->wasm-object unsized-store-mod)
            #"Pointer type must be of sized type"))
        (lambda ()
-         (expect-left-wasm
+         (expect-left-contains
            (lifted-module->wasm-object ext-func-collision-mod)
            #"External data symbol collides with defined function symbol"))
        (lambda ()
-         (expect-left-wasm
+         (expect-left-contains
            (lifted-module->wasm-object global-func-collision-mod)
            #"External data symbol collides with defined function symbol"))))))
 

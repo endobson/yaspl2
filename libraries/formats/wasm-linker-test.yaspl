@@ -4,9 +4,11 @@
   (data lifted-primitives)
   (either)
   (formats wasm-linker)
+  (formats wasm-object-test-helpers)
   (formats web-assembly)
   (formats web-assembly-object)
   (formats web-assembly-object-writer)
+  (join-list)
   (list)
   (maybe)
   (prim)
@@ -30,6 +32,138 @@
     (case (read-unsigned-leb128 buf pos (bytes-length buf))
       [(left err) (just (failure err))]
       [(right (tuple2 (lifted-int v) _)) (expect-equal/int v expected)])))
+
+(define (expect-section-matches-encoded
+          [secs : (List WasmSection)]
+          [sec-id : Int]
+          [label : Bytes]
+          [encoded : (JoinList Bytes)]) : (Maybe FailedAssertion)
+  (case (require-wasm-section secs sec-id label)
+    [(left err) (just err)]
+    [(right actual-payload)
+     (match-define expected-bytes
+       (bytes-append (jl->list (append-jl (single-jl (wasm-magic-header)) encoded))))
+     (case (parse-wasm-sections expected-bytes)
+       [(left err) (just (failure err))]
+       [(right exp-secs)
+        (case (require-wasm-section exp-secs sec-id label)
+          [(left err) (just err)]
+          [(right expected-payload)
+           (expect-equal/bytes actual-payload expected-payload)])])]))
+
+(define (expect-section-count
+          [secs : (List WasmSection)]
+          [sec-id : Int]
+          [label : Bytes]
+          [expected : Int]) : (Maybe FailedAssertion)
+  (case (require-wasm-section secs sec-id label)
+    [(left err) (just err)]
+    [(right payload)
+     (case (read-unsigned-leb128 payload 0 (bytes-length payload))
+       [(left err) (just (failure err))]
+       [(right (tuple2 (lifted-int cnt) _)) (expect-equal/int cnt expected)])]))
+
+(define (expect-section-absent [secs : (List WasmSection)] [sec-id : Int] [msg : Bytes])
+  : (Maybe FailedAssertion)
+  (case (find-wasm-section secs sec-id)
+    [(nothing) (nothing)]
+    [(just _) (just (failure msg))]))
+
+(define (parse-active-elem-offset [elem-sec : Bytes]) : (Either Bytes LiftedInt)
+  (match-define len (bytes-length elem-sec))
+  (case (read-unsigned-leb128 elem-sec 0 len)
+    [(left err) (left err)]
+    [(right (tuple2 (lifted-int cnt) (lifted-int p1)))
+     (cond
+       [(not (= cnt 1)) (left #"Expected 1 element segment")]
+       [(>= (+ p1 2) len) (left #"Truncated element segment header")]
+       [(not (= (u8->s64 (bytes-ref elem-sec p1)) 0)) (left #"Expected active element mode 0")]
+       [(not (= (u8->s64 (bytes-ref elem-sec (+ p1 1))) #x41))
+        (left #"Expected i32.const in element offset")]
+       [else
+        (case (read-signed-leb128 elem-sec (+ p1 2) len)
+          [(left err) (left err)]
+          [(right (tuple2 off _)) (right off)])])]))
+
+(define (parse-single-active-data-seg [data-sec : Bytes])
+  : (Either Bytes (Tuple2 LiftedInt Bytes))
+  (match-define len (bytes-length data-sec))
+  (case (read-unsigned-leb128 data-sec 0 len)
+    [(left err) (left err)]
+    [(right (tuple2 (lifted-int cnt) (lifted-int p1)))
+     (cond
+       [(not (= cnt 1)) (left #"Expected 1 active data segment")]
+       [(>= (+ p1 2) len) (left #"Truncated data segment header")]
+       [(not (= (u8->s64 (bytes-ref data-sec p1)) 0)) (left #"Expected active data mode 0")]
+       [(not (= (u8->s64 (bytes-ref data-sec (+ p1 1))) #x41))
+        (left #"Expected i32.const in data offset")]
+       [else
+        (case (read-signed-leb128 data-sec (+ p1 2) len)
+          [(left err) (left err)]
+          [(right (tuple2 addr (lifted-int p2)))
+           (cond
+             [(>= p2 len) (left #"Missing end opcode in data offset")]
+             [(not (= (u8->s64 (bytes-ref data-sec p2)) #x0B))
+              (left #"Expected end opcode in data offset")]
+             [else
+              (case (read-unsigned-leb128 data-sec (+ p2 1) len)
+                [(left err) (left err)]
+                [(right (tuple2 (lifted-int dlen) (lifted-int p3)))
+                 (if (> (+ p3 dlen) len)
+                     (left #"Truncated data segment bytes")
+                     (right (tuple2 addr (subbytes data-sec p3 (+ p3 dlen)))))])])])])]))
+
+(define (skip-local-runs [buf : Bytes] [pos : Int] [limit : Int] [rem : Int])
+  : (Either Bytes LiftedInt)
+  (if (<= rem 0)
+      (right (lifted-int pos))
+      (case (read-unsigned-leb128 buf pos limit)
+        [(left err) (left err)]
+        [(right (tuple2 _ (lifted-int p1)))
+         (if (>= p1 limit)
+             (left #"Truncated local value type")
+             (skip-local-runs buf (+ p1 1) limit (- rem 1)))])))
+
+(define (scan-body-i64-consts [buf : Bytes] [pos : Int] [limit : Int] [acc : (List LiftedInt)])
+  : (Either Bytes (List LiftedInt))
+  (if (>= pos limit)
+      (right (reverse acc))
+      (let ([op (u8->s64 (bytes-ref buf pos))])
+        (cond
+          [(= op #x42)
+           (case (read-signed-leb128 buf (+ pos 1) limit)
+             [(left err) (left err)]
+             [(right (tuple2 val (lifted-int next)))
+              (scan-body-i64-consts buf next limit (cons val acc))])]
+          [(= op #x24)
+           (case (read-unsigned-leb128 buf (+ pos 1) limit)
+             [(left err) (left err)]
+             [(right (tuple2 _ (lifted-int next)))
+              (scan-body-i64-consts buf next limit acc)])]
+          [(or (= op #x1A) (= op #x0B))
+           (scan-body-i64-consts buf (+ pos 1) limit acc)]
+          [else (left #"Unexpected opcode scanning code body i64.consts")]))))
+
+(define (extract-first-func-i64-consts [code-sec : Bytes]) : (Either Bytes (List LiftedInt))
+  (match-define len (bytes-length code-sec))
+  (case (read-unsigned-leb128 code-sec 0 len)
+    [(left err) (left err)]
+    [(right (tuple2 (lifted-int fn-cnt) (lifted-int p1)))
+     (if (< fn-cnt 1)
+         (left #"Expected at least 1 function in code section")
+         (case (read-unsigned-leb128 code-sec p1 len)
+           [(left err) (left err)]
+           [(right (tuple2 (lifted-int body-len) (lifted-int body-start)))
+            (match-define body-end (+ body-start body-len))
+            (if (> body-end len)
+                (left #"Truncated code body")
+                (case (read-unsigned-leb128 code-sec body-start body-end)
+                  [(left err) (left err)]
+                  [(right (tuple2 (lifted-int nruns) (lifted-int runs-start)))
+                   (case (skip-local-runs code-sec runs-start body-end nruns)
+                     [(left err) (left err)]
+                     [(right (lifted-int insts-start))
+                      (scan-body-i64-consts code-sec insts-start body-end (empty))])]))]))]))
 
 (define (make-env-func-import [type-idx : Int] [name : Bytes]) : Import
   (import #"env" name (function-import type-idx)))
@@ -109,8 +243,8 @@
 
   ;; Object B:
   ;;   imports: linear_mem, table, wasi.fd_write (f-imp 0, should deduplicate!)
-  ;;   data seg 0: "abcdef" (p2align 0) -> lands at 1024
-  ;;   data seg 1: 16 bytes referencing msg (sym 1) + callee table ptr (sym 0) (p2align 8 -> 1280)
+  ;;   data seg 0: "abcdef" (p2align 0) -> placed after higher-aligned seg 1 at 1040
+  ;;   data seg 1: 16 bytes referencing msg (sym 1) + callee table ptr (sym 0) (p2align 8 -> lands at 1024)
   ;;   func callee (def 0 => fidx 1): returns i64.const 42 after touching wasi fd_write
   (match-define f-callee
     (make-fn 1 (empty)
@@ -144,7 +278,7 @@
       (varargs list
         ;; sym 0: callee (def 0 => fidx 1)
         (wasm-func-symbol (wasm-sym-binding-global) 1 #"callee")
-        ;; sym 1: msg at seg 0 off 0 size 6 (no-strip before ptr_table so seg 0 lands at 1024)
+        ;; sym 1: msg at seg 0 off 0 size 6 (no-strip; p2align=0 lands at 1040 after seg 1)
         (wasm-data-symbol (wasm-sym-no-strip) #"msg" (just (wasm-data-symbol-def 0 0 6)))
         ;; sym 2: wasi fd_write (imp 0)
         (wasm-func-symbol (wasm-sym-undefined) 0 #"fd_write")
@@ -159,77 +293,56 @@
     [(right obj-b-bytes)
      (case (deserialize-wasm-object obj-b-bytes)
        [(left err) (just (failure err))]
-       [(right roundtrip-b)
+       [(right _roundtrip-b)
         (case (serialize-wasm-object obj-a)
           [(left err) (just (failure err))]
           [(right obj-a-bytes)
-           (case (serialize-wasm-object roundtrip-b)
+           (case (link-wasm-object-files (varargs list obj-a-bytes obj-b-bytes))
              [(left err) (just (failure err))]
-             [(right roundtrip-b-bytes)
-              (case (link-wasm-object-files (varargs list obj-a-bytes roundtrip-b-bytes))
+             [(right wasm-bytes)
+              (case (parse-wasm-sections wasm-bytes)
                 [(left err) (just (failure err))]
-                [(right wasm-bytes)
-                 (case (parse-wasm-sections wasm-bytes)
-                   [(left err) (just (failure err))]
-                   [(right secs)
-                    (match-define data-sec
-                      (case (find-wasm-section secs 11)
-                        [(just p) p]
-                        [(nothing) #""]))
-                    (match-define table-sec
-                      (case (find-wasm-section secs 4)
-                        [(just p) p]
-                        [(nothing) #""]))
-                    (match-define elem-sec
-                      (case (find-wasm-section secs 9)
-                        [(just p) p]
-                        [(nothing) #""]))
-                    (match-define imp-sec
-                      (case (find-wasm-section secs 2)
-                        [(just p) p]
-                        [(nothing) #""]))
-                    (match-define func-sec
-                      (case (find-wasm-section secs 3)
-                        [(just p) p]
-                        [(nothing) #""]))
-                    (match-define exp-sec
-                      (case (find-wasm-section secs 7)
-                        [(just p) p]
-                        [(nothing) #""]))
-                    ((and-check
-                       (varargs list
-                         ;; Dead segment was stripped!
-                         (lambda ()
-                           (expect-equal/boolean
-                             (bytes-contains? wasm-bytes #"\xDE\xAD\xBE\xEF\xCA\xFE\xBA\xBE")
-                             #f))
-                         ;; Dead func was stripped -> only 2 defined funcs (_start, callee)!
-                         (lambda ()
-                           (expect-equal/int (u8->s64 (bytes-ref func-sec 0)) 2))
-                         ;; WASI fd_write was deduplicated -> 1 import total!
-                         (lambda ()
-                           (expect-equal/int (u8->s64 (bytes-ref imp-sec 0)) 1))
-                         ;; Table has limits min=2 max=2 (slot 0 null, slot 1 callee)!
-                         (lambda ()
-                           (expect-equal/bytes table-sec #"\x01\x70\x01\x02\x02"))
-                         ;; Element segment starts at i32.const 1!
-                         (expect-signed-leb128-at elem-sec 3 1)
-                         ;; Exports include memory + _start (2 exports)
-                         (lambda ()
-                           (expect-equal/int (u8->s64 (bytes-ref exp-sec 0)) 2))
-                         ;; Active data prefix checks: count=1, i32.const 1024, payload starts at byte 7 (len=22)
-                         (lambda ()
-                           (expect-equal/int (u8->s64 (bytes-ref data-sec 0)) 1))
-                         (expect-signed-leb128-at data-sec 3 1024)
-                         ;; Data[7..15] == 1042 (msg at 1040 + addend 2)
-                         (lambda ()
-                           (expect-equal/int (u64->s64 (bytes-ref/u64-le data-sec 7)) 1042))
-                         ;; Data[15..23] == 1 (table slot 1 for callee!)
-                         (lambda ()
-                           (expect-equal/int (u64->s64 (bytes-ref/u64-le data-sec 15)) 1))
-                         ;; Data[23..29] == "abcdef"
-                         (lambda ()
-                           (expect-equal/bytes (subbytes data-sec 23 29) #"abcdef")))))])])])])])]))
+                [(right secs)
+                 ((and-check
+                    (varargs list
+                      ;; Dead segment was stripped!
+                      (lambda ()
+                        (expect-equal/boolean
+                          (bytes-contains? wasm-bytes #"\xDE\xAD\xBE\xEF\xCA\xFE\xBA\xBE")
+                          #f))
+                      ;; Dead func was stripped -> only 2 defined funcs (_start, callee)!
+                      (lambda () (expect-section-count secs 3 #"Function" 2))
+                      ;; WASI fd_write was deduplicated -> 1 import total!
+                      (lambda () (expect-section-count secs 2 #"Import" 1))
+                      ;; Table has limits min=2 max=2 (slot 0 null, slot 1 callee)!
+                      (lambda ()
+                        (expect-section-matches-encoded secs 4 #"Table"
+                          (encode-table-section
+                            (varargs list (table (funcref-reftype) (limits-min-max 2 2))))))
+                      ;; Element segment starts at i32.const 1!
+                      (lambda ()
+                        (case (require-wasm-section secs 9 #"Element")
+                          [(left err) (just err)]
+                          [(right elem-sec)
+                           (case (parse-active-elem-offset elem-sec)
+                             [(left err) (just (failure err))]
+                             [(right (lifted-int off)) (expect-equal/int off 1)])]))
+                      ;; Exports include memory + _start (2 exports)
+                      (lambda () (expect-section-count secs 7 #"Export" 2))
+                      ;; Active data at 1024: [0..8]=1042 (msg 1040+2), [8..16]=1 (callee slot), [16..22]="abcdef"
+                      (lambda ()
+                        (case (require-wasm-section secs 11 #"Data")
+                          [(left err) (just err)]
+                          [(right data-sec)
+                           (case (parse-single-active-data-seg data-sec)
+                             [(left err) (just (failure err))]
+                             [(right (tuple2 (lifted-int addr) payload))
+                              ((and-check
+                                 (varargs list
+                                   (lambda () (expect-equal/int addr 1024))
+                                   (lambda () (expect-equal/int (u64->s64 (bytes-ref/u64-le payload 0)) 1042))
+                                   (lambda () (expect-equal/int (u64->s64 (bytes-ref/u64-le payload 8)) 1))
+                                   (lambda () (expect-equal/bytes (subbytes payload 16 22) #"abcdef")))))])])))))])])])])]))
 
 (define (test-heap-base-and-globals) : (Maybe FailedAssertion)
   ;; Object defines:
@@ -265,33 +378,29 @@
      (case (parse-wasm-sections wasm-bytes)
        [(left err) (just (failure err))]
        [(right secs)
-        (match-define code-sec
-          (case (find-wasm-section secs 10)
-            [(just p) p]
-            [(nothing) #""]))
-        (match-define global-sec
-          (case (find-wasm-section secs 6)
-            [(just p) p]
-            [(nothing) #""]))
-        (match-define table-sec
-          (case (find-wasm-section secs 4)
-            [(just p) p]
-            [(nothing) #""]))
         ((and-check
            (varargs list
-             (lambda () (expect-equal/int (u8->s64 (bytes-ref global-sec 0)) 1))
+             (lambda () (expect-section-count secs 6 #"Global" 1))
              ;; Table emitted with min=1, max=1 even when no indirect calls exist!
-             (lambda () (expect-equal/bytes table-sec #"\x01\x70\x01\x01\x01"))
-             ;; __heap_base patched to align_up(1029, 8) = 1032
-             (expect-signed-leb128-at code-sec 4 1032)
-             ;; "five" patched to 1024 (after 0x42(3) + 10B + 0x24(14) + 5B + 0x42(20) => offset 21)
-             (expect-signed-leb128-at code-sec 21 1024))))])]))
+             (lambda ()
+               (expect-section-matches-encoded secs 4 #"Table"
+                 (encode-table-section
+                   (varargs list (table (funcref-reftype) (limits-min-max 1 1))))))
+             ;; Code function 0 loads [__heap_base=1032, five=1024]
+             (lambda ()
+               (case (require-wasm-section secs 10 #"Code")
+                 [(left err) (just err)]
+                 [(right code-sec)
+                  (case (extract-first-func-i64-consts code-sec)
+                    [(left err) (just (failure err))]
+                    [(right vals)
+                     (expect-i64-consts vals (varargs list (lifted-int 1032) (lifted-int 1024)))])])))))])]))
 
 (define (test-local-symbols-no-collision) : (Maybe FailedAssertion)
   ;; Both objects define a local function #"helper" and local data #"lit".
   (match-define t-v (function-type (empty) (varargs list (i64))))
   (match-define t-start (function-type (empty) (empty)))
-  (match-define obj-1-fixed
+  (match-define obj-1
     (wasm-object
       (varargs list t-v t-start)
       (varargs list (linear-mem-import) (indirect-table-import) (make-env-func-import 0 #"entry2"))
@@ -320,7 +429,7 @@
         (wasm-data-symbol (wasm-sym-binding-local) #"lit" (just (wasm-data-symbol-def 0 0 4)))
         (wasm-func-symbol (wasm-sym-binding-global) 1 #"entry2"))
       (empty)))
-  (case (link-wasm-objects (varargs list obj-1-fixed obj-2))
+  (case (link-wasm-objects (varargs list obj-1 obj-2))
     [(left err) (just (failure err))]
     [(right wasm-bytes)
      ((and-check
@@ -344,7 +453,7 @@
   (match-define f-leaf
     (make-fn 0 (empty)
       (varargs list (const-i64-inst 9))))
-  ;; Data segment payload layout (p2align 0 -> addr 1024, seg len 34):
+  ;; Data segment payload layout (p2align 0 -> addr 1024, seg len 38):
   ;;   [0..5)  : "HELLO"
   ;;   [5..10) : r-wasm-memory-addr-leb    -> 1024 + 5 - 2 = 1027 (sym 0, addend -2)
   ;;   [10..15): r-wasm-memory-addr-sleb   -> 1029 + 0 = 1029 (sym 0, addend 0)
@@ -384,21 +493,23 @@
        (case (parse-wasm-sections wasm-bytes)
          [(left err) (just (failure err))]
          [(right secs)
-          (match-define data-sec
-            (case (find-wasm-section secs 11)
-              [(just p) p]
-              [(nothing) #""]))
-          ;; Data payload starts at byte 7 of data-sec:
-          ;;   0x01(count), 0x00(memidx), 0x41 0x80 0x08 (i32.const 1024), 0x0B(end), 0x26(len=38)
-          ((and-check
-             (varargs list
-               (lambda () (expect-equal/bytes (subbytes data-sec 7 12) #"HELLO"))
-               (expect-unsigned-leb128-at data-sec (+ 7 5) 1027)
-               (expect-signed-leb128-at data-sec (+ 7 10) 1029)
-               (lambda () (expect-equal/int (bytes-ref/quad-le data-sec (+ 7 15)) 1030))
-               (expect-unsigned-leb128-at data-sec (+ 7 19) 1032)
-               (expect-signed-leb128-at data-sec (+ 7 29) 1)
-               (lambda () (expect-equal/int (bytes-ref/quad-le data-sec (+ 7 34)) 1)))))])]))
+          (case (require-wasm-section secs 11 #"Data")
+            [(left err) (just err)]
+            [(right data-sec)
+             (case (parse-single-active-data-seg data-sec)
+               [(left err) (just (failure err))]
+               [(right (tuple2 (lifted-int addr) payload))
+                ((and-check
+                   (varargs list
+                     (lambda () (expect-equal/int addr 1024))
+                     (lambda () (expect-equal/int (bytes-length payload) 38))
+                     (lambda () (expect-equal/bytes (subbytes payload 0 5) #"HELLO"))
+                     (expect-unsigned-leb128-at payload 5 1027)
+                     (expect-signed-leb128-at payload 10 1029)
+                     (lambda () (expect-equal/int (bytes-ref/quad-le payload 15) 1030))
+                     (expect-unsigned-leb128-at payload 19 1032)
+                     (expect-signed-leb128-at payload 29 1)
+                     (lambda () (expect-equal/int (bytes-ref/quad-le payload 34) 1)))))])])])]))
 
 (define (test-globals-init-host-dedup-and-aliases) : (Maybe FailedAssertion)
   ;; Object A:
@@ -457,31 +568,29 @@
      (case (parse-wasm-sections wasm-bytes)
        [(left err) (just (failure err))]
        [(right secs)
-        (match-define imp-sec
-          (case (find-wasm-section secs 2)
-            [(just p) p]
-            [(nothing) #""]))
-        (match-define global-sec
-          (case (find-wasm-section secs 6)
-            [(just p) p]
-            [(nothing) #""]))
-        (match-define exp-sec
-          (case (find-wasm-section secs 7)
-            [(just p) p]
-            [(nothing) #""]))
         ((and-check
            (varargs list
              ;; Only 1 host import (host.const_g); host.dead_g was GC'd!
-             (lambda () (expect-equal/int (u8->s64 (bytes-ref imp-sec 0)) 1))
+             (lambda () (expect-section-count secs 2 #"Import" 1))
              (lambda () (expect-equal/boolean (bytes-contains? wasm-bytes #"dead_g") #f))
              ;; 3 live defined globals: exp_host_global (remapped get 0), alive_via_host (remapped get 0), env_g
              (lambda ()
-               (expect-equal/bytes global-sec
-                 #"\x03\x7E\x00\x23\x00\x0B\x7E\x00\x23\x00\x0B\x7E\x00\x42\xCD\x00\x0B"))
+               (expect-section-matches-encoded secs 6 #"Global"
+                 (encode-global-section
+                   (varargs list
+                     (global g-const-i64 (varargs list (global-get-inst 0)))
+                     (global g-const-i64 (varargs list (global-get-inst 0)))
+                     (global g-const-i64 (varargs list (const-i64-inst 77)))))))
              ;; Exports: memory + exp_host_global + primary_fn + alias_fn = 4
-             (lambda () (expect-equal/int (u8->s64 (bytes-ref exp-sec 0)) 4))
-             (lambda () (expect-equal/boolean (bytes-contains? exp-sec #"alias_fn") #t))
-             (lambda () (expect-equal/boolean (bytes-contains? exp-sec #"primary_fn") #t)))))])]))
+             (lambda () (expect-section-count secs 7 #"Export" 4))
+             (lambda ()
+               (case (require-wasm-section secs 7 #"Export")
+                 [(left err) (just err)]
+                 [(right exp-sec)
+                  ((and-check
+                     (varargs list
+                       (lambda () (expect-equal/boolean (bytes-contains? exp-sec #"alias_fn") #t))
+                       (lambda () (expect-equal/boolean (bytes-contains? exp-sec #"primary_fn") #t)))))])))))])]))
 
 (define (test-host-import-not-hijacked) : (Maybe FailedAssertion)
   ;; Object A calls explicit host import wasi_snapshot_preview1.fd_write.
@@ -526,15 +635,14 @@
      (case (parse-wasm-sections wasm-bytes)
        [(left err) (just (failure err))]
        [(right secs)
-        (match-define imp-sec
-          (case (find-wasm-section secs 2)
-            [(just p) p]
-            [(nothing) #""]))
-        ((and-check
-           (varargs list
-             (lambda () (expect-equal/int (u8->s64 (bytes-ref imp-sec 0)) 1))
-             (lambda ()
-               (expect-equal/boolean (bytes-contains? imp-sec #"wasi_snapshot_preview1") #t)))))])]))
+        (case (require-wasm-section secs 2 #"Import")
+          [(left err) (just err)]
+          [(right imp-sec)
+           ((and-check
+              (varargs list
+                (lambda () (expect-equal/int (u8->s64 (bytes-ref imp-sec 0)) 1))
+                (lambda ()
+                  (expect-equal/boolean (bytes-contains? imp-sec #"wasi_snapshot_preview1") #t)))))])])]))
 
 (define (test-target-features-and-env-limits) : (Maybe FailedAssertion)
   ;; Object A requests min=3 pages, min=2 table slots, requires "sign-ext", uses "tail-call" twice.
@@ -574,28 +682,25 @@
      (case (parse-wasm-sections wasm-bytes)
        [(left err) (just (failure err))]
        [(right secs)
-        (match-define table-sec
-          (case (find-wasm-section secs 4)
-            [(just p) p]
-            [(nothing) #""]))
-        (match-define mem-sec
-          (case (find-wasm-section secs 5)
-            [(just p) p]
-            [(nothing) #""]))
-        (match-define feat-sec
-          (case (find-wasm-section secs 0)
-            [(just p) p]
-            [(nothing) #""]))
         ((and-check
            (varargs list
              ;; Table honored min=2 -> min=2, max=2
-             (lambda () (expect-equal/bytes table-sec #"\x01\x70\x01\x02\x02"))
+             (lambda ()
+               (expect-section-matches-encoded secs 4 #"Table"
+                 (encode-table-section
+                   (varargs list (table (funcref-reftype) (limits-min-max 2 2))))))
              ;; Memory honored min=3 and max=4
-             (lambda () (expect-equal/bytes mem-sec #"\x01\x01\x03\x04"))
+             (lambda ()
+               (expect-section-matches-encoded secs 5 #"Memory"
+                 (encode-memory-section (varargs list (memory (limits-min-max 3 4))))))
              ;; Merged custom "target_features": sign-ext, simd128, tail-call in ascending order
              (lambda ()
-               (expect-equal/bytes feat-sec
-                 #"\x0Ftarget_features\x03\x2B\x08sign-ext\x2B\x07simd128\x2B\x09tail-call")))))])]))
+               (expect-section-matches-encoded secs 0 #"target_features"
+                 (encode-target-features-section
+                   (varargs list
+                     (wasm-target-feature (feature-used) #"sign-ext")
+                     (wasm-target-feature (feature-used) #"simd128")
+                     (wasm-target-feature (feature-used) #"tail-call"))))))))])]))
 
 (define (expect-link-fails [res : (Either Bytes Bytes)] [expected-prefix : Bytes])
   : (-> (Maybe FailedAssertion))
@@ -1023,7 +1128,7 @@
           #"Global initializer expression cannot be empty"))
       (test-case #"global init i32.const above INT32_MAX rejected"
         (expect-link-fails
-          (link-wasm-objects (varargs list (make-global-init-obj (empty) (varargs list (const-i32-inst 2147483648)))))
+          (link-wasm-objects (varargs list (make-global-init-obj (empty) (varargs list (const-i32-inst #x80000000)))))
           #"i32.const value out of signed 32-bit range in global initializer"))
       (test-case #"global init i32.const below INT32_MIN rejected"
         (expect-link-fails
@@ -1235,8 +1340,120 @@
                     #"loc_exp_data"
                     (just (wasm-data-symbol-def 0 0 1))))
                 (empty))))
-          #"Exported data symbols are not supported")))
+          #"Exported data symbols are not supported"))
+      (test-case #"cross-object symbol kind mismatch for function"
+        (expect-link-fails
+          (link-wasm-objects
+            (varargs list
+              (wasm-object
+                (empty)
+                (empty)
+                (empty)
+                (empty)
+                (varargs list (wasm-object-data-segment #".data" 0 0 #"x" (empty)))
+                (varargs list
+                  (wasm-data-symbol (wasm-sym-binding-global) #"sym" (just (wasm-data-symbol-def 0 0 1))))
+                (empty))
+              (wasm-object
+                (varargs list t0)
+                (varargs list (make-env-func-import 0 #"sym"))
+                (varargs list (make-fn 0 (empty) (varargs list (reloc-call-inst 0 0))))
+                (empty)
+                (empty)
+                (varargs list
+                  (wasm-func-symbol (wasm-sym-undefined) 0 #"sym")
+                  (wasm-func-symbol (wasm-sym-exported) 1 #"_start"))
+                (empty))))
+          #"Symbol kind mismatch for function: sym"))
+      (test-case #"cross-object symbol kind mismatch for data"
+        (expect-link-fails
+          (link-wasm-objects
+            (varargs list
+              (wasm-object
+                (varargs list t0)
+                (empty)
+                (varargs list (make-fn 0 (empty) (varargs list (nop-inst))))
+                (empty)
+                (empty)
+                (varargs list (wasm-func-symbol (wasm-sym-binding-global) 0 #"sym"))
+                (empty))
+              (wasm-object
+                (varargs list t0)
+                (empty)
+                (varargs list
+                  (make-fn 0 (empty) (varargs list (reloc-const-i64-memory-addr-inst 0 0) (drop-inst))))
+                (empty)
+                (empty)
+                (varargs list
+                  (wasm-data-symbol (wasm-sym-undefined) #"sym" (nothing))
+                  (wasm-func-symbol (wasm-sym-exported) 0 #"_start"))
+                (empty))))
+          #"Symbol kind mismatch for data: sym"))
+      (test-case #"cross-object symbol kind mismatch for global"
+        (expect-link-fails
+          (link-wasm-objects
+            (varargs list
+              (wasm-object
+                (varargs list t0)
+                (empty)
+                (varargs list (make-fn 0 (empty) (varargs list (nop-inst))))
+                (empty)
+                (empty)
+                (varargs list (wasm-func-symbol (wasm-sym-binding-global) 0 #"sym"))
+                (empty))
+              (wasm-object
+                (varargs list t0)
+                (varargs list (import #"env" #"sym" (global-import (global-type #f (i32)))))
+                (varargs list
+                  (make-fn 0 (empty) (varargs list (reloc-global-get-inst 0 0) (drop-inst))))
+                (empty)
+                (empty)
+                (varargs list
+                  (wasm-global-symbol (wasm-sym-undefined) 0 #"sym")
+                  (wasm-func-symbol (wasm-sym-exported) 0 #"_start"))
+                (empty))))
+          #"Symbol kind mismatch for global: sym")))
     (test-symbol-and-limit-errors)))
+
+(define (expect-i64-consts [actual : (List LiftedInt)] [expected : (List LiftedInt)])
+  : (Maybe FailedAssertion)
+  (case actual
+    [(empty)
+     (case expected
+       [(empty) (nothing)]
+       [(cons _ _) (just (failure #"Fewer i64.const values than expected"))])]
+    [(cons (lifted-int a) as)
+     (case expected
+       [(empty) (just (failure #"More i64.const values than expected"))]
+       [(cons (lifted-int e) es)
+        (case (expect-equal/int a e)
+          [(just err) (just err)]
+          [(nothing) (expect-i64-consts as es)])])]))
+
+(define (test-empty-objects-link) : (Maybe FailedAssertion)
+  (case (link-wasm-objects (empty))
+    [(left err) (just (failure err))]
+    [(right wasm-bytes)
+     (case (parse-wasm-sections wasm-bytes)
+       [(left err) (just (failure err))]
+       [(right secs)
+        ((and-check
+           (varargs list
+             (lambda ()
+               (expect-section-matches-encoded secs 5 #"Memory"
+                 (encode-memory-section (varargs list (memory (limits-min 1))))))
+             (lambda ()
+               (expect-section-matches-encoded secs 7 #"Export"
+                 (encode-export-section (varargs list (export #"memory" (memory-export 0))))))
+             (lambda () (expect-section-absent secs 1 #"Expected Type section to be omitted"))
+             (lambda () (expect-section-absent secs 2 #"Expected Import section to be omitted"))
+             (lambda () (expect-section-absent secs 3 #"Expected Function section to be omitted"))
+             (lambda () (expect-section-absent secs 4 #"Expected Table section to be omitted"))
+             (lambda () (expect-section-absent secs 6 #"Expected Global section to be omitted"))
+             (lambda () (expect-section-absent secs 9 #"Expected Element section to be omitted"))
+             (lambda () (expect-section-absent secs 10 #"Expected Code section to be omitted"))
+             (lambda () (expect-section-absent secs 11 #"Expected Data section to be omitted"))
+             (lambda () (expect-section-absent secs 0 #"Expected target_features section to be omitted")))))])]))
 
 (define (test-memory-limits-no-max) : (Maybe FailedAssertion)
   (match-define t0 (function-type (empty) (empty)))
@@ -1255,9 +1472,8 @@
      (case (parse-wasm-sections wasm-bytes)
        [(left err) (just (failure err))]
        [(right secs)
-        (case (find-wasm-section secs 5)
-          [(nothing) (just (failure #"Missing Memory section"))]
-          [(just mem-sec) (expect-equal/bytes mem-sec #"\x01\x00\x03")])])]))
+        (expect-section-matches-encoded secs 5 #"Memory"
+          (encode-memory-section (varargs list (memory (limits-min 3)))))])]))
 
 (define (test-memory-limits-tighten-max) : (Maybe FailedAssertion)
   (match-define t0 (function-type (empty) (empty)))
@@ -1317,13 +1533,13 @@
           (case (find-wasm-section secs 5)
             [(just p) p]
             [(nothing) #""]))
-        (case (find-wasm-section secs 11)
-          [(nothing) (just (failure #"Missing Data section"))]
-          [(just data-sec)
+        (case (require-wasm-section secs 11 #"Data")
+          [(left err) (just err)]
+          [(right data-sec)
            ((and-check
               (varargs list
                 ;; 3 active segments (not coalesced across >16B alignment gaps)
-                (lambda () (expect-equal/int (u8->s64 (bytes-ref data-sec 0)) 3))
+                (lambda () (expect-section-count secs 11 #"Data" 3))
                 ;; First segment (p2align=20) placed at 2^20 = 1048576 -> 17 64KiB pages total
                 (expect-signed-leb128-at data-sec 3 1048576)
                 (lambda () (expect-equal/bytes mem-sec #"\x01\x00\x11"))
@@ -1365,22 +1581,24 @@
      (case (parse-wasm-sections wasm-bytes)
        [(left err) (just (failure err))]
        [(right secs)
-        (match-define data-sec
-          (case (find-wasm-section secs 11)
-            [(just p) p]
-            [(nothing) #""]))
-        (match-define code-sec
-          (case (find-wasm-section secs 10)
-            [(just p) p]
-            [(nothing) #""]))
-        ((and-check
-           (varargs list
-             (lambda () (expect-equal/boolean (< (bytes-length data-sec) 30) #t))
-             (lambda () (expect-equal/boolean (bytes-contains? data-sec #"INIT") #t))
-             ;; init_sym at 1024, big_sym at align8(1028) = 1032, __heap_base at 2056
-             (expect-signed-leb128-at code-sec 4 1024)
-             (expect-signed-leb128-at code-sec 16 1032)
-             (expect-signed-leb128-at code-sec 28 2056))))])]))
+        (case (require-wasm-section secs 11 #"Data")
+          [(left err) (just err)]
+          [(right data-sec)
+           (case (require-wasm-section secs 10 #"Code")
+             [(left err) (just err)]
+             [(right code-sec)
+              ((and-check
+                 (varargs list
+                   (lambda () (expect-equal/boolean (< (bytes-length data-sec) 30) #t))
+                   (lambda () (expect-equal/boolean (bytes-contains? data-sec #"INIT") #t))
+                   ;; init_sym at 1024, big_sym at align8(1028) = 1032, __heap_base at 2056
+                   (lambda ()
+                     (case (extract-first-func-i64-consts code-sec)
+                       [(left err) (just (failure err))]
+                       [(right consts)
+                        (expect-i64-consts
+                          consts
+                          (varargs list (lifted-int 1024) (lifted-int 1032) (lifted-int 2056)))])))))])])])]))
 
 (define (test-bss-only-omits-data-section) : (Maybe FailedAssertion)
   (match-define t0 (function-type (empty) (empty)))
@@ -1410,25 +1628,26 @@
      (case (parse-wasm-sections wasm-bytes)
        [(left err) (just (failure err))]
        [(right secs)
-        (match-define code-sec
-          (case (find-wasm-section secs 10)
-            [(just p) p]
-            [(nothing) #""]))
-        (match-define mem-sec
-          (case (find-wasm-section secs 5)
-            [(just p) p]
-            [(nothing) #""]))
-        ((and-check
-           (varargs list
-             (lambda ()
-               (case (find-wasm-section secs 11)
-                 [(nothing) (nothing)]
-                 [(just _) (just (failure #"Expected Data section to be omitted for BSS-only module"))]))
-             (lambda () (expect-equal/boolean (< (bytes-length wasm-bytes) 512) #t))
-             ;; 1024 + 70000 = 71024 -> 2 64KiB pages
-             (lambda () (expect-equal/bytes mem-sec #"\x01\x00\x02"))
-             (expect-signed-leb128-at code-sec 4 1024)
-             (expect-signed-leb128-at code-sec 16 71024))))])]))
+        (case (require-wasm-section secs 10 #"Code")
+          [(left err) (just err)]
+          [(right code-sec)
+           ((and-check
+              (varargs list
+                (lambda ()
+                  (expect-section-absent secs 11
+                    #"Expected Data section to be omitted for BSS-only module"))
+                (lambda () (expect-equal/boolean (< (bytes-length wasm-bytes) 512) #t))
+                ;; 1024 + 70000 = 71024 -> 2 64KiB pages
+                (lambda ()
+                  (expect-section-matches-encoded secs 5 #"Memory"
+                    (encode-memory-section (varargs list (memory (limits-min 2))))))
+                (lambda ()
+                  (case (extract-first-func-i64-consts code-sec)
+                    [(left err) (just (failure err))]
+                    [(right consts)
+                     (expect-i64-consts
+                       consts
+                       (varargs list (lifted-int 1024) (lifted-int 71024)))])))))])])]))
 
 (define (test-empty-table-section-omitted) : (Maybe FailedAssertion)
   (match-define t0 (function-type (empty) (empty)))
@@ -1450,13 +1669,9 @@
         ((and-check
            (varargs list
              (lambda ()
-               (case (find-wasm-section secs 4)
-                 [(nothing) (nothing)]
-                 [(just _) (just (failure #"Expected Table section to be omitted when unused"))]))
+               (expect-section-absent secs 4 #"Expected Table section to be omitted when unused"))
              (lambda ()
-               (case (find-wasm-section secs 9)
-                 [(nothing) (nothing)]
-                 [(just _) (just (failure #"Expected Element section to be omitted when unused"))])))))])]))
+               (expect-section-absent secs 9 #"Expected Element section to be omitted when unused")))))])]))
 
 (define (test-table-import-retains-empty-table-section) : (Maybe FailedAssertion)
   (match-define t0 (function-type (empty) (empty)))
@@ -1664,5 +1879,7 @@
         (test-case #"zero-initialized segment with relocation is not dropped as BSS"
           test-zero-segment-with-reloc-not-dropped-as-bss)
         (test-case #"error diagnostics include object and symbol context"
-          test-error-diagnostic-context))
+          test-error-diagnostic-context)
+        (test-case #"empty objects list links minimal valid wasm module"
+          test-empty-objects-link))
       (test-linker-errors))))
