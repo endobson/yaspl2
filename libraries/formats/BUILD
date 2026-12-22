@@ -345,6 +345,7 @@ yaspl_bootstrap_library(
     deps = [
         ":web-assembly",
         ":web-assembly-object",
+        "//libraries:io",
         "//libraries/data:bytes",
         "//libraries/data:either",
         "//libraries/data:index-tree",

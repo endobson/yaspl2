@@ -1,0 +1,90 @@
+#:module (prim-language-compiler-cli)
+#:import {
+  (bytes)
+  (either)
+  (formats web-assembly-object-writer)
+  (io)
+  (list)
+  (machine-code-writer)
+  (maybe)
+  (prim)
+  (prim-language-compiler)
+  (prim-language-runtime)
+  (system-abi)
+  (yaspl x86-64-assembly)
+}
+(export
+  (#:values run-prim-compiler-main))
+(types
+  (define-type Args
+    (args
+      [input-file-name : Bytes]
+      [output-file-name : Bytes]
+      [abi : SystemAbi])))
+
+(define (parse-args [input : (List Bytes)]) : (Either Bytes Args)
+  (case input
+    [(empty)
+     (left #"No executable specified???")]
+    [(cons _ (empty))
+     (left #"No abi provided.")]
+    [(cons _ (cons _ (empty)))
+     (left #"No file name provided.")]
+    [(cons _ (cons _ (cons _ (empty))))
+     (left #"No output file name provided.")]
+    [(cons _ (cons _ (cons _ (cons _ (cons _ _)))))
+     (left #"Too many arguments.")]
+    [(cons _ (cons abi (cons file-name (cons out-file-name (empty)))))
+     (case (parse-system-abi/either abi)
+       [(left err) (left err)]
+       [(right abi)
+        (right (args file-name out-file-name abi))])]))
+
+(define (compile-x86-64
+          [file-name : Bytes]
+          [out-file-name : Bytes]
+          [abi : SystemAbi]
+          [syscall-abi : SyscallAbi]
+          [start-fragments : (List TextFragment)]) : (Maybe Bytes)
+  (case (compile-prim-program (sourced-bytes-from-file file-name) syscall-abi)
+    [(left v) (just v)]
+    [(right text-fragments)
+     (begin
+       (write-library-object-file
+         (assembly-fragments (append start-fragments text-fragments) (empty) (empty))
+         abi
+         out-file-name)
+       (nothing))]))
+
+(define (run [binary? : Boolean] [args : Bytes]) : (Maybe Bytes)
+  (case (parse-args (args->list args))
+    [(left v) (just v)]
+    [(right (args file-name out-file-name abi))
+     (case abi
+       [(osx-abi)
+        (compile-x86-64
+          file-name out-file-name abi (osx-syscall-abi)
+          (if binary? (osx-start-function-fragments) (empty)))]
+       [(linux-abi)
+        (compile-x86-64
+          file-name out-file-name abi (linux-syscall-abi)
+          (if binary? (linux-start-function-fragments) (empty)))]
+       [(yasplos-abi)
+        (just #"yasplos-abi is not supported")]
+       [(wasm-abi)
+        (let ([sbytes (sourced-bytes-from-file file-name)])
+          (case (if binary?
+                    (compile-prim-binary->wasm-object sbytes)
+                    (compile-prim-library->wasm-object sbytes))
+            [(left v) (just v)]
+            [(right wasm-obj)
+             (write-wasm-object-file wasm-obj out-file-name)]))])]))
+
+(define (run-prim-compiler-main [binary? : Boolean] [args : Bytes] [stderr : OutputPort]) : Int
+  (case (run binary? args)
+    [(just v)
+     (begin
+       (write-line v stderr)
+       1)]
+    [(nothing)
+     0]))

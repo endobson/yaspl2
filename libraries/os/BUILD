@@ -223,7 +223,6 @@ yaspl_binary(
         ":msabi",
         "//libraries:io",
         "//libraries:machine-code-writer",
-        "//libraries:module-signature-serialization",
         "//libraries:system-abi",
         "//libraries/data:bytes",
         "//libraries/data:either",

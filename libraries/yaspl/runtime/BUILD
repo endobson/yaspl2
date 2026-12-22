@@ -82,7 +82,6 @@ yaspl_binary(
         "//libraries/data:either",
         "//libraries/data:list",
         "//libraries/data:maybe",
-        "//libraries/formats:web-assembly-object",
         "//libraries/formats:web-assembly-object-writer",
         "//libraries/yaspl:intermediate-to-wasm",
         "//libraries/yaspl:wasm-runtime",
