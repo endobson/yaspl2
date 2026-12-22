@@ -12,6 +12,8 @@
     ascii-newline
     ascii-slash
     build-types-for-max-arity
+    closure-indirect-call-from-top-insts
+    closure-indirect-call-insts
     encode-object-function
     first-yaspl-type-idx
     scratch-argc-addr
@@ -47,8 +49,13 @@
     wasi-right-fd-read
     wasi-right-fd-write
     wasm-abi-system-abi-int
+    wasm-env-memory-and-table-imports
+    wasm-env-memory-import
     wasm-env-module-name
+    wasm-env-table-import
+    wasm-indirect-table-import-name
     wasm-max-memory-bytes
+    wasm-memory-import-name
     wasm-page-round-mask
     wasm-page-size-shift
     wasm-runtime-alloc-symbol-name
@@ -63,6 +70,7 @@
     wasm-wasi-module-name
     yaspl-bytes-data-offset
     yaspl-bytes-len-offset
+    yaspl-closure-function-type
     yaspl-closure-table-idx-offset
     yaspl-descriptor-i64-count-offset
     yaspl-descriptor-name-offset
@@ -72,11 +80,13 @@
 (types)
 
 ;; Shared WebAssembly WASI ABI constants, scratch memory layout, type indices, and runtime
-;; symbol names shared across `intermediate-to-wasm`, `wasm-main-stub`, and `wasm-runtime`.
+;; symbol names shared across Wasm backends, `wasm-main-stub`, and `wasm-runtime`.
 
 ;; Module and symbol names
 (define (wasm-env-module-name) : Bytes #"env")
 (define (wasm-wasi-module-name) : Bytes #"wasi_snapshot_preview1")
+(define (wasm-memory-import-name) : Bytes #"__linear_memory")
+(define (wasm-indirect-table-import-name) : Bytes #"__indirect_function_table")
 (define (wasm-runtime-start-symbol-name) : Bytes #"_start")
 (define (wasm-runtime-alloc-symbol-name) : Bytes #"__yaspl_alloc")
 (define (wasm-runtime-bytes-eq-symbol-name) : Bytes #"__yaspl_bytes_eq")
@@ -86,6 +96,18 @@
 (define (wasm-runtime-cwd-preopen-fd-symbol-name) : Bytes #"__yaspl_cwd_preopen_fd")
 (define (wasm-runtime-root-preopen-fd-symbol-name) : Bytes #"__yaspl_root_preopen_fd")
 (define (wasm-runtime-heap-base-symbol-name) : Bytes #"__heap_base")
+
+(define (wasm-env-memory-import) : Import
+  (import (wasm-env-module-name) (wasm-memory-import-name) (memory-import (limits-min 0))))
+
+(define (wasm-env-table-import) : Import
+  (import
+    (wasm-env-module-name)
+    (wasm-indirect-table-import-name)
+    (table-import (funcref-reftype) (limits-min 0))))
+
+(define (wasm-env-memory-and-table-imports) : (List Import)
+  (varargs list (wasm-env-table-import) (wasm-env-memory-import)))
 
 ;; Linear memory scratch region [0..31]:
 ;;   [0..3]   : scratch-argc-addr
@@ -153,6 +175,11 @@
 (define (type-idx-for-yaspl-arity [yaspl-arity : Int]) : Int
   (+ (first-yaspl-type-idx) yaspl-arity))
 
+(define (yaspl-closure-function-type [arity : Int]) : Type
+  (function-type
+    (build-list (+ arity 1) (lambda ([_ : Int]) : ValueType (i64)))
+    (varargs list (i64))))
+
 (define (wasm-runtime-fixed-types) : (List Type)
   (varargs list
     (function-type (varargs list (i32) (i32) (i32) (i32)) (varargs list (i32)))
@@ -168,11 +195,32 @@
 (define (build-types-for-max-arity [max-arity : Int]) : (List Type)
   (append
     (wasm-runtime-fixed-types)
-    (build-list (+ max-arity 1)
-      (lambda ([n : Int]) : Type
-        (function-type
-          (build-list (+ n 1) (lambda ([_ : Int]) : ValueType (i64)))
-          (varargs list (i64)))))))
+    (build-list (+ max-arity 1) yaspl-closure-function-type)))
+
+(define (closure-indirect-call-insts
+          [clos-local : Int]
+          [type-idx : Int]
+          [tail? : Boolean]) : (List Instruction)
+  (varargs list
+    (local-get-inst clos-local)
+    (local-get-inst clos-local)
+    (wrap-i64-i32-inst)
+    (load-i64-inst 3 (yaspl-closure-table-idx-offset))
+    (wrap-i64-i32-inst)
+    (if tail?
+        (reloc-return-call-indirect-inst type-idx 0)
+        (reloc-call-indirect-inst type-idx 0))))
+
+(define (closure-indirect-call-from-top-insts
+          [clos-local : Int]
+          [type-idx : Int]) : (List Instruction)
+  (varargs list
+    (local-tee-inst clos-local)
+    (local-get-inst clos-local)
+    (wrap-i64-i32-inst)
+    (load-i64-inst 3 (yaspl-closure-table-idx-offset))
+    (wrap-i64-i32-inst)
+    (reloc-call-indirect-inst type-idx 0)))
 
 (define (encode-object-function
           [type-idx : Int]
