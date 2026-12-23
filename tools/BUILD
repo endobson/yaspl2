@@ -1,4 +1,4 @@
-load("//libraries:yaspl.bzl", "yaspl_binary", "yaspl_library")
+load("//libraries:yaspl.bzl", "yaspl_binary", "yaspl_library", "yaspl_test")
 
 package(
     default_visibility = ["//visibility:public"],
@@ -299,9 +299,95 @@ yaspl_library(
     ],
 )
 
+yaspl_library(
+    name = "pipeline-dump_lib",
+    srcs = ["pipeline-dump.yaspl"],
+    deps = [
+        "//libraries:assembler",
+        "//libraries:compiler_lib",
+        "//libraries:intermediate-expression",
+        "//libraries:intermediate-expression-printer",
+        "//libraries:intermediate-language",
+        "//libraries:module-name",
+        "//libraries:module-signature",
+        "//libraries:pretty-print",
+        "//libraries:structured-native-code",
+        "//libraries:top-level-name",
+        "//libraries/data:aligned-bytes",
+        "//libraries/data:bytes",
+        "//libraries/data:dict",
+        "//libraries/data:either",
+        "//libraries/data:indexed-set",
+        "//libraries/data:join-list",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:set",
+        "//libraries/data:tuples",
+        "//libraries/formats:json",
+        "//libraries/formats:web-assembly",
+        "//libraries/prim-language:assigned-register-language",
+        "//libraries/prim-language:block-number",
+        "//libraries/prim-language:color-graph",
+        "//libraries/prim-language:lower-x86-64",
+        "//libraries/prim-language:lowered-live-variables",
+        "//libraries/prim-language:lowered-register-language",
+        "//libraries/prim-language:print-assigned-register-language",
+        "//libraries/prim-language:print-lowered-register-language",
+        "//libraries/prim-language:print-register-language",
+        "//libraries/prim-language:register-language",
+        "//libraries/prim-language:register-language-compiler",
+        "//libraries/yaspl:intermediate-to-wasm",
+        "//libraries/yaspl:mangle-names",
+        "//libraries/yaspl:top-level-objects",
+        "//libraries/yaspl:top-level-objects-to-x86-64",
+        "//libraries/yaspl:var",
+        "//libraries/yaspl:x86-64-assembly",
+        "//libraries/yaspl:x86-64-assembly-printer",
+        "//libraries/yaspl/frontend:errors",
+        "//libraries/yaspl/languages:source-language",
+    ],
+)
+
+yaspl_binary(
+    name = "pipeline-dump",
+    srcs = ["pipeline-dump-main.yaspl"],
+    deps = [
+        ":command-line",
+        ":pipeline-dump_lib",
+        "//libraries:io",
+        "//libraries:module-signature",
+        "//libraries/data:either",
+        "//libraries/data:list",
+        "//libraries/yaspl:parser",
+        "//libraries/yaspl/languages:source-language",
+    ],
+)
+
+yaspl_test(
+    name = "pipeline-dump-test",
+    srcs = ["pipeline-dump-test.yaspl"],
+    deps = [
+        ":pipeline-dump_lib",
+        "//libraries:module-signature",
+        "//libraries:sexp-parser",
+        "//libraries:yunit",
+        "//libraries/data:bytes",
+        "//libraries/data:either",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:source-location",
+        "//libraries/yaspl/conversions:source-language-parser",
+        "//libraries/yaspl/languages:source-language",
+    ],
+)
+
 test_suite(
     name = "package_tests",
     testonly = 0,
+    tests = [
+        ":pipeline-dump-test",
+    ],
 )
 
 filegroup(
@@ -318,6 +404,7 @@ filegroup(
         ":intermediate-html-printer",
         ":ir-printer",
         ":module-index-validator",
+        ":pipeline-dump",
         ":rewrite-imports",
     ],
 )
