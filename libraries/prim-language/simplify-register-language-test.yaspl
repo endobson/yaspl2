@@ -1,0 +1,410 @@
+#:module (simplify-register-language-test)
+#:import {
+  (block-number)
+  (bytes)
+  (data indexed-set)
+  (dict)
+  (list)
+  (maybe)
+  (prim)
+  (prim-language variant-info)
+  (register-language)
+  (simplify-register-language)
+  (tuples)
+  (yaspl math-operations)
+  (yaspl var)
+  (yunit)
+}
+(export
+  (#:values main))
+
+;; Unit tests for `(simplify-register-language)` covering constant folding,
+;; byte-length folding, scaled-to-fixed pointer offsets, conditional jump fusion,
+;; variant tag branch folding, dead pure instruction removal, self-tail-call
+;; looping, delayed symbol loads, trivial block collapse, and dead block removal.
+(types)
+
+(define (v [name : Bytes] [n : Int]) : Var
+  (var name (var-number n)))
+
+(define (bn [n : Int]) : BlockNumber
+  (if (= n 0)
+      (initial-block-number)
+      (next-block-number (bn (- n 1)))))
+
+(define (empty-static-info) : StaticInfo
+  (static-info (ann (Dict Bytes Bytes) (make-dict bytes-cmp))))
+
+(define (make-blocks [bs : (List BasicBlock)]) : (IndexedSet BasicBlock BlockNumber)
+  (indexed-set-add-all (make-indexed-set basic-block-number block-number-cmp) bs))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (yunit/main stderr
+    (varargs list
+      (test-case #"constant folding for add, sub, and mult"
+        (lambda ()
+          (match-define a (v #"a" 0))
+          (match-define b (v #"b" 1))
+          (match-define c (v #"c" 2))
+          (match-define d (v #"d" 3))
+          (match-define e (v #"e" 4))
+          (match-define fn
+            (function-definition (plain-function-convention 0 (bn 0))
+              (make-blocks (varargs list
+                (basic-block (bn 0) (empty)
+                  (varargs list
+                    (int-literal a 3)
+                    (int-literal b 4)
+                    (bin-op-inst c (numeric-bin-op (add-op)) a b)
+                    (bin-op-inst d (numeric-bin-op (mult-op)) c b)
+                    (bin-op-inst e (numeric-bin-op (sub-op)) d a))
+                  (return e))))
+              (var-number 5) (bn 1)))
+          (match-define (function-definition _ blocks _ _)
+            (simplify-function-definition #"fn" fn (empty-static-info)))
+          (case (indexed-set-ref blocks (bn 0))
+            [(just (basic-block _ _ (cons (int-literal _ 25) (empty)) (return _))) (nothing)]
+            [_ (just (failure #"Expected folded int-literal 25 only"))])))
+      (test-case #"folds known byte constant length load at offset 8"
+        (lambda ()
+          (match-define sym (v #"s" 0))
+          (match-define len (v #"l" 1))
+          (match-define si
+            (static-info (dict-set (ann (Dict Bytes Bytes) (make-dict bytes-cmp)) #"my_bytes" #"hello")))
+          (match-define fn
+            (function-definition (plain-function-convention 0 (bn 0))
+              (make-blocks (varargs list
+                (basic-block (bn 0) (empty)
+                  (varargs list
+                    (symbol-address-inst sym #"my_bytes")
+                    (pointer-ref-inst len (eight-byte-mem-op) sym (fixed-pointer-offset 8)))
+                  (return len))))
+              (var-number 2) (bn 1)))
+          (match-define (function-definition _ blocks _ _)
+            (simplify-function-definition #"fn" fn si))
+          (case (indexed-set-ref blocks (bn 0))
+            [(just (basic-block _ _ (cons (int-literal _ 5) (empty)) (return _))) (nothing)]
+            [_ (just (failure #"Expected folded byte length 5"))])))
+      (test-case #"folds scaled pointer-ref and pointer-set! offsets"
+        (lambda ()
+          (match-define ptr (v #"p" 0))
+          (match-define idx (v #"i" 1))
+          (match-define val (v #"v" 2))
+          (match-define fn
+            (function-definition (plain-function-convention 1 (bn 0))
+              (make-blocks (varargs list
+                (basic-block (bn 0) (varargs list ptr)
+                  (varargs list
+                    (int-literal idx 3)
+                    (pointer-ref-inst val (eight-byte-mem-op) ptr
+                      (scaled-pointer-offset idx (eight-byte-scale) 16))
+                    (pointer-set!-inst (one-byte-mem-op) ptr
+                      (scaled-pointer-offset idx (one-byte-scale) 4) val))
+                  (return val))))
+              (var-number 3) (bn 1)))
+          (match-define (function-definition _ blocks _ _)
+            (simplify-function-definition #"fn" fn (empty-static-info)))
+          (case (indexed-set-ref blocks (bn 0))
+            [(just (basic-block _ _
+                     (cons (pointer-ref-inst rv (eight-byte-mem-op) rp (fixed-pointer-offset 40))
+                       (cons (pointer-set!-inst (one-byte-mem-op) sp (fixed-pointer-offset 7) sv) (empty)))
+                     (return ret-v)))
+             (if (and (var=? rv val)
+                      (and (var=? rp ptr)
+                           (and (var=? sp ptr)
+                                (and (var=? sv val) (var=? ret-v val)))))
+                 (nothing)
+                 (just (failure #"Unexpected operands in folded pointer-ref/set!")))]
+            [_ (just (failure #"Expected fixed pointer offsets 40 and 7"))])))
+      (test-case #"fuses comparison and negated comparison into cond-jump with s32 imm"
+        (lambda ()
+          (match-define x (v #"x" 0))
+          (match-define k (v #"k" 1))
+          (match-define cmp (v #"c" 2))
+          (match-define neg (v #"n" 3))
+          (match-define fn
+            (function-definition (plain-function-convention 1 (bn 0))
+              (make-blocks (varargs list
+                (basic-block (bn 0) (varargs list x)
+                  (varargs list
+                    (int-literal k 10)
+                    (bin-op-inst cmp (comparison-bin-op (less-than-op)) x k)
+                    (unary-op-inst neg (boolean-not) cmp))
+                  (cond-jump (var-condition neg)
+                    (jump-target (bn 1) (empty))
+                    (jump-target (bn 2) (empty))))
+                (basic-block (bn 1) (empty) (empty) (halt))
+                (basic-block (bn 2) (empty) (empty) (halt))))
+              (var-number 4) (bn 3)))
+          (match-define (function-definition _ blocks _ _)
+            (simplify-function-definition #"fn" fn (empty-static-info)))
+          (case (indexed-set-ref blocks (bn 0))
+            [(nothing) (just (failure #"Block 0 missing"))]
+            [(just (basic-block _ _ insts term))
+             (case term
+               [(cond-jump (comparison-condition op (compare-s64 _ rhs)) _ _)
+                (case rhs
+                  [(var-or-s32-s32 rv)
+                   ;; Single-pass remove-dead-instructions drops `neg`, leaving `k` and `cmp`
+                   ;; because `compute-used-vars` runs before `neg` is deleted.
+                   (case op
+                     [(greater-than-or-equal-op)
+                      (if (= (length insts) 2)
+                          (expect-equal/int (s32->s64 rv) 10)
+                          (just (failure #"Expected single-pass DCE to leave 2 insts (k, cmp)")))]
+                     [_ (just (failure #"Unexpected comparison op"))])]
+                  [(var-or-s32-var _) (just (failure #"Expected var-or-s32-s32, got var"))])]
+               [_ (just (failure #"Expected comparison-condition cond-jump"))])])))
+      (test-case #"fuses negated-var-condition and keeps overflowing int as var"
+        (and-check
+          (varargs list
+            (lambda ()
+              (match-define x (v #"x" 0))
+              (match-define k (v #"k" 1))
+              (match-define cmp (v #"c" 2))
+              (match-define fn
+                (function-definition (plain-function-convention 1 (bn 0))
+                  (make-blocks (varargs list
+                    (basic-block (bn 0) (varargs list x)
+                      (varargs list
+                        (int-literal k 7)
+                        (bin-op-inst cmp (comparison-bin-op (equal-op)) x k))
+                      (cond-jump (negated-var-condition cmp)
+                        (jump-target (bn 1) (empty))
+                        (jump-target (bn 2) (empty))))
+                    (basic-block (bn 1) (empty) (empty) (halt))
+                    (basic-block (bn 2) (empty) (empty) (halt))))
+                  (var-number 3) (bn 3)))
+              (match-define (function-definition _ blocks _ _)
+                (simplify-function-definition #"fn" fn (empty-static-info)))
+              (case (indexed-set-ref blocks (bn 0))
+                [(just (basic-block _ _ _ (cond-jump (comparison-condition (not-equal-op)
+                                                       (compare-s64 _ (var-or-s32-s32 rv))) _ _)))
+                 (expect-equal/int (s32->s64 rv) 7)]
+                [_ (just (failure #"Expected negated-var-condition fused to not-equal-op s32 7"))]))
+            (lambda ()
+              (match-define x (v #"x" 0))
+              (match-define big (v #"big" 1))
+              (match-define fn
+                (function-definition (plain-function-convention 1 (bn 0))
+                  (make-blocks (varargs list
+                    (basic-block (bn 0) (varargs list x)
+                      (varargs list (int-literal big #x100000000))
+                      (cond-jump (comparison-condition (equal-op)
+                                   (compare-s64 (compare-mem-arg-val x) (var-or-s32-var big)))
+                        (jump-target (bn 1) (empty))
+                        (jump-target (bn 2) (empty))))
+                    (basic-block (bn 1) (empty) (empty) (halt))
+                    (basic-block (bn 2) (empty) (empty) (halt))))
+                  (var-number 2) (bn 3)))
+              (match-define (function-definition _ blocks _ _)
+                (simplify-function-definition #"fn" fn (empty-static-info)))
+              (case (indexed-set-ref blocks (bn 0))
+                [(just (basic-block _ _ _ (cond-jump (comparison-condition (equal-op)
+                                                       (compare-s64 _ (var-or-s32-var rv))) _ _)))
+                 (expect-equal/boolean (var=? rv big) #t)]
+                [_ (just (failure #"Expected >32-bit int to remain var-or-s32-var"))])))))
+      (test-case #"folds negated-variant-tag-condition on known allocated variant"
+        (and-check
+          (varargs list
+            (lambda ()
+              (match-define tag (v #"t" 0))
+              (match-define obj (v #"o" 1))
+              (match-define fn
+                (function-definition (plain-function-convention 0 (bn 0))
+                  (make-blocks (varargs list
+                    (basic-block (bn 0) (empty)
+                      (varargs list
+                        (variant-allocate-inst obj (variant-info (u8 2) #"desc") tag (empty)))
+                      (cond-jump (negated-variant-tag-condition obj (u8 2))
+                        (jump-target (bn 1) (empty))
+                        (jump-target (bn 2) (empty))))
+                    (basic-block (bn 1) (empty) (empty) (halt))
+                    (basic-block (bn 2) (empty) (empty) (return obj))))
+                  (var-number 2) (bn 3)))
+              (match-define (function-definition _ blocks _ _)
+                (simplify-function-definition #"fn" fn (empty-static-info)))
+              (case (indexed-set-ref blocks (bn 0))
+                [(just (basic-block _ _ _ (jump (jump-target target (empty)))))
+                 (and-check-blocks target (bn 2) (indexed-set-ref blocks (bn 1)))]
+                [_ (just (failure #"Expected matching tag branch folded to block 2"))]))
+            (lambda ()
+              (match-define tag (v #"t" 0))
+              (match-define obj (v #"o" 1))
+              (match-define fn
+                (function-definition (plain-function-convention 0 (bn 0))
+                  (make-blocks (varargs list
+                    (basic-block (bn 0) (empty)
+                      (varargs list
+                        (variant-allocate-inst obj (variant-info (u8 2) #"desc") tag (empty)))
+                      (cond-jump (negated-variant-tag-condition obj (u8 5))
+                        (jump-target (bn 1) (empty))
+                        (jump-target (bn 2) (empty))))
+                    (basic-block (bn 1) (empty) (empty) (halt))
+                    (basic-block (bn 2) (empty) (empty) (return obj))))
+                  (var-number 2) (bn 3)))
+              (match-define (function-definition _ blocks _ _)
+                (simplify-function-definition #"fn" fn (empty-static-info)))
+              (case (indexed-set-ref blocks (bn 0))
+                [(just (basic-block _ _ _ (jump (jump-target target (empty)))))
+                 (and-check-blocks target (bn 1) (indexed-set-ref blocks (bn 2)))]
+                [_ (just (failure #"Expected mismatched tag branch folded to block 1"))])))))
+      (test-case #"removes dead pure instructions while preserving side effects"
+        (lambda ()
+          (match-define ptr (v #"p" 0))
+          (match-define dead (v #"d" 1))
+          (match-define val (v #"v" 2))
+          (match-define fn
+            (function-definition (plain-function-convention 2 (bn 0))
+              (make-blocks (varargs list
+                (basic-block (bn 0) (varargs list ptr val)
+                  (varargs list
+                    (int-literal dead 99)
+                    (pointer-set!-inst (eight-byte-mem-op) ptr (fixed-pointer-offset 0) val))
+                  (halt))))
+              (var-number 3) (bn 1)))
+          (match-define (function-definition _ blocks _ _)
+            (simplify-function-definition #"fn" fn (empty-static-info)))
+          (case (indexed-set-ref blocks (bn 0))
+            [(just (basic-block _ _
+                     (cons (pointer-set!-inst (eight-byte-mem-op) sp (fixed-pointer-offset 0) sv) (empty))
+                     (halt)))
+             (if (and (var=? sp ptr) (var=? sv val))
+                 (nothing)
+                 (just (failure #"Unexpected operands on preserved pointer-set!")))]
+            [_ (just (failure #"Expected dead int-literal removed and pointer-set! kept"))])))
+      (test-case #"rewrites self tail call for plain and zero-fv closure only"
+        (and-check
+          (varargs list
+            (lambda ()
+              (match-define a (v #"a" 0))
+              (match-define k (v #"k" 1))
+              (match-define next (v #"next" 2))
+              (match-define fn
+                (function-definition (plain-function-convention 1 (bn 0))
+                  (make-blocks (varargs list
+                    (basic-block (bn 0) (varargs list a)
+                      (varargs list
+                        (int-literal k 1)
+                        (bin-op-inst next (numeric-bin-op (add-op)) a k))
+                      (tail-call (direct-call #"self_fn") (varargs list next)))))
+                  (var-number 3) (bn 1)))
+              (match-define (function-definition _ blocks _ _)
+                (simplify-function-definition #"self_fn" fn (empty-static-info)))
+              (case (indexed-set-ref blocks (bn 0))
+                [(just (basic-block _ _ _ (jump (jump-target target (cons arg (empty))))))
+                 (if (and (block-number=? target (bn 0)) (var=? arg next))
+                     (nothing)
+                     (just (failure #"Expected plain self tail-call jump to bn 0 with next")))]
+                [_ (just (failure #"Expected plain self tail-call rewritten to jump"))]))
+            (lambda ()
+              (match-define a (v #"a" 0))
+              (match-define k (v #"k" 1))
+              (match-define next (v #"next" 2))
+              (match-define fn
+                (function-definition (closure-convention 1 (bn 0) 0)
+                  (make-blocks (varargs list
+                    (basic-block (bn 0) (varargs list a)
+                      (varargs list
+                        (int-literal k 1)
+                        (bin-op-inst next (numeric-bin-op (add-op)) a k))
+                      (tail-call (direct-call #"self_fn") (varargs list next)))))
+                  (var-number 3) (bn 1)))
+              (match-define (function-definition _ blocks _ _)
+                (simplify-function-definition #"self_fn" fn (empty-static-info)))
+              (case (indexed-set-ref blocks (bn 0))
+                [(just (basic-block _ _ _ (jump (jump-target target (cons arg (empty))))))
+                 (if (and (block-number=? target (bn 0)) (var=? arg next))
+                     (nothing)
+                     (just (failure #"Expected 0-fv closure self tail-call jump to bn 0 with next")))]
+                [_ (just (failure #"Expected 0-fv closure self tail-call rewritten to jump"))]))
+            (lambda ()
+              (match-define a (v #"a" 0))
+              (match-define fv (v #"fv" 1))
+              (match-define fn
+                (function-definition (closure-convention 1 (bn 0) 1)
+                  (make-blocks (varargs list
+                    (basic-block (bn 0) (varargs list a fv) (empty)
+                      (tail-call (direct-call #"self_fn") (varargs list a)))))
+                  (var-number 2) (bn 1)))
+              (match-define (function-definition _ blocks _ _)
+                (simplify-function-definition #"self_fn" fn (empty-static-info)))
+              (case (indexed-set-ref blocks (bn 0))
+                [(just (basic-block _ _ _ (tail-call (direct-call #"self_fn") _))) (nothing)]
+                [_ (just (failure #"Expected closure with free vars to keep tail-call"))]))
+            (lambda ()
+              (match-define a (v #"a" 0))
+              (match-define fn
+                (function-definition (closure-convention 1 (bn 0) 0)
+                  (make-blocks (varargs list
+                    (basic-block (bn 0) (varargs list a) (empty)
+                      (tail-call (direct-call #"other_fn") (varargs list a)))))
+                  (var-number 1) (bn 1)))
+              (match-define (function-definition _ blocks _ _)
+                (simplify-function-definition #"self_fn" fn (empty-static-info)))
+              (case (indexed-set-ref blocks (bn 0))
+                [(just (basic-block _ _ _ (tail-call (direct-call #"other_fn") _))) (nothing)]
+                [_ (just (failure #"Expected non-self tail-call to remain unchanged"))])))))
+      (test-case #"sinks symbol-address-inst to just before its first use"
+        (lambda ()
+          (match-define s (v #"s" 0))
+          (match-define ptr (v #"p" 1))
+          (match-define fn
+            (function-definition (plain-function-convention 1 (bn 0))
+              (make-blocks (varargs list
+                (basic-block (bn 0) (varargs list ptr)
+                  (varargs list
+                    (symbol-address-inst s #"sym")
+                    (pointer-set!-inst (eight-byte-mem-op) ptr (fixed-pointer-offset 0) ptr)
+                    (pointer-set!-inst (eight-byte-mem-op) ptr (fixed-pointer-offset 8) s))
+                  (halt))))
+              (var-number 2) (bn 1)))
+          (match-define (function-definition _ blocks _ _)
+            (simplify-function-definition #"fn" fn (empty-static-info)))
+          (case (indexed-set-ref blocks (bn 0))
+            [(just (basic-block _ _
+                     (cons (pointer-set!-inst (eight-byte-mem-op) p1 (fixed-pointer-offset 0) v1)
+                       (cons (symbol-address-inst sv #"sym")
+                         (cons (pointer-set!-inst (eight-byte-mem-op) p2 (fixed-pointer-offset 8) v2) (empty))))
+                     (halt)))
+             (if (and (var=? p1 ptr)
+                      (and (var=? v1 ptr)
+                           (and (var=? sv s)
+                                (and (var=? p2 ptr) (var=? v2 s)))))
+                 (nothing)
+                 (just (failure #"Unexpected operands after symbol-address-inst sinking")))]
+            [_ (just (failure #"Expected symbol-address-inst sunk past unrelated store"))])))
+      (test-case #"collapses multi-hop trivial forwarding blocks and drops dead blocks"
+        (lambda ()
+          (match-define a (v #"a" 0))
+          (match-define b (v #"b" 1))
+          (match-define c (v #"c" 2))
+          (match-define d (v #"d" 3))
+          (match-define fn
+            (function-definition (plain-function-convention 1 (bn 0))
+              (make-blocks (varargs list
+                (basic-block (bn 0) (varargs list a) (empty) (jump (jump-target (bn 1) (varargs list a))))
+                (basic-block (bn 1) (varargs list b) (empty) (jump (jump-target (bn 2) (varargs list b))))
+                (basic-block (bn 2) (varargs list c) (empty) (jump (jump-target (bn 3) (varargs list c))))
+                (basic-block (bn 3) (varargs list d) (empty) (return d))))
+              (var-number 4) (bn 4)))
+          (match-define (function-definition _ blocks _ _)
+            (simplify-function-definition #"fn" fn (empty-static-info)))
+          (case (tuple2 (indexed-set-ref blocks (bn 0))
+                        (tuple2 (indexed-set-ref blocks (bn 1))
+                                (indexed-set-ref blocks (bn 2))))
+            [(tuple2
+               (just (basic-block _ _ _ (jump (jump-target target (cons arg (empty))))))
+               (tuple2 (nothing) (nothing)))
+             (if (and (block-number=? target (bn 3)) (var=? arg a))
+                 (nothing)
+                 (just (failure #"Expected jump directly to block 3 with arg a")))]
+            [_ (just (failure #"Expected trivial blocks 1 and 2 collapsed and removed"))]))))))
+
+(define (and-check-blocks [actual : BlockNumber] [expected : BlockNumber]
+                          [dead : (Maybe BasicBlock)]) : (Maybe FailedAssertion)
+  (if (block-number=? actual expected)
+      (case dead
+        [(nothing) (nothing)]
+        [(just _) (just (failure #"Expected dead branch block to be removed"))])
+      (just (failure #"Unexpected jump target block"))))
