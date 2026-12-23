@@ -1,4 +1,4 @@
-load("//libraries:yaspl.bzl", "yaspl_binary", "yaspl_library")
+load("//libraries:yaspl.bzl", "yaspl_binary", "yaspl_library", "yaspl_test")
 
 package(
     default_visibility = ["//visibility:public"],
@@ -69,19 +69,15 @@ yaspl_binary(
     deps = [
         ":command-line",
         ":compile-module-args",
+        ":ir-validator",
         "//libraries:compiler_lib",
         "//libraries:io",
         "//libraries:module-name",
         "//libraries/data:bytes",
         "//libraries/data:either",
-        "//libraries/data:indexed-set",
         "//libraries/data:list",
-        "//libraries/data:maybe",
-        "//libraries/data:set",
-        "//libraries/prim-language:block-number",
-        "//libraries/prim-language:register-language",
-        "//libraries/prim-language:simplify-register-language",
-        "//libraries/yaspl:top-level-objects",
+        "//libraries/yaspl:intermediate-to-register",
+        "//libraries/yaspl:top-level-object-optimizer",
         "//libraries/yaspl/frontend:errors",
         "//libraries/yaspl/languages:source-language",
     ],
@@ -296,6 +292,59 @@ yaspl_library(
         "//libraries/data:maybe",
         "//libraries/data:source-location",
         "//libraries/formats:sexp",
+    ],
+)
+
+yaspl_library(
+    name = "ir-validator",
+    srcs = ["ir-validator.yaspl"],
+    deps = [
+        "//libraries:intermediate-expression",
+        "//libraries:intermediate-language",
+        "//libraries:variant-info",
+        "//libraries/data:bytes",
+        "//libraries/data:dict",
+        "//libraries/data:indexed-set",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:numbers",
+        "//libraries/data:set",
+        "//libraries/data:tuples",
+        "//libraries/prim-language:block-number",
+        "//libraries/prim-language:register-language",
+        "//libraries/prim-language:register-language-used-vars",
+        "//libraries/yaspl:mangle-names",
+        "//libraries/yaspl:top-level-objects",
+        "//libraries/yaspl:var",
+    ],
+)
+
+yaspl_test(
+    name = "ir-validator-test",
+    size = "small",
+    srcs = ["ir-validator-test.yaspl"],
+    deps = [
+        ":ir-validator",
+        "//libraries:intermediate-expression",
+        "//libraries:intermediate-language",
+        "//libraries:module-name",
+        "//libraries:top-level-name",
+        "//libraries:types",
+        "//libraries:variant-info",
+        "//libraries:yunit",
+        "//libraries/data:bytes",
+        "//libraries/data:dict",
+        "//libraries/data:indexed-set",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/prim-language:block-number",
+        "//libraries/prim-language:register-language",
+        "//libraries/prim-language:variant-info",
+        "//libraries/yaspl:math-operations",
+        "//libraries/yaspl:top-level-objects",
+        "//libraries/yaspl:var",
     ],
 )
 

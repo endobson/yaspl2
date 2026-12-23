@@ -1,27 +1,307 @@
 #:module (lower-x86-64-test)
 #:import {
+  (block-number)
+  (bytes)
+  (data indexed-set)
+  (dict)
   (list)
   {(lower-x86-64)
+    {#:types
+      Reg
+    }
     {#:values
+      lower-function
       num-valid-temporary-x86-64-registers
       valid-temporary-x86-64-registers
+    }
+    {#:patterns
+      fixed-reg
+      r11
+    }
+  }
+  {(lowered-register-language)
+    {#:types
+      [BasicBlock l:BasicBlock]
+      [FunctionDefinition l:FunctionDefinition]
+      [Instruction l:Instruction]
+    }
+    {#:values
+      block-map-blocks
+    }
+    {#:patterns
+      [basic-block l:basic-block]
+      [boolean-not l:boolean-not]
+      [compare-mem-arg-ptr l:compare-mem-arg-ptr]
+      [compare-mem-arg-val l:compare-mem-arg-val]
+      [compare-s64 l:compare-s64]
+      [compare-s8 l:compare-s8]
+      [comparison-condition l:comparison-condition]
+      [cond-jump l:cond-jump]
+      [direct-call l:direct-call]
+      [fixed-unary-op-inst l:fixed-unary-op-inst]
+      [function-call-inst l:function-call-inst]
+      [function-definition l:function-definition]
+      [load-8byte l:load-8byte]
+      [load-8byte/scaled l:load-8byte/scaled]
+      [mult-immediate l:mult-immediate]
+      [numeric-op-immediate l:numeric-op-immediate]
+      [numeric-op-inst l:numeric-op-inst]
+      [quotient-remainder-inst l:quotient-remainder-inst]
+      [reg-or-s8-s8 l:reg-or-s8-s8]
+      [store-8byte l:store-8byte]
+      [store-8byte/scaled l:store-8byte/scaled]
+      [tail-call l:tail-call]
     }
   }
   (maybe)
   (prim)
+  {(register-language)
+    {#:types
+      BasicBlock
+    }
+    {#:values
+      basic-block
+      basic-block-number
+      bin-op-inst
+      block-call
+      boolean-not
+      closure-convention
+      compare-mem-arg-val
+      compare-s64
+      comparison-condition
+      cond-jump
+      direct-call
+      eight-byte-mem-op
+      eight-byte-scale
+      fixed-pointer-offset
+      function-definition
+      halt
+      int-literal
+      jump-target
+      negated-variant-tag-condition
+      plain-function-convention
+      pointer-ref-inst
+      pointer-set!-inst
+      return
+      scaled-pointer-offset
+      tail-call
+      unary-op-inst
+      var-or-s32-var
+    }
+  }
   (set)
+  (yaspl math-operations)
+  (yaspl var)
   (yunit)
 }
 (export
   (#:values main))
+
+;; Unit tests for `(lower-x86-64)` register count and instruction/terminal lowering.
 (types)
+
+(define (v [name : Bytes] [n : Int]) : Var
+  (var name (var-number n)))
+
+(define (bn [n : Int]) : BlockNumber
+  (if (= n 0)
+      (initial-block-number)
+      (next-block-number (bn (- n 1)))))
+
+(define (make-blocks [bs : (List BasicBlock)]) : (IndexedSet BasicBlock BlockNumber)
+  (indexed-set-add-all (make-indexed-set basic-block-number block-number-cmp) bs))
+
+(define (all-lowered-insts [lf : (l:FunctionDefinition Reg)]) : (List (l:Instruction Reg))
+  (match-define (l:function-definition _ bmap) lf)
+  (append*
+    (map
+      (lambda ([b : (l:BasicBlock Reg)]) : (List (l:Instruction Reg))
+        (match-define (l:basic-block is _) b)
+        is)
+      (dict-values (block-map-blocks bmap)))))
+
+(define (has-inst [lf : (l:FunctionDefinition Reg)] [pred : ((l:Instruction Reg) -> Boolean)]
+                  [msg : Bytes]) : (Maybe FailedAssertion)
+  (if (ormap pred (all-lowered-insts lf))
+      (nothing)
+      (just (failure msg))))
 
 (define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
   (yunit/main stderr
     (varargs list
-      (test-case #"num-temporary-registers: correct value "
+      (test-case #"num-temporary-registers: correct value"
         (lambda ()
           (if (= (set-count (valid-temporary-x86-64-registers))
                  (num-valid-temporary-x86-64-registers))
               (nothing)
-              (just (failure #"Values should match."))))))))
+              (just (failure #"Values should match.")))))
+      (test-case #"lowers int-literal, bin-op add/sub/mult/div, and unary boolean-not"
+        (lambda ()
+          (match-define a (v #"a" 0))
+          (match-define b (v #"b" 1))
+          (match-define c (v #"c" 2))
+          (match-define d (v #"d" 3))
+          (match-define e (v #"e" 4))
+          (match-define f (v #"f" 5))
+          (match-define g (v #"g" 6))
+          (match-define h (v #"h" 7))
+          (match-define lf
+            (lower-function
+              (function-definition (plain-function-convention 2 (bn 0))
+                (make-blocks (varargs list
+                  (basic-block (bn 0) (varargs list a b)
+                    (varargs list
+                      (int-literal c 5)
+                      (bin-op-inst d (numeric-bin-op (add-op)) a c)
+                      (bin-op-inst e (numeric-bin-op (sub-op)) d b)
+                      (bin-op-inst f (numeric-bin-op (mult-op)) e c)
+                      (bin-op-inst g (numeric-bin-op (quotient-op)) f b)
+                      (unary-op-inst h (boolean-not) g))
+                    (return h))))
+                (var-number 8) (bn 1))))
+          ((and-check
+             (varargs list
+               (lambda ()
+                 (has-inst lf
+                   (lambda ([i : (l:Instruction Reg)])
+                     (case i
+                       [(l:numeric-op-immediate _ (add-op) imm) (= (s32->s64 imm) 5)]
+                       [_ #f]))
+                   #"Expected lowered add-op immediate 5"))
+               (lambda ()
+                 (has-inst lf
+                   (lambda ([i : (l:Instruction Reg)])
+                     (case i [(l:numeric-op-inst _ (sub-op) _) #t] [_ #f]))
+                   #"Expected lowered sub-op"))
+               (lambda ()
+                 (has-inst lf
+                   (lambda ([i : (l:Instruction Reg)])
+                     (case i [(l:mult-immediate _ _ _) #t] [(l:numeric-op-inst _ (mult-op) _) #t] [_ #f]))
+                   #"Expected lowered mult-op"))
+               (lambda ()
+                 (has-inst lf
+                   (lambda ([i : (l:Instruction Reg)])
+                     (case i [(l:quotient-remainder-inst _ _ _ _ _) #t] [_ #f]))
+                   #"Expected lowered quotient-remainder-inst"))
+               (lambda ()
+                 (has-inst lf
+                   (lambda ([i : (l:Instruction Reg)])
+                     (case i [(l:fixed-unary-op-inst _ (l:boolean-not)) #t] [_ #f]))
+                   #"Expected lowered fixed-unary-op-inst boolean-not")))))))
+      (test-case #"lowers fixed and scaled pointer-ref and pointer-set!"
+        (lambda ()
+          (match-define ptr (v #"p" 0))
+          (match-define idx (v #"i" 1))
+          (match-define v1 (v #"v1" 2))
+          (match-define v2 (v #"v2" 3))
+          (match-define lf
+            (lower-function
+              (function-definition (plain-function-convention 2 (bn 0))
+                (make-blocks (varargs list
+                  (basic-block (bn 0) (varargs list ptr idx)
+                    (varargs list
+                      (pointer-ref-inst v1 (eight-byte-mem-op) ptr (fixed-pointer-offset 8))
+                      (pointer-ref-inst v2 (eight-byte-mem-op) ptr
+                        (scaled-pointer-offset idx (eight-byte-scale) 16))
+                      (pointer-set!-inst (eight-byte-mem-op) ptr (fixed-pointer-offset 0) v1)
+                      (pointer-set!-inst (eight-byte-mem-op) ptr
+                        (scaled-pointer-offset idx (eight-byte-scale) 24) v2))
+                    (return v2))))
+                (var-number 4) (bn 1))))
+          ((and-check
+             (varargs list
+               (lambda ()
+                 (has-inst lf
+                   (lambda ([i : (l:Instruction Reg)]) (case i [(l:load-8byte _ _ 8) #t] [_ #f]))
+                   #"Expected load-8byte offset 8"))
+               (lambda ()
+                 (has-inst lf
+                   (lambda ([i : (l:Instruction Reg)])
+                     (case i [(l:load-8byte/scaled _ _ _ _ 16) #t] [_ #f]))
+                   #"Expected load-8byte/scaled offset 16"))
+               (lambda ()
+                 (has-inst lf
+                   (lambda ([i : (l:Instruction Reg)]) (case i [(l:store-8byte _ 0 _) #t] [_ #f]))
+                   #"Expected store-8byte offset 0"))
+               (lambda ()
+                 (has-inst lf
+                   (lambda ([i : (l:Instruction Reg)])
+                     (case i [(l:store-8byte/scaled _ _ _ 24 _) #t] [_ #f]))
+                   #"Expected store-8byte/scaled offset 24")))))))
+      (test-case #"lowers comparison and negated-variant-tag cond-jump"
+        (lambda ()
+          (match-define a (v #"a" 0))
+          (match-define b (v #"b" 1))
+          (match-define lf
+            (lower-function
+              (function-definition (plain-function-convention 2 (bn 0))
+                (make-blocks (varargs list
+                  (basic-block (bn 0) (varargs list a b) (empty)
+                    (cond-jump (comparison-condition (equal-op)
+                                 (compare-s64 (compare-mem-arg-val a) (var-or-s32-var b)))
+                      (jump-target (bn 1) (empty))
+                      (jump-target (bn 2) (empty))))
+                  (basic-block (bn 1) (empty) (empty)
+                    (cond-jump (negated-variant-tag-condition a (u8 3))
+                      (jump-target (bn 2) (empty))
+                      (jump-target (bn 3) (empty))))
+                  (basic-block (bn 2) (empty) (empty) (halt))
+                  (basic-block (bn 3) (empty) (empty) (halt))))
+                (var-number 2) (bn 4))))
+          (match-define (l:function-definition _ bmap) lf)
+          ((and-check
+             (varargs list
+               (lambda ()
+                 (case (dict-ref (block-map-blocks bmap) (bn 0))
+                   [(just (l:basic-block _
+                            (l:cond-jump
+                              (l:comparison-condition (equal-op)
+                                (l:compare-s64 (l:compare-mem-arg-val _) _))
+                              _ _)))
+                    (nothing)]
+                   [_ (just (failure #"Expected compare-s64 equal-op cond-jump in block 0"))]))
+               (lambda ()
+                 (case (dict-ref (block-map-blocks bmap) (bn 1))
+                   [(just (l:basic-block _
+                            (l:cond-jump
+                              (l:comparison-condition (not-equal-op)
+                                (l:compare-s8 (l:compare-mem-arg-ptr _) (l:reg-or-s8-s8 tag)))
+                              _ _)))
+                    (expect-equal/int (u8->s64 (u8 (s8->s64 tag))) 3)]
+                   [_ (just (failure #"Expected compare-s8 not-equal-op tag 3 cond-jump in block 1"))])))))))
+      (test-case #"lowers block-call, tail-call, and closure free-var loads"
+        (lambda ()
+          (match-define a (v #"a" 0))
+          (match-define fv (v #"fv" 1))
+          (match-define res (v #"res" 2))
+          (match-define lf
+            (lower-function
+              (function-definition (closure-convention 1 (bn 0) 1)
+                (make-blocks (varargs list
+                  (basic-block (bn 0) (varargs list a fv) (empty)
+                    (block-call (direct-call #"helper") (varargs list a fv) (bn 1)))
+                  (basic-block (bn 1) (varargs list res) (empty)
+                    (tail-call (direct-call #"done") (varargs list res)))))
+                (var-number 3) (bn 2))))
+          (match-define (l:function-definition _ bmap) lf)
+          ((and-check
+             (varargs list
+               (lambda ()
+                 (has-inst lf
+                   (lambda ([i : (l:Instruction Reg)])
+                     (case i [(l:load-8byte _ (fixed-reg (r11)) 16) #t] [_ #f]))
+                   #"Expected free var load from r11 at closure offset 16"))
+               (lambda ()
+                 (has-inst lf
+                   (lambda ([i : (l:Instruction Reg)])
+                     (case i [(l:function-call-inst _ (l:direct-call f) _ _) (bytes=? f #"helper")] [_ #f]))
+                   #"Expected lowered function-call-inst targeting helper"))
+               (lambda ()
+                 (if (ormap
+                       (lambda ([blk : (l:BasicBlock Reg)]) : Boolean
+                         (case blk
+                           [(l:basic-block _ (l:tail-call (l:direct-call f) _)) (bytes=? f #"done")]
+                           [_ #f]))
+                       (dict-values (block-map-blocks bmap)))
+                     (nothing)
+                     (just (failure #"Expected lowered tail-call targeting done"))))))))))))

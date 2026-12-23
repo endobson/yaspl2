@@ -1,0 +1,713 @@
+#:module (tools ir-validator)
+#:import {
+  (block-number)
+  (bytes)
+  (data indexed-set)
+  (data lifted-primitives)
+  (dict)
+  (intermediate-expression)
+  {(intermediate-language)
+    {#:types
+      [FunctionDefinition i:FunctionDefinition]
+      [Module i:Module]
+    }
+    {#:values
+      module-definitions
+    }
+    {#:patterns
+      [function-definition i:function-definition]
+    }
+  }
+  (list)
+  (maybe)
+  (numbers)
+  (prim)
+  {(register-language)
+    {#:types
+      BasicBlock
+      FunctionDefinition
+      Instruction
+      JumpTarget
+    }
+    {#:values
+      calling-convention-entry-block
+      output-var
+      terminal-next-blocks
+    }
+    {#:patterns
+      basic-block
+      block-call
+      closure-convention
+      cond-jump
+      function-definition
+      halt
+      jump
+      jump-target
+      plain-function-convention
+      return
+      tail-call
+      variant-allocate-inst
+    }
+  }
+  (register-language-used-vars)
+  (set)
+  (tuples)
+  (variant-info)
+  (yaspl mangle-names)
+  (yaspl top-level-objects)
+  (yaspl var)
+}
+(export
+  (#:types IrValidationError)
+  (#:values empty-variant-case-error
+            ir-validation-error->bytes
+            validate-intermediate-module
+            validate-register-function
+            validate-top-level-objects)
+  (#:patterns block-call-arg-count-error
+              duplicate-il-binding-error
+              duplicate-ssa-def-error
+              empty-variant-case-error
+              entry-arg-count-error
+              invalid-variant-case-tag-error
+              invalid-variant-field-indices-error
+              jump-target-arg-count-error
+              missing-entry-block-error
+              missing-target-block-error
+              unbound-join-var-error
+              unbound-local-var-error
+              undefined-var-use-error
+              unreachable-blocks-error
+              variant-case-arity-error
+              variant-field-index-error
+              variant-make-arity-error))
+
+;; Structural, scoping, SSA, and dominator-based defined-before-use validators
+;; for YASPL Intermediate Language and Register Language IR.
+(types
+  ;; Validation diagnostic produced by `validate-intermediate-module` or
+  ;; `validate-register-function`.
+  (define-type IrValidationError
+    (unbound-local-var-error [fn-name : Bytes] [v : Var])
+    (unbound-join-var-error [fn-name : Bytes] [v : Var])
+    (duplicate-il-binding-error [fn-name : Bytes] [v : Var])
+    (variant-make-arity-error [fn-name : Bytes] [expected : Int] [actual : Int])
+    (variant-case-arity-error [fn-name : Bytes] [expected : Int] [actual : Int])
+    (variant-field-index-error [fn-name : Bytes] [index : Int] [num-fields : Int])
+    (empty-variant-case-error [fn-name : Bytes])
+    (invalid-variant-field-indices-error [fn-name : Bytes])
+    (invalid-variant-case-tag-error [fn-name : Bytes] [tag : U8])
+    (missing-entry-block-error [fn-name : Bytes] [entry : BlockNumber])
+    (entry-arg-count-error [fn-name : Bytes] [expected : Int] [actual : Int])
+    (missing-target-block-error [fn-name : Bytes] [from : BlockNumber] [target : BlockNumber])
+    (unreachable-blocks-error [fn-name : Bytes] [blocks : (Set BlockNumber)])
+    (jump-target-arg-count-error
+      [fn-name : Bytes] [from : BlockNumber] [target : BlockNumber]
+      [expected : Int] [actual : Int])
+    (block-call-arg-count-error
+      [fn-name : Bytes] [from : BlockNumber] [target : BlockNumber] [actual : Int])
+    (duplicate-ssa-def-error [fn-name : Bytes] [v : Var])
+    (undefined-var-use-error [fn-name : Bytes] [block : BlockNumber] [v : Var])))
+
+;; Format an `IrValidationError` as a single human-readable diagnostic line.
+(define (ir-validation-error->bytes [err : IrValidationError]) : Bytes
+  (case err
+    [(unbound-local-var-error fn-name v)
+     (bytes-append (varargs list #"Unbound local var " (var->bytes v) #" in " fn-name))]
+    [(unbound-join-var-error fn-name v)
+     (bytes-append (varargs list #"Unbound join var " (var->bytes v) #" in " fn-name))]
+    [(duplicate-il-binding-error fn-name v)
+     (bytes-append (varargs list #"Duplicate IL binding " (var->bytes v) #" in " fn-name))]
+    [(variant-make-arity-error fn-name expected actual)
+     (bytes-append
+       (varargs list #"Variant construction arity mismatch in " fn-name
+                     #": expected " (integer->decimal-bytes expected)
+                     #", got " (integer->decimal-bytes actual)))]
+    [(variant-case-arity-error fn-name expected actual)
+     (bytes-append
+       (varargs list #"Variant case clause arity mismatch in " fn-name
+                     #": expected " (integer->decimal-bytes expected)
+                     #", got " (integer->decimal-bytes actual)))]
+    [(variant-field-index-error fn-name index num-fields)
+     (bytes-append
+       (varargs list #"Variant field index out of bounds in " fn-name
+                     #": index " (integer->decimal-bytes index)
+                     #" with " (integer->decimal-bytes num-fields) #" fields"))]
+    [(empty-variant-case-error fn-name)
+     (bytes-append (varargs list #"Empty variant case without default in " fn-name))]
+    [(invalid-variant-field-indices-error fn-name)
+     (bytes-append (varargs list #"Invalid variant field index permutation in " fn-name))]
+    [(invalid-variant-case-tag-error fn-name tag)
+     (bytes-append
+       (varargs list #"Invalid or duplicate variant case tag "
+                     (integer->decimal-bytes (u8->s64 tag)) #" in " fn-name))]
+    [(missing-entry-block-error fn-name entry)
+     (bytes-append
+       (varargs list #"Missing entry block " (block-number->bytes entry) #" in " fn-name))]
+    [(entry-arg-count-error fn-name expected actual)
+     (bytes-append
+       (varargs list #"Entry block arg count mismatch in " fn-name
+                     #": expected " (integer->decimal-bytes expected)
+                     #", got " (integer->decimal-bytes actual)))]
+    [(missing-target-block-error fn-name from target)
+     (bytes-append
+       (varargs list #"Missing target block " (block-number->bytes target)
+                     #" referenced from block " (block-number->bytes from)
+                     #" in " fn-name))]
+    [(unreachable-blocks-error fn-name blocks)
+     (bytes-append
+       (varargs list #"Unreachable blocks ("
+                     (bytes-append
+                       (interleave (map block-number->bytes (reverse (set->list blocks))) #", "))
+                     #") in " fn-name))]
+    [(jump-target-arg-count-error fn-name from target expected actual)
+     (bytes-append
+       (varargs list #"Jump target arg count mismatch from block " (block-number->bytes from)
+                     #" to " (block-number->bytes target) #" in " fn-name
+                     #": expected " (integer->decimal-bytes expected)
+                     #", got " (integer->decimal-bytes actual)))]
+    [(block-call-arg-count-error fn-name from target actual)
+     (bytes-append
+       (varargs list #"Block call continuation " (block-number->bytes target)
+                     #" from block " (block-number->bytes from) #" in " fn-name
+                     #" must have 1 arg, got " (integer->decimal-bytes actual)))]
+    [(duplicate-ssa-def-error fn-name v)
+     (bytes-append (varargs list #"Duplicate SSA definition of " (var->bytes v) #" in " fn-name))]
+    [(undefined-var-use-error fn-name block v)
+     (bytes-append
+       (varargs list #"Use of undefined/undominated var " (var->bytes v)
+                     #" in block " (block-number->bytes block) #" of " fn-name))]))
+
+;; --- Intermediate Language validation ---
+
+;; Validate all function definitions in an intermediate `Module`.
+(define (validate-intermediate-module [imod : i:Module]) : (List IrValidationError)
+  (reverse
+    (foldl
+      (lambda ([f : i:FunctionDefinition] [acc : (List IrValidationError)])
+        : (List IrValidationError)
+        (validate-il-function f acc))
+      (module-definitions imod)
+      (ann (List IrValidationError) (empty)))))
+
+(define (add-il-binding
+          [fn-name : Bytes]
+          [v : Var]
+          [state : (Tuple2 (Set Var) (List IrValidationError))])
+  : (Tuple2 (Set Var) (List IrValidationError))
+  (match-define (tuple2 bound errs) state)
+  (if (set-member? bound v)
+      (tuple2 bound (cons (duplicate-il-binding-error fn-name v) errs))
+      (tuple2 (set-add bound v) errs)))
+
+(define (add-il-bindings
+          [fn-name : Bytes]
+          [vs : (List Var)]
+          [bound : (Set Var)]
+          [acc : (List IrValidationError)])
+  : (Tuple2 (Set Var) (List IrValidationError))
+  (foldl
+    (lambda ([v : Var] [st : (Tuple2 (Set Var) (List IrValidationError))])
+      : (Tuple2 (Set Var) (List IrValidationError))
+      (add-il-binding fn-name v st))
+    vs
+    (tuple2 bound acc)))
+
+(define (valid-field-indices? [indices : (List LiftedInt)]) : Boolean
+  (match-define n (length indices))
+  (match-define (tuple2 _ ok)
+    (foldl
+      (lambda ([li : LiftedInt] [st : (Tuple2 (Set LiftedInt) LiftedBoolean)])
+        : (Tuple2 (Set LiftedInt) LiftedBoolean)
+        (match-define (tuple2 seen valid) st)
+        (match-define (lifted-int idx) li)
+        (if (and (>= idx 0) (and (< idx n) (not (set-member? seen li))))
+            (tuple2 (set-add seen li) valid)
+            (tuple2 seen (lifted-false))))
+      indices
+      (tuple2 (ann (Set LiftedInt) (make-set lifted-int-cmp)) (lifted-true))))
+  (case ok
+    [(lifted-true) #t]
+    [(lifted-false) #f]))
+
+(define (validate-il-function
+          [f : i:FunctionDefinition]
+          [acc : (List IrValidationError)]) : (List IrValidationError)
+  (match-define (i:function-definition tln _type args free-vars _next-var body) f)
+  (match-define fn-name (mangle-top-level-name tln))
+  (match-define (tuple2 locals0 acc1)
+    (add-il-bindings fn-name args (ann (Set Var) (make-set var-cmp)) acc))
+  (match-define (tuple2 locals acc2) (add-il-bindings fn-name free-vars locals0 acc1))
+  (validate-il-expr fn-name body locals (ann (Set Var) (make-set var-cmp)) acc2))
+
+(define (validate-il-exprs
+          [fn-name : Bytes]
+          [es : (List Expression)]
+          [locals : (Set Var)]
+          [joins : (Set Var)]
+          [acc : (List IrValidationError)]) : (List IrValidationError)
+  (case es
+    [(empty) acc]
+    [(cons e rest)
+     (validate-il-exprs fn-name rest locals joins
+                        (validate-il-expr fn-name e locals joins acc))]))
+
+(define (validate-il-variant-clauses
+          [fn-name : Bytes]
+          [clauses : (List VariantCaseClause)]
+          [seen-tags : (Set LiftedU8)]
+          [locals : (Set Var)]
+          [joins : (Set Var)]
+          [acc : (List IrValidationError)]) : (List IrValidationError)
+  (case clauses
+    [(empty) acc]
+    [(cons (variant-case-clause (variant-destruction-info tag all-tags indices) fields body) rest)
+     (match-define acc1
+       (if (= (length fields) (length indices))
+           acc
+           (cons (variant-case-arity-error fn-name (length indices) (length fields)) acc)))
+     (match-define acc2
+       (if (valid-field-indices? indices)
+           acc1
+           (cons (invalid-variant-field-indices-error fn-name) acc1)))
+     (match-define tag-l (lifted-u8 tag))
+     (match-define allowed (set-add-all (ann (Set LiftedU8) (make-set lifted-u8-cmp)) all-tags))
+     (match-define acc3
+       (if (and (set-member? allowed tag-l) (not (set-member? seen-tags tag-l)))
+           acc2
+           (cons (invalid-variant-case-tag-error fn-name tag) acc2)))
+     (match-define (tuple2 locals1 acc4) (add-il-bindings fn-name fields locals acc3))
+     (match-define acc5 (validate-il-expr fn-name body locals1 joins acc4))
+     (validate-il-variant-clauses fn-name rest (set-add seen-tags tag-l) locals joins acc5)]))
+
+(define (validate-il-expr
+          [fn-name : Bytes]
+          [e : Expression]
+          [locals : (Set Var)]
+          [joins : (Set Var)]
+          [acc : (List IrValidationError)]) : (List IrValidationError)
+  (case e
+    [(int-literal _) acc]
+    [(boolean-literal _) acc]
+    [(global-var-expr _) acc]
+    [(halt-expr) acc]
+    [(local-var-expr v)
+     (if (set-member? locals v)
+         acc
+         (cons (unbound-local-var-error fn-name v) acc))]
+    [(join-expr v)
+     (if (set-member? joins v)
+         acc
+         (cons (unbound-join-var-error fn-name v) acc))]
+    [(if-expr c t f)
+     (validate-il-expr fn-name f locals joins
+       (validate-il-expr fn-name t locals joins
+         (validate-il-expr fn-name c locals joins acc)))]
+    [(begin-expr es last-e)
+     (validate-il-expr fn-name last-e locals joins
+       (validate-il-exprs fn-name es locals joins acc))]
+    [(create-closure-expr _ args)
+     (validate-il-exprs fn-name args locals joins acc)]
+    [(call-closure-expr _ op args)
+     (validate-il-exprs fn-name args locals joins
+       (validate-il-expr fn-name op locals joins acc))]
+    [(call-function-expr _ _ args)
+     (validate-il-exprs fn-name args locals joins acc)]
+    [(let-expr name expr body)
+     (match-define acc1 (validate-il-expr fn-name expr locals joins acc))
+     (match-define (tuple2 locals1 acc2) (add-il-binding fn-name name (tuple2 locals acc1)))
+     (validate-il-expr fn-name body locals1 joins acc2)]
+    [(join-point-expr join-var join-body body)
+     ;; `join-var` is only in scope inside `body`, not inside the `join-body` handler.
+     (match-define acc1 (validate-il-expr fn-name join-body locals joins acc))
+     (match-define (tuple2 joins1 acc2) (add-il-binding fn-name join-var (tuple2 joins acc1)))
+     (validate-il-expr fn-name body locals joins1 acc2)]
+    [(variant-case-expr expr clauses def-clause)
+     (match-define acc0
+       (case (tuple2 clauses def-clause)
+         [(tuple2 (empty) (nothing)) (cons (empty-variant-case-error fn-name) acc)]
+         [_ acc]))
+     (match-define acc1
+       (validate-il-variant-clauses
+         fn-name clauses
+         (ann (Set LiftedU8) (make-set lifted-u8-cmp))
+         locals joins
+         (validate-il-expr fn-name expr locals joins acc0)))
+     (case def-clause
+       [(nothing) acc1]
+       [(just (default-case-clause d)) (validate-il-expr fn-name d locals joins acc1)])]
+    [(int-case-expr expr (int-case-clause _ body) (default-case-clause d))
+     (validate-il-expr fn-name d locals joins
+       (validate-il-expr fn-name body locals joins
+         (validate-il-expr fn-name expr locals joins acc)))]
+    [(bytes-case-expr expr (bytes-case-clause _ body) (default-case-clause d))
+     (validate-il-expr fn-name d locals joins
+       (validate-il-expr fn-name body locals joins
+         (validate-il-expr fn-name expr locals joins acc)))]
+    [(bytes-length-expr b)
+     (validate-il-expr fn-name b locals joins acc)]
+    [(bytes-ref-expr b off)
+     (validate-il-expr fn-name off locals joins
+       (validate-il-expr fn-name b locals joins acc))]
+    [(bytes-set!-expr b off val)
+     (validate-il-expr fn-name val locals joins
+       (validate-il-expr fn-name off locals joins
+         (validate-il-expr fn-name b locals joins acc)))]
+    [(prim-numeric-bin-op _ l r)
+     (validate-il-expr fn-name r locals joins
+       (validate-il-expr fn-name l locals joins acc))]
+    [(prim-comparison-bin-op _ l r)
+     (validate-il-expr fn-name r locals joins
+       (validate-il-expr fn-name l locals joins acc))]
+    [(prim-logical-bin-op _ l r)
+     (validate-il-expr fn-name r locals joins
+       (validate-il-expr fn-name l locals joins acc))]
+    [(prim-logical-unary-op _ expr)
+     (validate-il-expr fn-name expr locals joins acc)]
+    [(make-variant-expr (variant-construction-info _ _ indices) fields)
+     (match-define acc1
+       (if (= (length fields) (length indices))
+           acc
+           (cons (variant-make-arity-error fn-name (length indices) (length fields)) acc)))
+     (match-define acc2
+       (if (valid-field-indices? indices)
+           acc1
+           (cons (invalid-variant-field-indices-error fn-name) acc1)))
+     (validate-il-exprs fn-name fields locals joins acc2)]
+    [(variant-field-ref-expr expr index (variant-destruction-info _ _ indices))
+     (match-define num-fields (length indices))
+     (match-define acc1
+       (if (and (>= index 0) (< index num-fields))
+           acc
+           (cons (variant-field-index-error fn-name index num-fields) acc)))
+     (match-define acc2
+       (if (valid-field-indices? indices)
+           acc1
+           (cons (invalid-variant-field-indices-error fn-name) acc1)))
+     (validate-il-expr fn-name expr locals joins acc2)]
+    [(no-op-cast-op _ _ v)
+     (validate-il-expr fn-name v locals joins acc)]))
+
+;; --- Register Language validation ---
+
+;; Validate all `register-function-tlo` entries in a list of `TopLevelObject`s.
+(define (validate-top-level-objects [tlos : (List TopLevelObject)]) : (List IrValidationError)
+  (append*
+    (map
+      (lambda ([tlo : TopLevelObject]) : (List IrValidationError)
+        (case tlo
+          [(register-function-tlo name fn) (validate-register-function name fn)]
+          [_ (ann (List IrValidationError) (empty))]))
+      tlos)))
+
+;; Validate control-flow, arity, SSA single-definition, and dominator-based
+;; defined-before-use invariants for a single register-language function.
+(define (validate-register-function [name : Bytes] [fn : FunctionDefinition])
+  : (List IrValidationError)
+  (match-define (function-definition conv blocks _ _) fn)
+  (match-define entry (calling-convention-entry-block conv))
+  (match-define expected-entry-args
+    (case conv
+      [(plain-function-convention num-args _) num-args]
+      [(closure-convention num-args _ num-free-vars) (+ num-args num-free-vars)]))
+  (match-define errs0 (ann (List IrValidationError) (empty)))
+  (match-define entry-blk (indexed-set-ref blocks entry))
+  (match-define errs1
+    (case entry-blk
+      [(nothing) (cons (missing-entry-block-error name entry) errs0)]
+      [(just (basic-block _ entry-args _ _))
+       (if (= (length entry-args) expected-entry-args)
+           errs0
+           (cons (entry-arg-count-error name expected-entry-args (length entry-args)) errs0))]))
+  (match-define errs2 (check-cfg-edges name blocks errs1))
+  (match-define errs3 (check-ssa-single-def name blocks errs2))
+  (match-define errs4
+    (case entry-blk
+      [(nothing) errs3]
+      [(just _)
+       (match-define reachable (safe-reachable-blocks entry blocks))
+       (match-define unreachable (set-difference (indexed-set->keys blocks) reachable))
+       (match-define errs3a
+         (if (set-empty? unreachable)
+             errs3
+             (cons (unreachable-blocks-error name unreachable) errs3)))
+       (check-dominator-uses name entry reachable blocks errs3a)]))
+  (reverse errs4))
+
+(define (safe-reachable-blocks
+          [entry : BlockNumber]
+          [blocks : (IndexedSet BasicBlock BlockNumber)]) : (Set BlockNumber)
+  (safe-reachable-blocks* (varargs list entry) blocks (ann (Set BlockNumber) (make-set block-number-cmp))))
+
+(define (safe-reachable-blocks*
+          [worklist : (List BlockNumber)]
+          [blocks : (IndexedSet BasicBlock BlockNumber)]
+          [visited : (Set BlockNumber)]) : (Set BlockNumber)
+  (case worklist
+    [(empty) visited]
+    [(cons bn rest)
+     (if (set-member? visited bn)
+         (safe-reachable-blocks* rest blocks visited)
+         (case (indexed-set-ref blocks bn)
+           [(nothing) (safe-reachable-blocks* rest blocks visited)]
+           [(just (basic-block _ _ _ term))
+            (safe-reachable-blocks*
+              (append (terminal-next-blocks term) rest)
+              blocks
+              (set-add visited bn))]))]))
+
+(define (check-jump-target
+          [name : Bytes]
+          [from : BlockNumber]
+          [jt : JumpTarget]
+          [blocks : (IndexedSet BasicBlock BlockNumber)]
+          [acc : (List IrValidationError)]) : (List IrValidationError)
+  (match-define (jump-target target args) jt)
+  (case (indexed-set-ref blocks target)
+    [(nothing) (cons (missing-target-block-error name from target) acc)]
+    [(just (basic-block _ target-args _ _))
+     (if (= (length args) (length target-args))
+         acc
+         (cons
+           (jump-target-arg-count-error name from target (length target-args) (length args))
+           acc))]))
+
+(define (check-cfg-edges
+          [name : Bytes]
+          [blocks : (IndexedSet BasicBlock BlockNumber)]
+          [acc : (List IrValidationError)]) : (List IrValidationError)
+  (indexed-set-fold
+    blocks
+    (lambda ([b : BasicBlock] [errs : (List IrValidationError)]) : (List IrValidationError)
+      (match-define (basic-block bn _ _ term) b)
+      (case term
+        [(return _) errs]
+        [(halt) errs]
+        [(tail-call _ _) errs]
+        [(jump jt) (check-jump-target name bn jt blocks errs)]
+        [(cond-jump _ t f)
+         (check-jump-target name bn f blocks
+           (check-jump-target name bn t blocks errs))]
+        [(block-call _ _ cont)
+         (case (indexed-set-ref blocks cont)
+           [(nothing) (cons (missing-target-block-error name bn cont) errs)]
+           [(just (basic-block _ cont-args _ _))
+            (if (= (length cont-args) 1)
+                errs
+                (cons (block-call-arg-count-error name bn cont (length cont-args)) errs))])]))
+    acc))
+
+(define (record-ssa-def
+          [name : Bytes]
+          [v : Var]
+          [state : (Tuple2 (Set Var) (List IrValidationError))])
+  : (Tuple2 (Set Var) (List IrValidationError))
+  (match-define (tuple2 seen errs) state)
+  (if (set-member? seen v)
+      (tuple2 seen (cons (duplicate-ssa-def-error name v) errs))
+      (tuple2 (set-add seen v) errs)))
+
+(define (check-ssa-single-def
+          [name : Bytes]
+          [blocks : (IndexedSet BasicBlock BlockNumber)]
+          [acc : (List IrValidationError)]) : (List IrValidationError)
+  (match-define (tuple2 _ errs)
+    (indexed-set-fold
+      blocks
+      (lambda ([b : BasicBlock] [st : (Tuple2 (Set Var) (List IrValidationError))])
+        : (Tuple2 (Set Var) (List IrValidationError))
+        (match-define (basic-block _ args insts _) b)
+        (match-define st1
+          (foldl
+            (lambda ([v : Var] [s : (Tuple2 (Set Var) (List IrValidationError))])
+              : (Tuple2 (Set Var) (List IrValidationError))
+              (record-ssa-def name v s))
+            args
+            st))
+        (foldl
+          (lambda ([inst : Instruction] [s : (Tuple2 (Set Var) (List IrValidationError))])
+            : (Tuple2 (Set Var) (List IrValidationError))
+            (match-define s1
+              (case (output-var inst)
+                [(nothing) s]
+                [(just v) (record-ssa-def name v s)]))
+            ;; `tag-var` in `variant-allocate-inst` is a write-only scratch temporary
+            ;; lowered in `lower-x86-64`, so check it for SSA uniqueness as well.
+            (case inst
+              [(variant-allocate-inst _ _ tag-var _) (record-ssa-def name tag-var s1)]
+              [_ s1]))
+          insts
+          st1))
+      (tuple2 (ann (Set Var) (make-set var-cmp)) acc)))
+  errs)
+
+;; Build the predecessor map for all blocks reachable from `entry`.
+(define (build-predecessors
+          [reachable : (Set BlockNumber)]
+          [blocks : (IndexedSet BasicBlock BlockNumber)])
+  : (Dict BlockNumber (Set BlockNumber))
+  (match-define init
+    (foldl
+      (lambda ([bn : BlockNumber] [d : (Dict BlockNumber (Set BlockNumber))])
+        : (Dict BlockNumber (Set BlockNumber))
+        (dict-set d bn (ann (Set BlockNumber) (make-set block-number-cmp))))
+      (set->list reachable)
+      (ann (Dict BlockNumber (Set BlockNumber)) (make-dict block-number-cmp))))
+  (foldl
+    (lambda ([bn : BlockNumber] [d : (Dict BlockNumber (Set BlockNumber))])
+      : (Dict BlockNumber (Set BlockNumber))
+      (case (indexed-set-ref blocks bn)
+        [(nothing) d]
+        [(just (basic-block _ _ _ term))
+         (foldl
+           (lambda ([succ : BlockNumber] [pd : (Dict BlockNumber (Set BlockNumber))])
+             : (Dict BlockNumber (Set BlockNumber))
+             (case (dict-ref pd succ)
+               [(nothing) pd]
+               [(just ps) (dict-set pd succ (set-add ps bn))]))
+           (terminal-next-blocks term)
+           d)]))
+    (set->list reachable)
+    init))
+
+;; Compute the dominator set for every reachable block using iterative intersection.
+;; `set->list` returns descending order, so reversing visits forward-numbered chains ascending.
+(define (compute-dominators
+          [entry : BlockNumber]
+          [reachable : (Set BlockNumber)]
+          [preds : (Dict BlockNumber (Set BlockNumber))])
+  : (Dict BlockNumber (Set BlockNumber))
+  (match-define nodes (reverse (set->list reachable)))
+  (match-define init
+    (foldl
+      (lambda ([bn : BlockNumber] [d : (Dict BlockNumber (Set BlockNumber))])
+        : (Dict BlockNumber (Set BlockNumber))
+        (dict-set d bn (if (block-number=? bn entry)
+                           (set-add (ann (Set BlockNumber) (make-set block-number-cmp)) entry)
+                           reachable)))
+      nodes
+      (ann (Dict BlockNumber (Set BlockNumber)) (make-dict block-number-cmp))))
+  (compute-dominators-loop entry nodes preds init))
+
+(define (compute-dominators-loop
+          [entry : BlockNumber]
+          [nodes : (List BlockNumber)]
+          [preds : (Dict BlockNumber (Set BlockNumber))]
+          [doms : (Dict BlockNumber (Set BlockNumber))])
+  : (Dict BlockNumber (Set BlockNumber))
+  (match-define (tuple2 next-doms changed)
+    (foldl
+      (lambda ([bn : BlockNumber]
+               [st : (Tuple2 (Dict BlockNumber (Set BlockNumber)) LiftedBoolean)])
+        : (Tuple2 (Dict BlockNumber (Set BlockNumber)) LiftedBoolean)
+        (if (block-number=? bn entry)
+            st
+            (let ([cur-dom (dict-ref/panic doms bn)])
+              (match-define pset (dict-ref/panic preds bn))
+              (match-define new-dom (intersect-pred-doms bn (set->list pset) doms))
+              (match-define (tuple2 d _ch) st)
+              (if (set=? cur-dom new-dom)
+                  st
+                  (tuple2 (dict-set d bn new-dom) (lifted-true))))))
+      nodes
+      (tuple2 doms (lifted-false))))
+  (case changed
+    [(lifted-true) (compute-dominators-loop entry nodes preds next-doms)]
+    [(lifted-false) next-doms]))
+
+(define (intersect-pred-doms
+          [bn : BlockNumber]
+          [ps : (List BlockNumber)]
+          [doms : (Dict BlockNumber (Set BlockNumber))]) : (Set BlockNumber)
+  (case ps
+    [(empty) (set-add (ann (Set BlockNumber) (make-set block-number-cmp)) bn)]
+    [(cons p rest)
+     (match-define inter
+       (foldl
+         (lambda ([q : BlockNumber] [acc : (Set BlockNumber)]) : (Set BlockNumber)
+           (set-intersect acc (dict-ref/panic doms q)))
+         rest
+         (dict-ref/panic doms p)))
+     (set-add inter bn)]))
+
+(define (block-defined-vars [b : BasicBlock]) : (Set Var)
+  (match-define (basic-block _ args insts _) b)
+  (match-define s0 (set-add-all (ann (Set Var) (make-set var-cmp)) args))
+  (foldl
+    (lambda ([inst : Instruction] [s : (Set Var)]) : (Set Var)
+      (case (output-var inst)
+        [(nothing) s]
+        [(just v) (set-add s v)]))
+    insts
+    s0))
+
+;; `variant-allocate-inst` stores a fresh write-only scratch register in `tag-var`
+;; that `lower-x86-64` writes directly before storing at offset 0. Exclude it here
+;; even though `register-language-used-vars` includes it.
+(define (instruction-read-vars [inst : Instruction]) : (Set Var)
+  (case inst
+    [(variant-allocate-inst _ _ _ fields)
+     (set-add-all (ann (Set Var) (make-set var-cmp)) fields)]
+    [_ (used-vars/instruction inst (ann (Set Var) (make-set var-cmp)))]))
+
+;; Report every variable read in a reachable block that is not defined by a
+;; strictly dominating block, a preceding instruction, or the block's own args.
+(define (check-dominator-uses
+          [name : Bytes]
+          [entry : BlockNumber]
+          [reachable : (Set BlockNumber)]
+          [blocks : (IndexedSet BasicBlock BlockNumber)]
+          [acc : (List IrValidationError)]) : (List IrValidationError)
+  (match-define preds (build-predecessors reachable blocks))
+  (match-define doms (compute-dominators entry reachable preds))
+  (match-define defs-map
+    (foldl
+      (lambda ([bn : BlockNumber] [d : (Dict BlockNumber (Set Var))])
+        : (Dict BlockNumber (Set Var))
+        (case (indexed-set-ref blocks bn)
+          [(nothing) d]
+          [(just b) (dict-set d bn (block-defined-vars b))]))
+      (set->list reachable)
+      (ann (Dict BlockNumber (Set Var)) (make-dict block-number-cmp))))
+  (foldl
+    (lambda ([bn : BlockNumber] [errs : (List IrValidationError)]) : (List IrValidationError)
+      (case (indexed-set-ref blocks bn)
+        [(nothing) errs]
+        [(just (basic-block _ args insts term))
+         (match-define strict-doms (set-remove (dict-ref/panic doms bn) bn))
+         (match-define init-avail
+           (foldl
+             (lambda ([d : BlockNumber] [s : (Set Var)]) : (Set Var)
+               (set-union s (dict-ref/panic defs-map d)))
+             (set->list strict-doms)
+             (set-add-all (ann (Set Var) (make-set var-cmp)) args)))
+         (match-define (tuple2 final-avail errs1)
+           (foldl
+             (lambda ([inst : Instruction] [st : (Tuple2 (Set Var) (List IrValidationError))])
+               : (Tuple2 (Set Var) (List IrValidationError))
+               (match-define (tuple2 avail es) st)
+               (match-define used (instruction-read-vars inst))
+               (match-define es1
+                 (foldl
+                   (lambda ([u : Var] [eacc : (List IrValidationError)]) : (List IrValidationError)
+                     (if (set-member? avail u)
+                         eacc
+                         (cons (undefined-var-use-error name bn u) eacc)))
+                   (set->list used)
+                   es))
+               (match-define avail1
+                 (case (output-var inst)
+                   [(nothing) avail]
+                   [(just v) (set-add avail v)]))
+               (tuple2 avail1 es1))
+             insts
+             (tuple2 init-avail errs)))
+         (foldl
+           (lambda ([u : Var] [eacc : (List IrValidationError)]) : (List IrValidationError)
+             (if (set-member? final-avail u)
+                 eacc
+                 (cons (undefined-var-use-error name bn u) eacc)))
+           (set->list (used-vars/terminal term))
+           errs1)]))
+    (set->list reachable)
+    acc))

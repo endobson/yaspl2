@@ -1,0 +1,212 @@
+#:module (yaspl optimize-intermediate-test)
+#:import {
+  (data lifted-primitives)
+  (dict)
+  (intermediate-expression)
+  (intermediate-language)
+  (list)
+  (maybe)
+  (module-name)
+  (module-signature)
+  (prim)
+  (top-level-name)
+  (types)
+  (variant-info)
+  (yaspl math-operations)
+  (yaspl optimize-intermediate)
+  (yaspl var)
+  (yunit)
+}
+(export
+  (#:values main))
+
+;; Unit tests for `(yaspl optimize-intermediate)` covering closure
+;; devirtualization, let-bound symbol propagation, all four inlineable
+;; function forms, and preservation of unknown closure calls.
+(types)
+
+(define (tln [m : Bytes] [n : Bytes]) : TopLevelName
+  (top-level-name (mod-name (varargs list m)) n))
+
+(define (v [name : Bytes] [n : Int]) : Var
+  (var name (var-number n)))
+
+(define (make-mod
+          [fn : FunctionDefinition]
+          [static-info : (Dict TopLevelName TopLevelSignature)]) : Module
+  (module
+    (mod-name (varargs list #"m"))
+    (empty-imports)
+    (exports (empty) (empty) (empty) (empty))
+    (varargs list fn)
+    (empty)
+    static-info))
+
+(define (make-fn [args : (List Var)] [body : Expression]) : FunctionDefinition
+  (function-definition (tln #"m" #"f") (var-type #"T") args (empty) (var-number 10) body))
+
+(define (single-fn-body [mod : Module]) : (Maybe Expression)
+  (case (module-definitions mod)
+    [(cons (function-definition _ _ _ _ _ body) (empty)) (just body)]
+    [_ (nothing)]))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (yunit/main stderr
+    (varargs list
+      (test-case #"devirtualizes direct global call-closure preserving tail position"
+        (lambda ()
+          (match-define g (tln #"m" #"g"))
+          (match-define g-impl (tln #"m" #"g_impl"))
+          (match-define sigs
+            (dict-set
+              (ann (Dict TopLevelName TopLevelSignature) (make-dict top-level-name-cmp))
+              g (top-level-signature (just g-impl) (nothing))))
+          (match-define body
+            (call-closure-expr #t (global-var-expr g) (varargs list (int-literal 7))))
+          (case (single-fn-body (optimize-intermediate-module (make-mod (make-fn (empty) body) sigs)))
+            [(just (call-function-expr tail? target (cons (int-literal 7) (empty))))
+             ((and-check
+                (varargs list
+                  (lambda () (expect-equal/boolean tail? #t))
+                  (lambda () (expect-equal/boolean (top-level-name=? target g-impl) #t)))))]
+            [_ (just (failure #"Expected tail call-function-expr to g_impl"))])))
+      (test-case #"propagates known global through let chain into call-closure"
+        (lambda ()
+          (match-define g (tln #"m" #"g"))
+          (match-define g-impl (tln #"m" #"g_impl"))
+          (match-define x (v #"x" 0))
+          (match-define y (v #"y" 1))
+          (match-define sigs
+            (dict-set
+              (ann (Dict TopLevelName TopLevelSignature) (make-dict top-level-name-cmp))
+              g (top-level-signature (just g-impl) (nothing))))
+          (match-define body
+            (let-expr x (global-var-expr g)
+              (let-expr y (local-var-expr x)
+                (call-closure-expr #f (local-var-expr y) (empty)))))
+          (case (single-fn-body (optimize-intermediate-module (make-mod (make-fn (empty) body) sigs)))
+            [(just (let-expr _ _ (let-expr _ _ (call-function-expr tail? target (empty)))))
+             ((and-check
+                (varargs list
+                  (lambda () (expect-equal/boolean tail? #f))
+                  (lambda () (expect-equal/boolean (top-level-name=? target g-impl) #t)))))]
+            [_ (just (failure #"Expected devirtualized non-tail call-function-expr"))])))
+      (test-case #"inlines hoas-linear-inlineable-function"
+        (lambda ()
+          (match-define h (tln #"m" #"h"))
+          (match-define inliner
+            (hoas-linear-inlineable-function
+              (lambda ([es : (List Expression)]) : Expression
+                (case es
+                  [(cons a (empty)) (prim-numeric-bin-op (add-op) a (int-literal 1))]
+                  [_ (halt-expr)]))))
+          (match-define sigs
+            (dict-set
+              (ann (Dict TopLevelName TopLevelSignature) (make-dict top-level-name-cmp))
+              h (top-level-signature (nothing) (just inliner))))
+          (match-define body (call-function-expr #f h (varargs list (int-literal 5))))
+          (case (single-fn-body (optimize-intermediate-module (make-mod (make-fn (empty) body) sigs)))
+            [(just (prim-numeric-bin-op (add-op) (int-literal 5) (int-literal 1))) (nothing)]
+            [_ (just (failure #"Expected inlined add-op expression"))])))
+      (test-case #"inlines variant-accessor-inlineable-function"
+        (lambda ()
+          (match-define acc (tln #"m" #"get_x"))
+          (match-define dinfo
+            (variant-destruction-info (u8 0) (varargs list (lifted-u8 (u8 0)))
+                                      (varargs list (lifted-int 0) (lifted-int 1))))
+          (match-define sigs
+            (dict-set
+              (ann (Dict TopLevelName TopLevelSignature) (make-dict top-level-name-cmp))
+              acc (top-level-signature (nothing) (just (variant-accessor-inlineable-function 1 dinfo)))))
+          (match-define x (v #"x" 0))
+          (match-define body (call-function-expr #f acc (varargs list (local-var-expr x))))
+          (case (single-fn-body (optimize-intermediate-module (make-mod (make-fn (varargs list x) body) sigs)))
+            [(just (variant-field-ref-expr (local-var-expr arg-v) 1
+                     (variant-destruction-info tag all-tags indices)))
+             ((and-check
+                (varargs list
+                  (lambda () (expect-equal/boolean (var=? arg-v x) #t))
+                  (lambda () (expect-equal/int (u8->s64 tag) 0))
+                  (lambda () (expect-equal/int (length all-tags) 1))
+                  (lambda () (expect-equal/int (length indices) 2)))))]
+            [_ (just (failure #"Expected variant-field-ref-expr with preserved dinfo and var"))])))
+      (test-case #"inlines zero-arg-constant-inlineable-function"
+        (lambda ()
+          (match-define z (tln #"m" #"z"))
+          (match-define c (tln #"m" #"z_const"))
+          (match-define sigs
+            (dict-set
+              (ann (Dict TopLevelName TopLevelSignature) (make-dict top-level-name-cmp))
+              z (top-level-signature (nothing) (just (zero-arg-constant-inlineable-function c)))))
+          (match-define body (call-function-expr #f z (empty)))
+          (case (single-fn-body (optimize-intermediate-module (make-mod (make-fn (empty) body) sigs)))
+            [(just (global-var-expr target))
+             (expect-equal/boolean (top-level-name=? target c) #t)]
+            [_ (just (failure #"Expected global-var-expr for zero-arg constant"))])))
+      (test-case #"inlines variant-constructor-inlineable-function"
+        (lambda ()
+          (match-define ctor (tln #"m" #"mk"))
+          (match-define desc (tln #"m" #"desc"))
+          (match-define cinfo
+            (variant-construction-info (u8 2) desc
+                                       (varargs list (lifted-int 0))))
+          (match-define sigs
+            (dict-set
+              (ann (Dict TopLevelName TopLevelSignature) (make-dict top-level-name-cmp))
+              ctor (top-level-signature (nothing) (just (variant-constructor-inlineable-function cinfo)))))
+          (match-define body (call-function-expr #f ctor (varargs list (int-literal 9))))
+          (case (single-fn-body (optimize-intermediate-module (make-mod (make-fn (empty) body) sigs)))
+            [(just (make-variant-expr (variant-construction-info tag d indices)
+                     (cons (int-literal 9) (empty))))
+             ((and-check
+                (varargs list
+                  (lambda () (expect-equal/int (u8->s64 tag) 2))
+                  (lambda () (expect-equal/boolean (top-level-name=? d desc) #t))
+                  (lambda () (expect-equal/int (length indices) 1)))))]
+            [_ (just (failure #"Expected make-variant-expr with preserved cinfo"))])))
+      (test-case #"devirtualizes closure call and immediately inlines target"
+        (lambda ()
+          (match-define g (tln #"m" #"g"))
+          (match-define g-impl (tln #"m" #"g_impl"))
+          (match-define c (tln #"m" #"g_const"))
+          (match-define sigs0
+            (dict-set
+              (ann (Dict TopLevelName TopLevelSignature) (make-dict top-level-name-cmp))
+              g (top-level-signature (just g-impl) (nothing))))
+          (match-define sigs
+            (dict-set sigs0 g-impl
+              (top-level-signature (nothing) (just (zero-arg-constant-inlineable-function c)))))
+          (match-define body (call-closure-expr #t (global-var-expr g) (empty)))
+          (case (single-fn-body (optimize-intermediate-module (make-mod (make-fn (empty) body) sigs)))
+            [(just (global-var-expr target))
+             (expect-equal/boolean (top-level-name=? target c) #t)]
+            [_ (just (failure #"Expected devirtualized call to inline to global-var-expr"))])))
+      (test-case #"uses imports-static-info for cross-module inlining"
+        (lambda ()
+          (match-define z (tln #"other" #"z"))
+          (match-define c (tln #"other" #"z_const"))
+          (match-define imp-sigs
+            (dict-set
+              (ann (Dict TopLevelName TopLevelSignature) (make-dict top-level-name-cmp))
+              z (top-level-signature (nothing) (just (zero-arg-constant-inlineable-function c)))))
+          (match-define mod
+            (module
+              (mod-name (varargs list #"m"))
+              (imports imp-sigs)
+              (exports (empty) (empty) (empty) (empty))
+              (varargs list (make-fn (empty) (call-function-expr #f z (empty))))
+              (empty)
+              (ann (Dict TopLevelName TopLevelSignature) (make-dict top-level-name-cmp))))
+          (case (single-fn-body (optimize-intermediate-module mod))
+            [(just (global-var-expr target))
+             (expect-equal/boolean (top-level-name=? target c) #t)]
+            [_ (just (failure #"Expected imported zero-arg constant to be inlined"))])))
+      (test-case #"preserves call-closure-expr for unknown closure parameter"
+        (lambda ()
+          (match-define f (v #"f" 0))
+          (match-define sigs (ann (Dict TopLevelName TopLevelSignature) (make-dict top-level-name-cmp)))
+          (match-define body (call-closure-expr #t (local-var-expr f) (empty)))
+          (case (single-fn-body (optimize-intermediate-module (make-mod (make-fn (varargs list f) body) sigs)))
+            [(just (call-closure-expr tail? (local-var-expr _) (empty)))
+             (expect-equal/boolean tail? #t)]
+            [_ (just (failure #"Expected call-closure-expr to be preserved"))]))))))

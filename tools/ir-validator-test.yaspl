@@ -1,0 +1,523 @@
+#:module (tools ir-validator-test)
+#:import {
+  (block-number)
+  (bytes)
+  (data indexed-set)
+  (data lifted-primitives)
+  (dict)
+  {(intermediate-expression)
+    {#:types
+      Expression
+    }
+    {#:values
+      boolean-literal
+      if-expr
+      [int-literal i:int-literal]
+      join-expr
+      join-point-expr
+      let-expr
+      local-var-expr
+      make-variant-expr
+      variant-case-clause
+      variant-case-expr
+      variant-field-ref-expr
+    }
+  }
+  {(intermediate-language)
+    {#:types
+      [FunctionDefinition i:FunctionDefinition]
+      Module
+    }
+    {#:values
+      empty-imports
+      exports
+      [function-definition i:function-definition]
+      module
+    }
+  }
+  (list)
+  (maybe)
+  (module-name)
+  (prim)
+  (prim-language variant-info)
+  (register-language)
+  (tools ir-validator)
+  (top-level-name)
+  (types)
+  (variant-info)
+  (yaspl math-operations)
+  (yaspl top-level-objects)
+  (yaspl var)
+  (yunit)
+}
+(export
+  (#:values main))
+
+;; Positive and negative unit tests covering every `IrValidationError` variant
+;; for both Intermediate Language and Register Language validators.
+(types)
+
+(define (v [name : Bytes] [n : Int]) : Var
+  (var name (var-number n)))
+
+(define (bn [n : Int]) : BlockNumber
+  (if (= n 0)
+      (initial-block-number)
+      (next-block-number (bn (- n 1)))))
+
+(define (make-il-mod [fn : i:FunctionDefinition]) : Module
+  (module
+    (mod-name (varargs list #"test"))
+    (empty-imports)
+    (exports (empty) (empty) (empty) (empty))
+    (varargs list fn)
+    (empty)
+    (make-dict top-level-name-cmp)))
+
+(define (make-il-fn [args : (List Var)] [body : Expression]) : i:FunctionDefinition
+  (i:function-definition
+    (top-level-name (mod-name (varargs list #"test")) #"f")
+    (var-type #"T")
+    args
+    (empty)
+    (var-number 10)
+    body))
+
+(define (make-blocks [bs : (List BasicBlock)]) : (IndexedSet BasicBlock BlockNumber)
+  (indexed-set-add-all (make-indexed-set basic-block-number block-number-cmp) bs))
+
+(define (expect-error [errs : (List IrValidationError)] [pred : (IrValidationError -> Boolean)]
+                      [msg : Bytes]) : (Maybe FailedAssertion)
+  (if (ormap pred errs)
+      (nothing)
+      (just (failure msg))))
+
+(define (expect-no-errors [errs : (List IrValidationError)]) : (Maybe FailedAssertion)
+  (case errs
+    [(empty) (nothing)]
+    [(cons e _) (just (failure (ir-validation-error->bytes e)))]))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (yunit/main stderr
+    (varargs list
+      (test-case #"valid IL module passes"
+        (lambda ()
+          (match-define x (v #"x" 0))
+          (match-define j (v #"j" 1))
+          (match-define body
+            (join-point-expr j (i:int-literal 1)
+              (if-expr (boolean-literal #t) (join-expr j) (local-var-expr x))))
+          (expect-no-errors (validate-intermediate-module (make-il-mod (make-il-fn (varargs list x) body))))))
+      (test-case #"IL unbound local var"
+        (lambda ()
+          (expect-error
+            (validate-intermediate-module (make-il-mod (make-il-fn (empty) (local-var-expr (v #"x" 0)))))
+            (lambda ([e : IrValidationError]) (case e [(unbound-local-var-error _ _) #t] [_ #f]))
+            #"Expected unbound-local-var-error")))
+      (test-case #"IL unbound join var inside join handler"
+        (lambda ()
+          (match-define j (v #"j" 0))
+          (match-define body (join-point-expr j (join-expr j) (i:int-literal 0)))
+          (expect-error
+            (validate-intermediate-module (make-il-mod (make-il-fn (empty) body)))
+            (lambda ([e : IrValidationError]) (case e [(unbound-join-var-error _ _) #t] [_ #f]))
+            #"Expected unbound-join-var-error")))
+      (test-case #"IL make-variant arity mismatch"
+        (lambda ()
+          (match-define info
+            (variant-construction-info (u8 0)
+              (top-level-name (mod-name (varargs list #"t")) #"d")
+              (varargs list (lifted-int 0) (lifted-int 1))))
+          (expect-error
+            (validate-intermediate-module
+              (make-il-mod (make-il-fn (empty) (make-variant-expr info (varargs list (i:int-literal 1))))))
+            (lambda ([e : IrValidationError]) (case e [(variant-make-arity-error _ _ _) #t] [_ #f]))
+            #"Expected variant-make-arity-error")))
+      (test-case #"IL variant-case clause arity mismatch"
+        (lambda ()
+          (match-define dinfo
+            (variant-destruction-info (u8 0) (varargs list (lifted-u8 (u8 0)))
+                                      (varargs list (lifted-int 0) (lifted-int 1))))
+          (match-define body
+            (variant-case-expr (i:int-literal 0)
+              (varargs list (variant-case-clause dinfo (varargs list (v #"a" 0)) (local-var-expr (v #"a" 0))))
+              (nothing)))
+          (expect-error
+            (validate-intermediate-module (make-il-mod (make-il-fn (empty) body)))
+            (lambda ([e : IrValidationError]) (case e [(variant-case-arity-error _ _ _) #t] [_ #f]))
+            #"Expected variant-case-arity-error")))
+      (test-case #"IL variant-field-ref out of bounds"
+        (lambda ()
+          (match-define dinfo
+            (variant-destruction-info (u8 0) (varargs list (lifted-u8 (u8 0)))
+                                      (varargs list (lifted-int 0))))
+          (expect-error
+            (validate-intermediate-module
+              (make-il-mod (make-il-fn (empty) (variant-field-ref-expr (i:int-literal 0) 1 dinfo))))
+            (lambda ([e : IrValidationError]) (case e [(variant-field-index-error _ _ _) #t] [_ #f]))
+            #"Expected variant-field-index-error")))
+      (test-case #"valid register function passes"
+        (lambda ()
+          (match-define a (v #"a" 0))
+          (match-define c (v #"c" 1))
+          (match-define r (v #"r" 2))
+          (match-define fn
+            (function-definition
+              (plain-function-convention 1 (bn 0))
+              (make-blocks
+                (varargs list
+                  (basic-block (bn 0) (varargs list a)
+                    (varargs list (int-literal c 1))
+                    (cond-jump (comparison-condition (equal-op)
+                                 (compare-s64 (compare-mem-arg-val a) (var-or-s32-var c)))
+                      (jump-target (bn 1) (empty))
+                      (jump-target (bn 2) (varargs list a))))
+                  (basic-block (bn 1) (empty)
+                    (varargs list (int-literal r 42))
+                    (return r))
+                  (basic-block (bn 2) (varargs list (v #"x" 3))
+                    (empty)
+                    (return (v #"x" 3)))))
+              (var-number 4) (bn 3)))
+          (expect-no-errors (validate-register-function #"ok" fn))))
+      (test-case #"RegIR missing entry block"
+        (lambda ()
+          (match-define fn
+            (function-definition
+              (plain-function-convention 0 (bn 1))
+              (make-blocks (varargs list (basic-block (bn 0) (empty) (empty) (halt))))
+              (var-number 0) (bn 2)))
+          (expect-error (validate-register-function #"miss_entry" fn)
+            (lambda ([e : IrValidationError]) (case e [(missing-entry-block-error _ _) #t] [_ #f]))
+            #"Expected missing-entry-block-error")))
+      (test-case #"RegIR entry arg count mismatch"
+        (lambda ()
+          (match-define fn
+            (function-definition
+              (closure-convention 1 (bn 0) 2)
+              (make-blocks (varargs list (basic-block (bn 0) (varargs list (v #"a" 0)) (empty) (halt))))
+              (var-number 1) (bn 1)))
+          (expect-error (validate-register-function #"entry_args" fn)
+            (lambda ([e : IrValidationError]) (case e [(entry-arg-count-error _ _ _) #t] [_ #f]))
+            #"Expected entry-arg-count-error")))
+      (test-case #"RegIR missing target block"
+        (lambda ()
+          (match-define fn
+            (function-definition
+              (plain-function-convention 0 (bn 0))
+              (make-blocks (varargs list (basic-block (bn 0) (empty) (empty)
+                                           (jump (jump-target (bn 5) (empty))))))
+              (var-number 0) (bn 1)))
+          (expect-error (validate-register-function #"miss_target" fn)
+            (lambda ([e : IrValidationError]) (case e [(missing-target-block-error _ _ _) #t] [_ #f]))
+            #"Expected missing-target-block-error")))
+      (test-case #"RegIR unreachable block"
+        (lambda ()
+          (match-define fn
+            (function-definition
+              (plain-function-convention 0 (bn 0))
+              (make-blocks
+                (varargs list
+                  (basic-block (bn 0) (empty) (empty) (halt))
+                  (basic-block (bn 1) (empty) (empty) (halt))))
+              (var-number 0) (bn 2)))
+          (expect-error (validate-register-function #"unreach" fn)
+            (lambda ([e : IrValidationError]) (case e [(unreachable-blocks-error _ _) #t] [_ #f]))
+            #"Expected unreachable-blocks-error")))
+      (test-case #"RegIR jump-target arg count mismatch"
+        (lambda ()
+          (match-define fn
+            (function-definition
+              (plain-function-convention 0 (bn 0))
+              (make-blocks
+                (varargs list
+                  (basic-block (bn 0) (empty) (empty) (jump (jump-target (bn 1) (empty))))
+                  (basic-block (bn 1) (varargs list (v #"x" 0)) (empty) (return (v #"x" 0)))))
+              (var-number 1) (bn 2)))
+          (expect-error (validate-register-function #"jt_args" fn)
+            (lambda ([e : IrValidationError]) (case e [(jump-target-arg-count-error _ _ _ _ _) #t] [_ #f]))
+            #"Expected jump-target-arg-count-error")))
+      (test-case #"RegIR block-call continuation arg count != 1"
+        (lambda ()
+          (match-define fn
+            (function-definition
+              (plain-function-convention 0 (bn 0))
+              (make-blocks
+                (varargs list
+                  (basic-block (bn 0) (empty) (empty) (block-call (direct-call #"g") (empty) (bn 1)))
+                  (basic-block (bn 1) (empty) (empty) (halt))))
+              (var-number 0) (bn 2)))
+          (expect-error (validate-register-function #"bc_args" fn)
+            (lambda ([e : IrValidationError]) (case e [(block-call-arg-count-error _ _ _ _) #t] [_ #f]))
+            #"Expected block-call-arg-count-error")))
+      (test-case #"RegIR duplicate SSA def"
+        (lambda ()
+          (match-define x (v #"x" 0))
+          (match-define fn
+            (function-definition
+              (plain-function-convention 0 (bn 0))
+              (make-blocks
+                (varargs list
+                  (basic-block (bn 0) (empty)
+                    (varargs list (int-literal x 1) (int-literal x 2))
+                    (return x))))
+              (var-number 1) (bn 1)))
+          (expect-error (validate-register-function #"dup_ssa" fn)
+            (lambda ([e : IrValidationError]) (case e [(duplicate-ssa-def-error _ _) #t] [_ #f]))
+            #"Expected duplicate-ssa-def-error")))
+      (test-case #"RegIR use not dominated by def"
+        (lambda ()
+          (match-define cond-v (v #"c" 0))
+          (match-define x (v #"x" 1))
+          (match-define fn
+            (function-definition
+              (plain-function-convention 1 (bn 0))
+              (make-blocks
+                (varargs list
+                  (basic-block (bn 0) (varargs list cond-v) (empty)
+                    (cond-jump (var-condition cond-v)
+                      (jump-target (bn 1) (empty))
+                      (jump-target (bn 2) (empty))))
+                  (basic-block (bn 1) (empty)
+                    (varargs list (int-literal x 1))
+                    (jump (jump-target (bn 2) (empty))))
+                  (basic-block (bn 2) (empty) (empty) (return x))))
+              (var-number 2) (bn 3)))
+          (expect-error (validate-register-function #"not_dom" fn)
+            (lambda ([e : IrValidationError]) (case e [(undefined-var-use-error _ _ _) #t] [_ #f]))
+            #"Expected undefined-var-use-error")))
+      (test-case #"RegIR variant-allocate-inst tag-var is write-only scratch"
+        (and-check
+          (varargs list
+            (lambda ()
+              (match-define out (v #"o" 0))
+              (match-define tag (v #"tag" 1))
+              (match-define fn
+                (function-definition (plain-function-convention 0 (bn 0))
+                  (make-blocks (varargs list
+                    (basic-block (bn 0) (empty)
+                      (varargs list (variant-allocate-inst out (variant-info (u8 0) #"d") tag (empty)))
+                      (return out))))
+                  (var-number 2) (bn 1)))
+              (expect-no-errors (validate-register-function #"va_ok" fn)))
+            (lambda ()
+              (match-define a (v #"a" 0))
+              (match-define out (v #"o" 1))
+              (match-define fn
+                (function-definition (plain-function-convention 1 (bn 0))
+                  (make-blocks (varargs list
+                    (basic-block (bn 0) (varargs list a)
+                      (varargs list (variant-allocate-inst out (variant-info (u8 0) #"d") a (empty)))
+                      (return out))))
+                  (var-number 2) (bn 1)))
+              (expect-error (validate-register-function #"va_dup_tag" fn)
+                (lambda ([e : IrValidationError]) (case e [(duplicate-ssa-def-error _ _) #t] [_ #f]))
+                #"Expected duplicate-ssa-def-error for reused tag-var"))
+            (lambda ()
+              (match-define out (v #"o" 0))
+              (match-define tag (v #"tag" 1))
+              (match-define fn
+                (function-definition (plain-function-convention 0 (bn 0))
+                  (make-blocks (varargs list
+                    (basic-block (bn 0) (empty)
+                      (varargs list (variant-allocate-inst out (variant-info (u8 0) #"d") tag (empty)))
+                      (return tag))))
+                  (var-number 2) (bn 1)))
+              (expect-error (validate-register-function #"va_read_tag" fn)
+                (lambda ([e : IrValidationError]) (case e [(undefined-var-use-error _ _ _) #t] [_ #f]))
+                #"Expected undefined-var-use-error when reading scratch tag-var")))))
+      (test-case #"IL new checks: duplicate binding, empty case, field indices, and tags"
+        (and-check
+          (varargs list
+            (lambda ()
+              (match-define x (v #"x" 0))
+              (match-define body (let-expr x (i:int-literal 1) (local-var-expr x)))
+              (expect-error (validate-intermediate-module (make-il-mod (make-il-fn (varargs list x) body)))
+                (lambda ([e : IrValidationError]) (case e [(duplicate-il-binding-error _ _) #t] [_ #f]))
+                #"Expected duplicate-il-binding-error on shadowed let"))
+            (lambda ()
+              (match-define body (variant-case-expr (i:int-literal 0) (empty) (nothing)))
+              (expect-error (validate-intermediate-module (make-il-mod (make-il-fn (empty) body)))
+                (lambda ([e : IrValidationError]) (case e [(empty-variant-case-error _) #t] [_ #f]))
+                #"Expected empty-variant-case-error"))
+            (lambda ()
+              (match-define info
+                (variant-construction-info (u8 0)
+                  (top-level-name (mod-name (varargs list #"t")) #"d")
+                  (varargs list (lifted-int 0) (lifted-int 0))))
+              (expect-error
+                (validate-intermediate-module
+                  (make-il-mod (make-il-fn (empty)
+                    (make-variant-expr info (varargs list (i:int-literal 1) (i:int-literal 2))))))
+                (lambda ([e : IrValidationError])
+                  (case e [(invalid-variant-field-indices-error _) #t] [_ #f]))
+                #"Expected invalid-variant-field-indices-error"))
+            (lambda ()
+              (match-define dinfo
+                (variant-destruction-info (u8 2) (varargs list (lifted-u8 (u8 0)))
+                                          (varargs list (lifted-int 0))))
+              (match-define body
+                (variant-case-expr (i:int-literal 0)
+                  (varargs list (variant-case-clause dinfo (varargs list (v #"a" 0)) (local-var-expr (v #"a" 0))))
+                  (nothing)))
+              (expect-error (validate-intermediate-module (make-il-mod (make-il-fn (empty) body)))
+                (lambda ([e : IrValidationError])
+                  (case e [(invalid-variant-case-tag-error _ _) #t] [_ #f]))
+                #"Expected invalid-variant-case-tag-error for unknown tag"))
+            (lambda ()
+              (match-define dinfo
+                (variant-destruction-info (u8 0) (varargs list (lifted-u8 (u8 0)))
+                                          (varargs list (lifted-int 0))))
+              (expect-error
+                (validate-intermediate-module
+                  (make-il-mod (make-il-fn (empty) (variant-field-ref-expr (i:int-literal 0) (- 0 1) dinfo))))
+                (lambda ([e : IrValidationError]) (case e [(variant-field-index-error _ _ _) #t] [_ #f]))
+                #"Expected variant-field-index-error for negative index"))
+            (lambda ()
+              (match-define fv (v #"fv" 0))
+              (match-define j1 (v #"j1" 1))
+              (match-define j2 (v #"j2" 2))
+              (match-define fn
+                (i:function-definition
+                  (top-level-name (mod-name (varargs list #"test")) #"fvfn")
+                  (var-type #"T") (empty) (varargs list fv) (var-number 3)
+                  (join-point-expr j1 (local-var-expr fv)
+                    (join-point-expr j2 (join-expr j1)
+                      (if-expr (boolean-literal #t) (join-expr j1) (join-expr j2))))))
+              (expect-no-errors (validate-intermediate-module (make-il-mod fn)))))))
+      (test-case #"RegIR loops, diamond, unreachable cycle, and missing entry non-cascading"
+        (and-check
+          (varargs list
+            (lambda ()
+              (match-define c (v #"c" 0))
+              (match-define x (v #"x" 1))
+              (match-define fn
+                (function-definition (plain-function-convention 1 (bn 0))
+                  (make-blocks (varargs list
+                    (basic-block (bn 0) (varargs list c)
+                      (varargs list (int-literal x 10))
+                      (cond-jump (var-condition c)
+                        (jump-target (bn 1) (empty))
+                        (jump-target (bn 2) (empty))))
+                    (basic-block (bn 1) (empty) (empty) (jump (jump-target (bn 3) (empty))))
+                    (basic-block (bn 2) (empty) (empty) (jump (jump-target (bn 3) (empty))))
+                    (basic-block (bn 3) (empty) (empty) (return x))))
+                  (var-number 2) (bn 4)))
+              (expect-no-errors (validate-register-function #"diamond" fn)))
+            (lambda ()
+              (match-define a (v #"a" 0))
+              (match-define fn
+                (function-definition (plain-function-convention 1 (bn 0))
+                  (make-blocks (varargs list
+                    (basic-block (bn 0) (varargs list a) (empty)
+                      (jump (jump-target (bn 0) (varargs list a))))))
+                  (var-number 1) (bn 1)))
+              (expect-no-errors (validate-register-function #"self_loop" fn)))
+            (lambda ()
+              (match-define fn
+                (function-definition (plain-function-convention 0 (bn 0))
+                  (make-blocks (varargs list
+                    (basic-block (bn 0) (empty) (empty) (halt))
+                    (basic-block (bn 1) (empty) (empty) (jump (jump-target (bn 2) (empty))))
+                    (basic-block (bn 2) (empty) (empty) (jump (jump-target (bn 1) (empty))))))
+                  (var-number 0) (bn 3)))
+              (expect-error (validate-register-function #"unreach_cycle" fn)
+                (lambda ([e : IrValidationError]) (case e [(unreachable-blocks-error _ _) #t] [_ #f]))
+                #"Expected unreachable-blocks-error for unreachable cycle"))
+            (lambda ()
+              (match-define fn
+                (function-definition (plain-function-convention 0 (bn 9))
+                  (make-blocks (varargs list (basic-block (bn 0) (empty) (empty) (halt))))
+                  (var-number 0) (bn 10)))
+              (match-define errs (validate-register-function #"no_entry" fn))
+              (expect-equal/int (length errs) 1)))))
+      (test-case #"RegIR cross-block SSA dup, tag-var==out, self-ref, and bad cond-jump/block-call"
+        (and-check
+          (varargs list
+            (lambda ()
+              (match-define x (v #"x" 0))
+              (match-define fn
+                (function-definition (plain-function-convention 0 (bn 0))
+                  (make-blocks (varargs list
+                    (basic-block (bn 0) (empty) (varargs list (int-literal x 1))
+                      (jump (jump-target (bn 1) (empty))))
+                    (basic-block (bn 1) (empty) (varargs list (int-literal x 2))
+                      (return x))))
+                  (var-number 1) (bn 2)))
+              (expect-error (validate-register-function #"xblk_dup" fn)
+                (lambda ([e : IrValidationError]) (case e [(duplicate-ssa-def-error _ _) #t] [_ #f]))
+                #"Expected duplicate-ssa-def-error across blocks"))
+            (lambda ()
+              (match-define out (v #"o" 0))
+              (match-define fn
+                (function-definition (plain-function-convention 0 (bn 0))
+                  (make-blocks (varargs list
+                    (basic-block (bn 0) (empty)
+                      (varargs list (variant-allocate-inst out (variant-info (u8 0) #"d") out (empty)))
+                      (return out))))
+                  (var-number 1) (bn 1)))
+              (expect-error (validate-register-function #"out_eq_tag" fn)
+                (lambda ([e : IrValidationError]) (case e [(duplicate-ssa-def-error _ _) #t] [_ #f]))
+                #"Expected duplicate-ssa-def-error when output == tag-var"))
+            (lambda ()
+              (match-define x (v #"x" 0))
+              (match-define fn
+                (function-definition (plain-function-convention 0 (bn 0))
+                  (make-blocks (varargs list
+                    (basic-block (bn 0) (empty)
+                      (varargs list (bin-op-inst x (numeric-bin-op (add-op)) x x))
+                      (return x))))
+                  (var-number 1) (bn 1)))
+              (expect-error (validate-register-function #"self_ref" fn)
+                (lambda ([e : IrValidationError]) (case e [(undefined-var-use-error _ _ _) #t] [_ #f]))
+                #"Expected undefined-var-use-error on self-referential bin-op"))
+            (lambda ()
+              (match-define c (v #"c" 0))
+              (match-define fn
+                (function-definition (plain-function-convention 1 (bn 0))
+                  (make-blocks (varargs list
+                    (basic-block (bn 0) (varargs list c) (empty)
+                      (cond-jump (var-condition c)
+                        (jump-target (bn 7) (empty))
+                        (jump-target (bn 1) (varargs list c))))
+                    (basic-block (bn 1) (empty) (empty) (halt))))
+                  (var-number 1) (bn 2)))
+              (match-define errs (validate-register-function #"bad_cj" fn))
+              ((and-check
+                 (varargs list
+                   (lambda ()
+                     (expect-error errs
+                       (lambda ([e : IrValidationError])
+                         (case e [(missing-target-block-error _ _ _) #t] [_ #f]))
+                       #"Expected missing-target-block-error on cond-jump"))
+                   (lambda ()
+                     (expect-error errs
+                       (lambda ([e : IrValidationError])
+                         (case e [(jump-target-arg-count-error _ _ _ _ _) #t] [_ #f]))
+                       #"Expected jump-target-arg-count-error on cond-jump"))))))
+            (lambda ()
+              (match-define fn
+                (function-definition (plain-function-convention 0 (bn 0))
+                  (make-blocks (varargs list
+                    (basic-block (bn 0) (empty) (empty)
+                      (block-call (direct-call #"g") (empty) (bn 8)))))
+                  (var-number 0) (bn 1)))
+              (expect-error (validate-register-function #"bad_bc" fn)
+                (lambda ([e : IrValidationError])
+                  (case e [(missing-target-block-error _ _ _) #t] [_ #f]))
+                #"Expected missing-target-block-error on block-call")))))
+      (test-case #"ir-validation-error->bytes and validate-top-level-objects skip non-functions"
+        (and-check
+          (varargs list
+            (lambda ()
+              (expect-equal/boolean
+                (bytes-contains?
+                  (ir-validation-error->bytes (empty-variant-case-error #"my_fn"))
+                  #"my_fn")
+                #t))
+            (lambda ()
+              (expect-no-errors
+                (validate-top-level-objects
+                  (varargs list
+                    (bytes-tlo #"hello" #"world")
+                    (mutable-buffer-tlo #"buf" 8 16)))))))))))
