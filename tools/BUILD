@@ -382,11 +382,30 @@ yaspl_test(
     ],
 )
 
+exports_files([
+    "pipeline-viewer-template.html",
+    "render-pipeline-html.py",
+])
+
+sh_test(
+    name = "pipeline-visualizer-test",
+    size = "small",
+    srcs = ["pipeline-visualizer-test.sh"],
+    data = [
+        ":pipeline-dump",
+        ":pipeline-viewer-template.html",
+        ":render-pipeline-html.py",
+    ],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+    testonly = 0,
+)
+
 test_suite(
     name = "package_tests",
     testonly = 0,
     tests = [
         ":pipeline-dump-test",
+        ":pipeline-visualizer-test",
     ],
 )
 
