@@ -1,83 +1,59 @@
 #:module (tools aspect-ir-validator-main)
 #:import {
-  (block-number)
   (bytes)
   (compiler)
-  (data indexed-set)
   (either)
   (io)
   (list)
-  (maybe)
   (module-name)
   (prim)
-  (register-language)
-  (set)
-  (simplify-register-language)
   (tools command-line)
   (tools compile-module-args)
+  (tools ir-validator)
   (yaspl frontend errors)
+  {(yaspl intermediate-to-register)
+    {#:values
+      [module-to-top-level-objects r:module-to-top-level-objects]
+    }
+  }
   {(yaspl languages source-language)
     {#:values
       module-name*
     }
   }
-  (yaspl top-level-objects)
+  (yaspl top-level-object-optimizer)
 }
 (export
   (#:values main))
+
+;; Bazel aspect driver validating both post-optimization Intermediate Language
+;; and post-optimization Register Language invariants for a single module.
 (types
   (define-type ModuleAnalysis
-    (module-analysis [name : ModName] [tlo-analyses : (IndexedSet TopLevelObjectAnalysis Bytes)]))
-  (define-type TopLevelObjectAnalysis
-    (tlo-analysis [name : Bytes] [errors : (List AnalysisError)]))
-  (define-type AnalysisError
-    (unreachable-blocks-analysis-error [blocks : (Set BlockNumber)])))
+    (module-analysis [name : ModName] [errors : (List IrValidationError)])))
 
 (define (get-output [args : CompileModuleArgs]) : OutputLocation
   (output-to-file (compile-module-args-output-path args)))
 
-(define (run [args : CompileModuleArgs] [stdin : InputPort]) : (Either Bytes ModuleAnalysis)
+(define (run [args : CompileModuleArgs] [_stdin : InputPort]) : (Either Bytes ModuleAnalysis)
   (match-define (compile-module-args _output-path module signatures) args)
-  (case (compile-single-module module signatures)
+  (case (compile-single-module->intermediate module signatures)
     [(left v) (left (module-compilation-error->bytes v))]
-    [(right (compiled-module objects _))
-     (match-define analyses
-       (filter-map
-         (lambda ([tlo : TopLevelObject]) : (Maybe TopLevelObjectAnalysis)
-           (case tlo
-             [(register-function-tlo name (function-definition conv blocks _ _))
-              (match-define reachable
-                (find-reachable-blocks (calling-convention-entry-block conv) blocks))
-              (match-define unreachable
-                (set-difference (indexed-set->keys blocks) reachable))
-              (just
-                (tlo-analysis name
-                  (if (set-empty? unreachable)
-                      (empty)
-                      (varargs list (unreachable-blocks-analysis-error unreachable)))))]
-             [_ (nothing)]))
-         objects))
-     (right
-       (module-analysis
-         (module-name* module)
-         (indexed-set-add-all
-           (make-indexed-set tlo-analysis-name bytes-cmp)
-           analyses)))]))
+    [(right imod)
+     (match-define il-errors (validate-intermediate-module imod))
+     (match-define opt-tlos (optimize-tlos (r:module-to-top-level-objects imod)))
+     (match-define reg-errors (validate-top-level-objects opt-tlos))
+     (right (module-analysis (module-name* module) (append il-errors reg-errors)))]))
 
 (define (write-module-analysis [v : ModuleAnalysis] [output-port : OutputPort]) : Void
-  (match-define (module-analysis mod-name tlos) v)
+  (match-define (module-analysis mod-name errors) v)
   (for-each
-    (lambda ([(tlo-analysis tlo-name errors) : TopLevelObjectAnalysis])
-      (for-each
-        (lambda ([error : AnalysisError])
-          (case error
-            [(unreachable-blocks-analysis-error _)
-             (write-line
-               (bytes-append (varargs list #"Unreachable blocks in " tlo-name #" in module "
-                                      (mod-name->bytes mod-name)))
-               output-port)]))
-        errors))
-    (indexed-set->list tlos)))
+    (lambda ([err : IrValidationError])
+      (write-line
+        (bytes-append
+          (varargs list (ir-validation-error->bytes err) #" in module " (mod-name->bytes mod-name)))
+        output-port))
+    errors))
 
 (define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
   (run-command-line-tool args stdin stdout stderr

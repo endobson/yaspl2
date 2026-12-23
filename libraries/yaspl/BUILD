@@ -243,6 +243,29 @@ yaspl_bootstrap_library(
     ],
 )
 
+yaspl_test(
+    name = "optimize-intermediate-test",
+    size = "small",
+    srcs = ["optimize-intermediate-test.yaspl"],
+    deps = [
+        ":math-operations",
+        ":optimize-intermediate",
+        ":var",
+        "//libraries:intermediate-expression",
+        "//libraries:intermediate-language",
+        "//libraries:module-name",
+        "//libraries:module-signature",
+        "//libraries:top-level-name",
+        "//libraries:types",
+        "//libraries:variant-info",
+        "//libraries:yunit",
+        "//libraries/data:dict",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+    ],
+)
+
 yaspl_bootstrap_library(
     name = "parser",
     srcs = ["parser.yaspl"],
