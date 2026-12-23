@@ -1,0 +1,165 @@
+#:module (tools pipeline-dump-test)
+#:import {
+  (bytes)
+  (data source-location)
+  (either)
+  (list)
+  (maybe)
+  (module-signature)
+  (prim)
+  (sexp-parser)
+  (tools pipeline-dump)
+  (yaspl conversions source-language-parser)
+  (yaspl languages source-language)
+  (yunit)
+}
+(export
+  (#:values main))
+
+;; Unit tests for `(tools pipeline-dump)` verifying schema v1 output fields,
+;; stage coverage, CFG output, and compilation error propagation.
+(types)
+
+(define (parse-test-module [src : Bytes]) : (Either Bytes Module)
+  (case (parse-sexps (sourced-bytes (unnamed-source) src))
+    [(left (sexp-error msg _)) (left msg)]
+    [(right sexps)
+     (case (parse-module sexps)
+       [(left (source-parse-error msg _)) (left msg)]
+       [(right mod) (right mod)])]))
+
+(define (assert-contains [hay : Bytes] [needle : Bytes]) : (Maybe FailedAssertion)
+  (if (bytes-contains? hay needle)
+      (nothing)
+      (just (failure (bytes-append (varargs list #"Expected JSON to contain: " needle))))))
+
+(define (assert-all-contained [hay : Bytes] [needles : (List Bytes)]) : (Maybe FailedAssertion)
+  (case needles
+    [(empty) (nothing)]
+    [(cons n rest)
+     (case (assert-contains hay n)
+       [(just f) (just f)]
+       [(nothing) (assert-all-contained hay rest)])]))
+
+(define (sample-module-src) : Bytes
+  (bytes-append
+    (varargs list
+      #"#:module (sample-mod)\n"
+      #"#:import { (prim) }\n"
+      #"(export (#:values add-one choose))\n"
+      #"(types)\n"
+      #"(define (add-one [x : Int]) : Int (+ x 1))\n"
+      #"(define (choose [flag : Boolean] [a : Int] [b : Int]) : Int\n"
+      #"  (if flag (add-one a) b))\n")))
+
+(define (test-dump-contains-all-stages-and-metrics) : (Maybe FailedAssertion)
+  (match-define src (sample-module-src))
+  (case (parse-test-module src)
+    [(left err) (just (failure err))]
+    [(right mod)
+     (case (dump-module-pipeline-json #"sample.yaspl" src mod (ann (List ModuleSignature) (empty)))
+       [(left err) (just (failure err))]
+       [(right json-out)
+        (assert-all-contained
+          json-out
+          (varargs list
+            #"\"schema_version\":1"
+            #"\"module_name\":\"(sample-mod)\""
+            #"\"source_path\":\"sample.yaspl\""
+            #"\"num_functions\":2"
+            #"\"rodata_bytes\":"
+            #"\"constants\":{\"il_unopt\":"
+            #"\"il_unopt\":"
+            #"\"il_opt\":"
+            #"\"reg_unopt\":"
+            #"\"reg_opt\":"
+            #"\"lowered_orig\":"
+            #"\"lowered_spilled\":"
+            #"\"color_trace\":"
+            #"\"assignments\":"
+            #"\"assigned_opt\":"
+            #"\"x86_64_asm\":"
+            #"\"wasm_wat\":\"(func $"
+            #"\"cfg\":{\"reg_opt\":{\"entry\":"
+            #"\"text_bytes\":"
+            #"\"code_bytes\":"
+            #"ysample_H_mod_add_H_one"
+            #"ysample_H_mod_choose"))])]))
+
+(define (test-dump-propagates-compile-error) : (Maybe FailedAssertion)
+  (match-define bad-src
+    (bytes-append
+      (varargs list
+        #"#:module (bad-mod)\n"
+        #"#:import { (prim) }\n"
+        #"(export)\n"
+        #"(types)\n"
+        #"(define (oops) : Int missing-var)\n")))
+  (case (parse-test-module bad-src)
+    [(left err) (just (failure err))]
+    [(right mod)
+     (case (dump-module-pipeline-json #"bad.yaspl" bad-src mod (ann (List ModuleSignature) (empty)))
+       [(left _) (nothing)]
+       [(right _) (just (failure #"Expected compilation error from invalid module"))])]))
+
+(define (test-dump-empty-module) : (Maybe FailedAssertion)
+  (match-define empty-src
+    (bytes-append
+      (varargs list
+        #"#:module (empty-mod)\n"
+        #"#:import {}\n"
+        #"(export)\n"
+        #"(types)\n")))
+  (case (parse-test-module empty-src)
+    [(left err) (just (failure err))]
+    [(right mod)
+     (case (dump-module-pipeline-json #"empty.yaspl" empty-src mod (ann (List ModuleSignature) (empty)))
+       [(left err) (just (failure err))]
+       [(right json-out)
+        (assert-all-contained
+          json-out
+          (varargs list
+            #"\"module_name\":\"(empty-mod)\""
+            #"\"num_functions\":0"
+            #"\"num_constants\":0"
+            #"\"rodata_bytes\":0"
+            #"\"functions\":[]"))])]))
+
+(define (test-dump-constants-and-closure) : (Maybe FailedAssertion)
+  (match-define src
+    (bytes-append
+      (varargs list
+        #"#:module (const-mod)\n"
+        #"#:import { (prim) }\n"
+        #"(export (#:values greet make-adder))\n"
+        #"(types)\n"
+        #"(define (greet) : Bytes #\"hello pipeline\")\n"
+        #"(define (make-adder [base : Int]) : (Int -> Int)\n"
+        #"  (lambda ([x : Int]) : Int (+ base x)))\n")))
+  (case (parse-test-module src)
+    [(left err) (just (failure err))]
+    [(right mod)
+     (case (dump-module-pipeline-json #"const.yaspl" src mod (ann (List ModuleSignature) (empty)))
+       [(left err) (just (failure err))]
+       [(right json-out)
+        (assert-all-contained
+          json-out
+          (varargs list
+            #"\"module_name\":\"(const-mod)\""
+            #"\"create_closures\":1"
+            #"\"wasm_wat\":\"(func $"
+            #"yconst_H_mod_greet"
+            #"yconst_H_mod_make_H_adder"))])]))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (yunit/main
+    stderr
+    (varargs list
+      (test-case #"pipeline dump includes all stages, metrics, and CFG"
+                 test-dump-contains-all-stages-and-metrics)
+      (test-case #"pipeline dump propagates compile errors"
+                 test-dump-propagates-compile-error)
+      (test-case #"pipeline dump handles empty modules"
+                 test-dump-empty-module)
+      (test-case #"pipeline dump handles constants and closures"
+                 test-dump-constants-and-closure))))

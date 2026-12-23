@@ -48,6 +48,31 @@ yaspl_library(
     ],
 )
 
+yaspl_library(
+    name = "json",
+    srcs = ["json.yaspl"],
+    deps = [
+        "//libraries/data:bytes",
+        "//libraries/data:join-list",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:numbers",
+        "//libraries/data:tuples",
+    ],
+)
+
+yaspl_test(
+    name = "json-test",
+    size = "small",
+    srcs = ["json-test.yaspl"],
+    deps = [
+        ":json",
+        "//libraries:yunit",
+        "//libraries/data:list",
+        "//libraries/data:tuples",
+    ],
+)
+
 yaspl_bootstrap_library(
     name = "mach-o",
     srcs = ["mach-o.yaspl"],
@@ -372,6 +397,20 @@ yaspl_bootstrap_library(
         "//libraries/data:maybe",
         "//libraries/data:numbers",
         "//libraries/data:tuples",
+    ],
+)
+
+yaspl_test(
+    name = "web-assembly-printer-test",
+    size = "small",
+    srcs = ["web-assembly-printer-test.yaspl"],
+    deps = [
+        ":web-assembly",
+        "//libraries:yunit",
+        "//libraries/data:bytes",
+        "//libraries/data:lifted-primitives",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
     ],
 )
 
