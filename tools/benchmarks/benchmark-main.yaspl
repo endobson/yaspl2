@@ -1,0 +1,70 @@
+#:module (tools benchmarks benchmark-main)
+#:import {
+  (bytes)
+  (data lifted-primitives)
+  (either)
+  (io)
+  (list)
+  (maybe)
+  (numbers)
+  (prim)
+  (tools benchmarks workloads)
+  (tools command-line)
+}
+(export
+  (#:values main))
+
+;; CLI runner for portable YASPL2 benchmark workloads:
+;;   benchmark-main <dict-ops|list-sort|pattern-cmp|bytes-scan|compile-snippet|all> [iters]
+(types
+  (define-type BenchArgs
+    (bench-args [workload : Bytes] [iters : Int])))
+
+(define (parse-iters [s : Bytes]) : (Either Bytes LiftedInt)
+  (case (decimal-bytes->integer s)
+    [(just (lifted-int n))
+     (if (> n 0)
+         (right (lifted-int n))
+         (left #"Iterations must be positive"))]
+    [(nothing) (left (bytes-append (varargs list #"Invalid integer: " s)))]))
+
+(define (parse-args [args : (List Bytes)]) : (Either Bytes BenchArgs)
+  (case args
+    [(cons _ (cons name (empty))) (right (bench-args name 5))]
+    [(cons _ (cons name (cons raw-iters (empty))))
+     (case (parse-iters raw-iters)
+       [(left err) (left err)]
+       [(right (lifted-int n)) (right (bench-args name n))])]
+    [_ (left #"Usage: benchmark-main <workload|all> [iters]")]))
+
+(define (get-output [_args : BenchArgs]) : OutputLocation
+  (output-to-stdout))
+
+(define (run-list [names : (List Bytes)] [iters : Int] [acc : (List Bytes)])
+  : (Either Bytes (List Bytes))
+  (case names
+    [(empty) (right (reverse acc))]
+    [(cons name rest)
+     (case (run-workload name iters)
+       [(left err) (left err)]
+       [(right (lifted-int checksum))
+        (match-define line
+          (bytes-append (varargs list name #" " (integer->decimal-bytes checksum) #"\n")))
+        (run-list rest iters (cons line acc))])]))
+
+(define (run [args : BenchArgs] [_stdin : InputPort]) : (Either Bytes Bytes)
+  (match-define (bench-args name iters) args)
+  (match-define targets
+    (if (bytes=? name #"all")
+        (varargs list #"dict-ops" #"list-sort" #"pattern-cmp" #"bytes-scan" #"compile-snippet")
+        (varargs list name)))
+  (case (run-list targets iters (ann (List Bytes) (empty)))
+    [(left err) (left err)]
+    [(right lines) (right (bytes-append lines))]))
+
+(define (write-output [payload : Bytes] [port : OutputPort]) : Void
+  (write-all-bytes payload port))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (run-command-line-tool args stdin stdout stderr
+    (command-line-tool parse-args run get-output write-output)))

@@ -1,4 +1,5 @@
 load("//libraries:yaspl.bzl", "yaspl_binary", "yaspl_library", "yaspl_test")
+load(":yaspl-pipeline-metrics.bzl", "yaspl_pipeline_metrics_bundle")
 
 package(
     default_visibility = ["//visibility:public"],
@@ -379,6 +380,17 @@ yaspl_test(
         "//libraries/data:source-location",
         "//libraries/yaspl/conversions:source-language-parser",
         "//libraries/yaspl/languages:source-language",
+    ],
+)
+
+exports_files([
+    "aggregate-pipeline-metrics.py",
+])
+
+yaspl_pipeline_metrics_bundle(
+    name = "compiler_pipeline_metrics",
+    deps = [
+        "//libraries:compiler",
     ],
 )
 
