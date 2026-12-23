@@ -27,6 +27,7 @@ ALL_PACKAGES = [
     "//libraries/yaspl/runtime",
     "//rules",
     "//tools",
+    "//tools/benchmarks",
     "//tools/doc-server",
     "//tools/gcs-server",
     "//tools/objdump",
@@ -34,6 +35,11 @@ ALL_PACKAGES = [
     "//tools/web-calculator",
     "//web-assembly",
 ]
+
+exports_files([
+    "scripts/compare-metrics.py",
+    "scripts/run-benchmarks.py",
+])
 
 test_suite(
     name = "all_tests",

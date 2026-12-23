@@ -1,0 +1,778 @@
+#:module (tools pipeline-dump)
+#:import {
+  (aligned-bytes)
+  (assembler)
+  {(assigned-register-language)
+    {#:types
+      [BasicBlock ar:BasicBlock]
+      [FunctionDefinition ar:FunctionDefinition]
+    }
+    {#:values
+      [block-map-blocks ar:block-map-blocks]
+    }
+    {#:patterns
+      [basic-block ar:basic-block]
+      [function-definition ar:function-definition]
+    }
+  }
+  (block-number)
+  (bytes)
+  (color-graph)
+  (compiler)
+  (data indexed-set)
+  (data lifted-primitives)
+  (dict)
+  (either)
+  (formats json)
+  {(formats web-assembly)
+    {#:values
+      count-wasm-instructions
+      print-wasm-function
+    }
+  }
+  (intermediate-expression)
+  (intermediate-expression-printer)
+  {(intermediate-language)
+    {#:types
+      [ConstantDefinition i:ConstantDefinition]
+      [FunctionDefinition i:FunctionDefinition]
+    }
+    {#:values
+      module-constants
+      module-definitions
+    }
+    {#:patterns
+      [function-definition i:function-definition]
+    }
+  }
+  (join-list)
+  (list)
+  {(lower-x86-64)
+    {#:types
+      Reg
+      X8664Register
+    }
+    {#:values
+      reg->bytes
+      reg-cmp
+      x86-64-register->bytes
+    }
+  }
+  (lowered-live-variables)
+  {(lowered-register-language)
+    {#:types
+      [BasicBlock l:BasicBlock]
+      [FunctionDefinition l:FunctionDefinition]
+      [Instruction l:Instruction]
+    }
+    {#:values
+      [block-map-blocks l:block-map-blocks]
+    }
+    {#:patterns
+      [basic-block l:basic-block]
+      [function-definition l:function-definition]
+      load-temporary
+      store-temporary
+    }
+  }
+  (maybe)
+  (module-name)
+  (module-signature)
+  (pretty-printer)
+  (prim)
+  {(print-assigned-register-language)
+    {#:values
+      [print-function ar:print-function]
+    }
+  }
+  {(print-lowered-register-language)
+    {#:values
+      [print-function l:print-function]
+    }
+  }
+  {(print-register-language)
+    {#:values
+      [print-basic-block r:print-basic-block]
+      [print-function r:print-function]
+    }
+  }
+  {(register-language)
+    {#:types
+      [BasicBlock r:BasicBlock]
+      [FunctionDefinition r:FunctionDefinition]
+    }
+    {#:values
+      calling-convention-entry-block
+      terminal-next-blocks
+    }
+    {#:patterns
+      [basic-block r:basic-block]
+      [function-definition r:function-definition]
+    }
+  }
+  (register-language-compiler)
+  (set)
+  (structured-native-code)
+  (top-level-name)
+  (tuples)
+  (yaspl frontend errors)
+  (yaspl intermediate-to-wasm)
+  {(yaspl languages source-language)
+    {#:types
+      Module
+    }
+    {#:values
+      module-name*
+    }
+  }
+  (yaspl mangle-names)
+  (yaspl top-level-objects)
+  (yaspl top-level-objects-to-x86-64)
+  (yaspl var)
+  (yaspl x86-64-assembly)
+  (yaspl x86-64-assembly-printer)
+}
+(export
+  (#:values dump-module-pipeline-json))
+
+;; Generates a structured schema v1 `.pipeline.json` snapshot covering every
+;; intermediate, register, lowered, assigned, x86-64 assembly, and WebAssembly
+;; lowering stage for a single YASPL module.
+(types
+  (define-type IlMetrics
+    (il-metrics
+      [expr-nodes : Int]
+      [make-variants : Int]
+      [create-closures : Int]
+      [direct-calls : Int]
+      [closure-calls : Int]
+      [join-points : Int]))
+
+  (define-type X8664Metrics
+    (x86-64-metrics
+      [reg-unopt-blocks : Int]
+      [reg-unopt-insts : Int]
+      [reg-opt-blocks : Int]
+      [reg-opt-insts : Int]
+      [lowered-orig-insts : Int]
+      [lowered-spilled-insts : Int]
+      [spill-loads : Int]
+      [spill-stores : Int]
+      [frame-slots : Int]
+      [assigned-insts : Int]
+      [asm-insts : Int]
+      [asm-movs : Int]
+      [text-bytes : Int]))
+
+  ;; `code-bytes` covers the encoded function body (`[locals-vec][insts...][0x0B]`),
+  ;; excluding the outer LEB128 body-size prefix in the Wasm code section.
+  (define-type WasmMetrics
+    (wasm-metrics
+      [insts : Int]
+      [locals : Int]
+      [code-bytes : Int]))
+
+  (define-type WasmFnEntry
+    (wasm-fn-entry
+      [metrics : WasmMetrics]
+      [wat : Bytes]))
+
+  (define-type X8664FnEntry
+    (x86-64-fn-entry
+      [metrics : X8664Metrics]
+      [reg-unopt : Bytes]
+      [reg-opt : Bytes]
+      [lowered-orig : Bytes]
+      [lowered-spilled : Bytes]
+      [color-trace : Bytes]
+      [assignments : Bytes]
+      [assigned-opt : Bytes]
+      [asm : Bytes]
+      [cfg-json : JsonValue]))
+
+  (define-type FunctionRecord
+    (function-record
+      [name : Bytes]
+      [display-name : Bytes]
+      [il-unopt-m : IlMetrics]
+      [il-opt-m : IlMetrics]
+      [x86-64-m : X8664Metrics]
+      [wasm-m : WasmMetrics]
+      [json : JsonValue])))
+
+;; Compile `src-mod` against `sigs` and emit a compact schema v1 JSON buffer.
+(define (dump-module-pipeline-json
+          [source-path : Bytes]
+          [source-text : Bytes]
+          [src-mod : Module]
+          [sigs : (List ModuleSignature)]) : (Either Bytes Bytes)
+  (case (compile-single-module/stages src-mod sigs)
+    [(left err) (left (module-compilation-error->bytes err))]
+    [(right (compiled-module-stages unopt-imod opt-imod unopt-tlos opt-tlos _sig))
+     (case (compile-module->wasm-trace opt-imod)
+       [(left err) (left (bytes-append (varargs list #"Wasm lowering failed: " err)))]
+       [(right wasm-trace)
+        (case (build-x86-64-fn-dict unopt-tlos opt-tlos)
+          [(left err) (left err)]
+          [(right (tuple2 x86-order x86-dict))
+           (match-define rodata-bytes (compute-rodata-bytes opt-tlos))
+           (match-define unopt-il-dict (index-il-functions (module-definitions unopt-imod)))
+           (match-define opt-il-dict (index-il-functions (module-definitions opt-imod)))
+           (match-define wasm-dict (index-wasm-functions wasm-trace))
+           (match-define ordered-names
+             (collect-ordered-function-names
+               (module-definitions opt-imod)
+               (module-definitions unopt-imod)
+               x86-order))
+           (match-define fn-records
+             (map
+               (lambda ([name : Bytes]) : FunctionRecord
+                 (build-function-record name unopt-il-dict opt-il-dict x86-dict wasm-dict))
+               ordered-names))
+           (match-define mod-il-unopt
+             (foldl
+               (lambda ([r : FunctionRecord] [acc : IlMetrics]) : IlMetrics
+                 (add-il-metrics acc (function-record-il-unopt-m r)))
+               fn-records
+               (zero-il-metrics)))
+           (match-define mod-il-opt
+             (foldl
+               (lambda ([r : FunctionRecord] [acc : IlMetrics]) : IlMetrics
+                 (add-il-metrics acc (function-record-il-opt-m r)))
+               fn-records
+               (zero-il-metrics)))
+           (match-define mod-x86
+             (foldl
+               (lambda ([r : FunctionRecord] [acc : X8664Metrics]) : X8664Metrics
+                 (add-x86-64-metrics acc (function-record-x86-64-m r)))
+               fn-records
+               (zero-x86-64-metrics)))
+           (match-define mod-wasm
+             (foldl
+               (lambda ([r : FunctionRecord] [acc : WasmMetrics]) : WasmMetrics
+                 (add-wasm-metrics acc (function-record-wasm-m r)))
+               fn-records
+               (zero-wasm-metrics)))
+           (match-define doc
+             (json-object
+               (varargs list
+                 (tuple2 #"schema_version" (json-int 1))
+                 (tuple2 #"module_name" (json-string (mod-name->bytes (module-name* src-mod))))
+                 (tuple2 #"source_path" (json-string source-path))
+                 (tuple2 #"source" (json-string source-text))
+                 (tuple2 #"module_metrics"
+                   (json-object
+                     (varargs list
+                       (tuple2 #"num_functions" (json-int (length fn-records)))
+                       (tuple2 #"num_constants" (json-int (length (module-constants opt-imod))))
+                       (tuple2 #"il_unopt" (il-metrics->json mod-il-unopt))
+                       (tuple2 #"il_opt" (il-metrics->json mod-il-opt))
+                       (tuple2 #"x86_64" (x86-64-module-metrics->json mod-x86 rodata-bytes))
+                       (tuple2 #"wasm" (wasm-metrics->json mod-wasm)))))
+                 (tuple2 #"constants"
+                   (json-object
+                     (varargs list
+                       (tuple2 #"il_unopt" (json-string (render-constants (module-constants unopt-imod))))
+                       (tuple2 #"il_opt" (json-string (render-constants (module-constants opt-imod)))))))
+                 (tuple2 #"functions"
+                   (json-array (map function-record-json fn-records))))))
+           (right (bytes-append (varargs list (json->bytes doc) #"\n")))])])]))
+
+(define (zero-il-metrics) : IlMetrics
+  (il-metrics 0 0 0 0 0 0))
+
+(define (add-il-metrics [a : IlMetrics] [b : IlMetrics]) : IlMetrics
+  (match-define (il-metrics a1 a2 a3 a4 a5 a6) a)
+  (match-define (il-metrics b1 b2 b3 b4 b5 b6) b)
+  (il-metrics (+ a1 b1) (+ a2 b2) (+ a3 b3) (+ a4 b4) (+ a5 b5) (+ a6 b6)))
+
+(define (zero-x86-64-metrics) : X8664Metrics
+  (x86-64-metrics 0 0 0 0 0 0 0 0 0 0 0 0 0))
+
+(define (add-x86-64-metrics [a : X8664Metrics] [b : X8664Metrics]) : X8664Metrics
+  (match-define (x86-64-metrics a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13) a)
+  (match-define (x86-64-metrics b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13) b)
+  (x86-64-metrics
+    (+ a1 b1) (+ a2 b2) (+ a3 b3) (+ a4 b4) (+ a5 b5) (+ a6 b6)
+    (+ a7 b7) (+ a8 b8) (+ a9 b9) (+ a10 b10) (+ a11 b11) (+ a12 b12) (+ a13 b13)))
+
+(define (zero-wasm-metrics) : WasmMetrics
+  (wasm-metrics 0 0 0))
+
+(define (add-wasm-metrics [a : WasmMetrics] [b : WasmMetrics]) : WasmMetrics
+  (match-define (wasm-metrics a1 a2 a3) a)
+  (match-define (wasm-metrics b1 b2 b3) b)
+  (wasm-metrics (+ a1 b1) (+ a2 b2) (+ a3 b3)))
+
+(define (il-metrics->json [m : IlMetrics]) : JsonValue
+  (match-define (il-metrics nodes variants closures dcalls ccalls joins) m)
+  (json-object
+    (varargs list
+      (tuple2 #"expr_nodes" (json-int nodes))
+      (tuple2 #"make_variants" (json-int variants))
+      (tuple2 #"create_closures" (json-int closures))
+      (tuple2 #"direct_calls" (json-int dcalls))
+      (tuple2 #"closure_calls" (json-int ccalls))
+      (tuple2 #"join_points" (json-int joins)))))
+
+(define (x86-64-metrics-fields [m : X8664Metrics]) : (List (Tuple2 Bytes JsonValue))
+  (match-define (x86-64-metrics rub rui rob roi loi lsi sl ss fs ai asmi asmm tb) m)
+  (varargs list
+    (tuple2 #"reg_unopt_blocks" (json-int rub))
+    (tuple2 #"reg_unopt_insts" (json-int rui))
+    (tuple2 #"reg_opt_blocks" (json-int rob))
+    (tuple2 #"reg_opt_insts" (json-int roi))
+    (tuple2 #"lowered_orig_insts" (json-int loi))
+    (tuple2 #"lowered_spilled_insts" (json-int lsi))
+    (tuple2 #"spill_loads" (json-int sl))
+    (tuple2 #"spill_stores" (json-int ss))
+    (tuple2 #"frame_slots" (json-int fs))
+    (tuple2 #"assigned_insts" (json-int ai))
+    (tuple2 #"asm_insts" (json-int asmi))
+    (tuple2 #"asm_movs" (json-int asmm))
+    (tuple2 #"text_bytes" (json-int tb))))
+
+(define (x86-64-metrics->json [m : X8664Metrics]) : JsonValue
+  (json-object (x86-64-metrics-fields m)))
+
+(define (x86-64-module-metrics->json [m : X8664Metrics] [rodata-bytes : Int]) : JsonValue
+  (json-object
+    (append (x86-64-metrics-fields m)
+            (varargs list (tuple2 #"rodata_bytes" (json-int rodata-bytes))))))
+
+(define (wasm-metrics->json [m : WasmMetrics]) : JsonValue
+  (match-define (wasm-metrics insts locals code-bytes) m)
+  (json-object
+    (varargs list
+      (tuple2 #"insts" (json-int insts))
+      (tuple2 #"locals" (json-int locals))
+      (tuple2 #"code_bytes" (json-int code-bytes)))))
+
+(define (count-expr [e : Expression] [acc : IlMetrics]) : IlMetrics
+  (match-define acc1 (add-il-metrics acc (il-metrics 1 0 0 0 0 0)))
+  (case e
+    [(int-literal _) acc1]
+    [(boolean-literal _) acc1]
+    [(local-var-expr _) acc1]
+    [(global-var-expr _) acc1]
+    [(halt-expr) acc1]
+    [(join-expr _) acc1]
+    [(if-expr c t f)
+     (count-expr f (count-expr t (count-expr c acc1)))]
+    [(begin-expr es last-e)
+     (count-expr last-e (count-exprs es acc1))]
+    [(let-expr _ expr body)
+     (count-expr body (count-expr expr acc1))]
+    [(join-point-expr _ jexpr body)
+     (count-expr
+       body
+       (count-expr jexpr (add-il-metrics acc1 (il-metrics 0 0 0 0 0 1))))]
+    [(create-closure-expr _ args)
+     (count-exprs args (add-il-metrics acc1 (il-metrics 0 0 1 0 0 0)))]
+    [(call-function-expr _ _ args)
+     (count-exprs args (add-il-metrics acc1 (il-metrics 0 0 0 1 0 0)))]
+    [(call-closure-expr _ op args)
+     (count-exprs args (count-expr op (add-il-metrics acc1 (il-metrics 0 0 0 0 1 0))))]
+    [(make-variant-expr _ fields)
+     (count-exprs fields (add-il-metrics acc1 (il-metrics 0 1 0 0 0 0)))]
+    [(variant-field-ref-expr expr _ _)
+     (count-expr expr acc1)]
+    [(variant-case-expr expr clauses def)
+     (match-define acc2 (count-variant-clauses clauses (count-expr expr acc1)))
+     (case def
+       [(nothing) acc2]
+       [(just (default-case-clause d)) (count-expr d acc2)])]
+    [(int-case-expr expr (int-case-clause _ body) (default-case-clause d))
+     (count-expr d (count-expr body (count-expr expr acc1)))]
+    [(bytes-case-expr expr (bytes-case-clause _ body) (default-case-clause d))
+     (count-expr d (count-expr body (count-expr expr acc1)))]
+    [(bytes-length-expr b) (count-expr b acc1)]
+    [(bytes-ref-expr b off) (count-expr off (count-expr b acc1))]
+    [(bytes-set!-expr b off val) (count-expr val (count-expr off (count-expr b acc1)))]
+    [(prim-numeric-bin-op _ l r) (count-expr r (count-expr l acc1))]
+    [(prim-comparison-bin-op _ l r) (count-expr r (count-expr l acc1))]
+    [(prim-logical-bin-op _ l r) (count-expr r (count-expr l acc1))]
+    [(prim-logical-unary-op _ expr) (count-expr expr acc1)]
+    [(no-op-cast-op _ _ v) (count-expr v acc1)]))
+
+(define (count-exprs [es : (List Expression)] [acc : IlMetrics]) : IlMetrics
+  (case es
+    [(empty) acc]
+    [(cons e rest) (count-exprs rest (count-expr e acc))]))
+
+(define (count-variant-clauses [cs : (List VariantCaseClause)] [acc : IlMetrics]) : IlMetrics
+  (case cs
+    [(empty) acc]
+    [(cons (variant-case-clause _ _ body) rest)
+     (count-variant-clauses rest (count-expr body acc))]))
+
+(define (render-constants [consts : (List i:ConstantDefinition)]) : Bytes
+  (bytes-append
+    (map
+      (lambda ([c : i:ConstantDefinition]) : Bytes
+        (bytes-append
+          (jl->list (snoc-jl (pretty-print/best (print-intermediate-constant c) 80) #"\n"))))
+      consts)))
+
+(define (render-il-function [f : i:FunctionDefinition]) : Bytes
+  (bytes-append (jl->list (pretty-print/best (print-intermediate-function f) 80))))
+
+(define (index-il-functions [fns : (List i:FunctionDefinition)])
+  : (Dict Bytes i:FunctionDefinition)
+  (foldl
+    (lambda ([f : i:FunctionDefinition] [d : (Dict Bytes i:FunctionDefinition)])
+      : (Dict Bytes i:FunctionDefinition)
+      (match-define (i:function-definition name _ _ _ _ _) f)
+      (dict-set d (mangle-top-level-name name) f))
+    fns
+    (ann (Dict Bytes i:FunctionDefinition) (make-dict bytes-cmp))))
+
+(define (index-wasm-functions [trace : WasmModuleTrace]) : (Dict Bytes WasmFnEntry)
+  (match-define (wasm-module-trace sym-names fn-names fns) trace)
+  (match-define sym-lookup
+    (lambda ([idx : Int]) : (Maybe Bytes)
+      (dict-ref sym-names (lifted-int idx))))
+  (match-define fn-lookup
+    (lambda ([idx : Int]) : (Maybe Bytes)
+      (dict-ref fn-names (lifted-int idx))))
+  (foldl
+    (lambda ([f : WasmFunctionTrace] [d : (Dict Bytes WasmFnEntry)]) : (Dict Bytes WasmFnEntry)
+      (match-define (wasm-function-trace name num-params locals insts code-bytes) f)
+      (match-define metrics
+        (wasm-metrics (count-wasm-instructions insts) (length locals) code-bytes))
+      (match-define wat (print-wasm-function name num-params locals insts sym-lookup fn-lookup))
+      (dict-set d name (wasm-fn-entry metrics wat)))
+    fns
+    (ann (Dict Bytes WasmFnEntry) (make-dict bytes-cmp))))
+
+(define (index-reg-functions [tlos : (List TopLevelObject)])
+  : (Tuple2 (List Bytes) (Dict Bytes r:FunctionDefinition))
+  (match-define (tuple2 rev-order dict)
+    (foldl
+      (lambda ([tlo : TopLevelObject]
+               [acc : (Tuple2 (List Bytes) (Dict Bytes r:FunctionDefinition))])
+        : (Tuple2 (List Bytes) (Dict Bytes r:FunctionDefinition))
+        (case tlo
+          [(register-function-tlo name fun)
+           (match-define (tuple2 names d) acc)
+           (tuple2 (cons name names) (dict-set d name fun))]
+          [_ acc]))
+      tlos
+      (tuple2
+        (ann (List Bytes) (empty))
+        (ann (Dict Bytes r:FunctionDefinition) (make-dict bytes-cmp)))))
+  (tuple2 (reverse rev-order) dict))
+
+(define (compute-rodata-bytes [opt-tlos : (List TopLevelObject)]) : Int
+  (match-define non-fn-tlos
+    (filter
+      (lambda ([tlo : TopLevelObject]) : Boolean
+        (case tlo
+          [(register-function-tlo _ _) #f]
+          [_ #t]))
+      opt-tlos))
+  (match-define (assembly-fragments _ const-frags _) (convert-objects non-fn-tlos))
+  (match-define (program-section (aligned-bytes bs _) _ _ _) (assemble-const-section const-frags))
+  (bytes-length bs))
+
+(define (count-reg-stats [f : r:FunctionDefinition]) : (Tuple2 LiftedInt LiftedInt)
+  (match-define (r:function-definition _ blocks _ _) f)
+  (match-define blist (indexed-set->list blocks))
+  (match-define insts
+    (foldl
+      (lambda ([b : r:BasicBlock] [acc : LiftedInt]) : LiftedInt
+        (match-define (r:basic-block _ _ is _) b)
+        (match-define (lifted-int n) acc)
+        (lifted-int (+ n (length is))))
+      blist
+      (lifted-int 0)))
+  (tuple2 (lifted-int (length blist)) insts))
+
+(define (count-lowered-stats [f : (l:FunctionDefinition Reg)]) : (Tuple3 LiftedInt LiftedInt LiftedInt)
+  (match-define (l:function-definition _ bmap) f)
+  (dict-fold
+    (l:block-map-blocks bmap)
+    (lambda ([_bn : BlockNumber] [b : (l:BasicBlock Reg)] [acc : (Tuple3 LiftedInt LiftedInt LiftedInt)])
+      : (Tuple3 LiftedInt LiftedInt LiftedInt)
+      (match-define (l:basic-block is _) b)
+      (match-define (tuple3 (lifted-int total) (lifted-int loads) (lifted-int stores)) acc)
+      (match-define (tuple2 (lifted-int b-loads) (lifted-int b-stores))
+        (foldl
+          (lambda ([i : (l:Instruction Reg)] [sc : (Tuple2 LiftedInt LiftedInt)])
+            : (Tuple2 LiftedInt LiftedInt)
+            (match-define (tuple2 (lifted-int l) (lifted-int s)) sc)
+            (case i
+              [(load-temporary _ _) (tuple2 (lifted-int (+ l 1)) (lifted-int s))]
+              [(store-temporary _ _) (tuple2 (lifted-int l) (lifted-int (+ s 1)))]
+              [_ sc]))
+          is
+          (tuple2 (lifted-int 0) (lifted-int 0))))
+      (tuple3 (lifted-int (+ total (length is)))
+              (lifted-int (+ loads b-loads))
+              (lifted-int (+ stores b-stores))))
+    (tuple3 (lifted-int 0) (lifted-int 0) (lifted-int 0))))
+
+(define (count-assigned-insts [f : (ar:FunctionDefinition X8664Register)]) : Int
+  (match-define (ar:function-definition bmap) f)
+  (match-define (lifted-int total)
+    (dict-fold
+      (ar:block-map-blocks bmap)
+      (lambda ([_bn : BlockNumber] [b : (ar:BasicBlock X8664Register)] [acc : LiftedInt]) : LiftedInt
+        (match-define (ar:basic-block is _) b)
+        (match-define (lifted-int n) acc)
+        (lifted-int (+ n (length is))))
+      (lifted-int 0)))
+  total)
+
+;; Note: `text_bytes` measures the single assembled function fragment starting at offset 0,
+;; excluding inter-function alignment padding emitted when linking a full `.text` section.
+(define (count-asm-stats [frag : TextFragment]) : (Tuple3 LiftedInt LiftedInt LiftedInt)
+  (match-define (function-fragment _ body) frag)
+  (match-define (tuple2 (lifted-int insts) (lifted-int movs))
+    (foldl
+      (lambda ([part : TextFragmentPart] [acc : (Tuple2 LiftedInt LiftedInt)])
+        : (Tuple2 LiftedInt LiftedInt)
+        (match-define (tuple2 (lifted-int i) (lifted-int m)) acc)
+        (case part
+          [(instruction-fragment inst)
+           (match-define is-mov
+             (case inst
+               [(movb _ _) 1]
+               [(movw _ _) 1]
+               [(movd _ _) 1]
+               [(movq _ _) 1]
+               [(movq/imm64 _ _) 1]
+               [(movzbq _ _) 1]
+               [(movzwq _ _) 1]
+               [_ 0]))
+           (tuple2 (lifted-int (+ i 1)) (lifted-int (+ m is-mov)))]
+          [_ acc]))
+      (jl->list body)
+      (tuple2 (lifted-int 0) (lifted-int 0))))
+  (match-define (program-section (aligned-bytes bs _) _ _ _)
+    (assemble-text-section (varargs list frag)))
+  (tuple3 (lifted-int insts) (lifted-int movs) (lifted-int (bytes-length bs))))
+
+(define (build-reg-cfg-json [f : r:FunctionDefinition]) : JsonValue
+  (match-define (r:function-definition conv blocks _ _) f)
+  (match-define entry-id (block-number->int (calling-convention-entry-block conv)))
+  (match-define block-jsons
+    (map
+      (lambda ([b : r:BasicBlock]) : JsonValue
+        (match-define (r:basic-block bnum _ _ term) b)
+        (json-object
+          (varargs list
+            (tuple2 #"id" (json-int (block-number->int bnum)))
+            (tuple2 #"label" (json-string (bytes-append (varargs list #"block: " (block-number->bytes bnum)))))
+            (tuple2 #"text" (json-string (bytes-append (jl->list (r:print-basic-block b)))))
+            (tuple2 #"succs"
+              (json-array
+                (map
+                  (lambda ([s : BlockNumber]) : JsonValue
+                    (json-int (block-number->int s)))
+                  (terminal-next-blocks term)))))))
+      (indexed-set->list blocks)))
+  (json-object
+    (varargs list
+      (tuple2 #"entry" (json-int entry-id))
+      (tuple2 #"blocks" (json-array block-jsons)))))
+
+(define (join-lines [lines : (List Bytes)]) : Bytes
+  (case lines
+    [(empty) #""]
+    [_ (bytes-append (interleave lines #"\n"))]))
+
+(define (build-x86-64-fn-dict
+          [unopt-tlos : (List TopLevelObject)]
+          [opt-tlos : (List TopLevelObject)])
+  : (Either Bytes (Tuple2 (List Bytes) (Dict Bytes X8664FnEntry)))
+  (match-define (tuple2 unopt-order unopt-dict) (index-reg-functions unopt-tlos))
+  (match-define (tuple2 opt-order opt-dict) (index-reg-functions opt-tlos))
+  (match-define all-names (append-unique-bytes opt-order unopt-order))
+  (build-x86-64-fn-dict* all-names unopt-dict opt-dict
+                         (ann (Dict Bytes X8664FnEntry) (make-dict bytes-cmp)) all-names))
+
+(define (build-x86-64-fn-dict*
+          [remaining : (List Bytes)]
+          [unopt-dict : (Dict Bytes r:FunctionDefinition)]
+          [opt-dict : (Dict Bytes r:FunctionDefinition)]
+          [acc : (Dict Bytes X8664FnEntry)]
+          [all-names : (List Bytes)])
+  : (Either Bytes (Tuple2 (List Bytes) (Dict Bytes X8664FnEntry)))
+  (case remaining
+    [(empty) (right (tuple2 all-names acc))]
+    [(cons name rest)
+     (match-define m-unopt (dict-ref unopt-dict name))
+     (match-define m-opt (dict-ref opt-dict name))
+     (match-define (tuple2 (lifted-int rub) (lifted-int rui))
+       (case m-unopt
+         [(nothing) (tuple2 (lifted-int 0) (lifted-int 0))]
+         [(just uf) (count-reg-stats uf)]))
+     (match-define reg-unopt-text
+       (case m-unopt
+         [(nothing) #""]
+         [(just uf) (r:print-function name uf)]))
+     (case m-opt
+       [(nothing)
+        (match-define empty-cfg
+          (json-object (varargs list (tuple2 #"entry" (json-int 0))
+                                (tuple2 #"blocks" (json-array (empty))))))
+        (match-define entry
+          (x86-64-fn-entry
+            (x86-64-metrics rub rui 0 0 0 0 0 0 0 0 0 0 0)
+            reg-unopt-text #"" #"" #"" #"" #"" #"" #"" empty-cfg))
+        (build-x86-64-fn-dict* rest unopt-dict opt-dict (dict-set acc name entry) all-names)]
+       [(just opt-f)
+        (case (compile-function/trace name opt-f)
+          [(left err)
+           (left (bytes-append (varargs list #"x86-64 lowering failed for " name #": " err)))]
+          [(right (compile-function-trace _reg orig-lowered spilled-lowered assigns opt-assigned assem))
+           (match-define (tuple2 (lifted-int rob) (lifted-int roi)) (count-reg-stats opt-f))
+           (match-define (tuple3 (lifted-int loi) _ _) (count-lowered-stats orig-lowered))
+           (match-define (tuple3 (lifted-int lsi) (lifted-int s-loads) (lifted-int s-stores))
+             (count-lowered-stats spilled-lowered))
+           (match-define (l:function-definition frame-slots _) spilled-lowered)
+           (match-define ai (count-assigned-insts opt-assigned))
+           (match-define (tuple3 (lifted-int asmi) (lifted-int asmm) (lifted-int tb))
+             (count-asm-stats assem))
+           ;; Note: reflects only the final spill-free coloring pass on `spilled-lowered`.
+           (match-define live (live-variables spilled-lowered reg-cmp))
+           (match-define color-trace-text
+             (join-lines
+               (map color-trace->bytes
+                    (determine-color-traces (initial-state (blocks->live-out-states live))))))
+           (match-define assignments-text
+             (join-lines
+               (dict-map
+                 assigns
+                 (lambda ([v : Var] [reg : X8664Register]) : Bytes
+                   (bytes-append
+                     (varargs list (var->bytes v) #" => " (x86-64-register->bytes reg)))))))
+           (match-define asm-text
+             (bytes-append
+               (jl->list (assembly-commands->bytes (jl->list (text-fragment->commands assem))))))
+           (match-define entry
+             (x86-64-fn-entry
+               (x86-64-metrics rub rui rob roi loi lsi s-loads s-stores frame-slots ai asmi asmm tb)
+               reg-unopt-text
+               (r:print-function name opt-f)
+               (l:print-function name orig-lowered reg->bytes)
+               (l:print-function name spilled-lowered reg->bytes)
+               color-trace-text
+               assignments-text
+               (ar:print-function name opt-assigned x86-64-register->bytes)
+               asm-text
+               (build-reg-cfg-json opt-f)))
+           (build-x86-64-fn-dict* rest unopt-dict opt-dict (dict-set acc name entry) all-names)])])]))
+
+(define (append-unique-bytes [first : (List Bytes)] [second : (List Bytes)]) : (List Bytes)
+  (match-define init-seen
+    (foldl
+      (lambda ([n : Bytes] [s : (Set Bytes)]) : (Set Bytes) (set-add s n))
+      first
+      (ann (Set Bytes) (make-set bytes-cmp))))
+  (match-define (tuple2 _ rev-extra)
+    (foldl
+      (lambda ([n : Bytes] [acc : (Tuple2 (Set Bytes) (List Bytes))])
+        : (Tuple2 (Set Bytes) (List Bytes))
+        (match-define (tuple2 seen rev) acc)
+        (if (set-member? seen n)
+            acc
+            (tuple2 (set-add seen n) (cons n rev))))
+      second
+      (tuple2 init-seen (ann (List Bytes) (empty)))))
+  (append first (reverse rev-extra)))
+
+(define (collect-ordered-function-names
+          [opt-fns : (List i:FunctionDefinition)]
+          [unopt-fns : (List i:FunctionDefinition)]
+          [x86-order : (List Bytes)]) : (List Bytes)
+  (match-define opt-names
+    (map
+      (lambda ([f : i:FunctionDefinition]) : Bytes
+        (mangle-top-level-name (case f [(i:function-definition n _ _ _ _ _) n])))
+      opt-fns))
+  (match-define unopt-names
+    (map
+      (lambda ([f : i:FunctionDefinition]) : Bytes
+        (mangle-top-level-name (case f [(i:function-definition n _ _ _ _ _) n])))
+      unopt-fns))
+  (append-unique-bytes (append-unique-bytes opt-names unopt-names) x86-order))
+
+(define (format-display-name [tln : TopLevelName]) : Bytes
+  (case tln
+    [(top-level-name mod local)
+     (bytes-append (varargs list (mod-name->bytes mod) #":" local))]))
+
+(define (build-function-record
+          [name : Bytes]
+          [unopt-il-dict : (Dict Bytes i:FunctionDefinition)]
+          [opt-il-dict : (Dict Bytes i:FunctionDefinition)]
+          [x86-dict : (Dict Bytes X8664FnEntry)]
+          [wasm-dict : (Dict Bytes WasmFnEntry)]) : FunctionRecord
+  (match-define m-unopt-il (dict-ref unopt-il-dict name))
+  (match-define m-opt-il (dict-ref opt-il-dict name))
+  (match-define display-name
+    (case m-opt-il
+      [(just (i:function-definition tln _ _ _ _ _)) (format-display-name tln)]
+      [(nothing)
+       (case m-unopt-il
+         [(just (i:function-definition tln _ _ _ _ _)) (format-display-name tln)]
+         [(nothing) name])]))
+  (match-define (tuple2 il-unopt-m il-unopt-text)
+    (case m-unopt-il
+      [(nothing) (tuple2 (zero-il-metrics) #"")]
+      [(just f)
+       (match-define (i:function-definition _ _ _ _ _ body) f)
+       (tuple2 (count-expr body (zero-il-metrics)) (render-il-function f))]))
+  (match-define (tuple2 il-opt-m il-opt-text)
+    (case m-opt-il
+      [(nothing) (tuple2 (zero-il-metrics) #"")]
+      [(just f)
+       (match-define (i:function-definition _ _ _ _ _ body) f)
+       (tuple2 (count-expr body (zero-il-metrics)) (render-il-function f))]))
+  (match-define empty-cfg
+    (json-object (varargs list (tuple2 #"entry" (json-int 0))
+                          (tuple2 #"blocks" (json-array (empty))))))
+  (match-define x86-entry
+    (case (dict-ref x86-dict name)
+      [(just e) e]
+      [(nothing)
+       (x86-64-fn-entry (zero-x86-64-metrics) #"" #"" #"" #"" #"" #"" #"" #"" empty-cfg)]))
+  (match-define (x86-64-fn-entry x86-m reg-u reg-o low-o low-s ctrace assigns asgn-opt asm cfg-json)
+    x86-entry)
+  (match-define (wasm-fn-entry wasm-m wasm-wat)
+    (case (dict-ref wasm-dict name)
+      [(just w) w]
+      [(nothing) (wasm-fn-entry (zero-wasm-metrics) #"")]))
+  (match-define fn-json
+    (json-object
+      (varargs list
+        (tuple2 #"name" (json-string name))
+        (tuple2 #"display_name" (json-string display-name))
+        (tuple2 #"metrics"
+          (json-object
+            (varargs list
+              (tuple2 #"il_unopt" (il-metrics->json il-unopt-m))
+              (tuple2 #"il_opt" (il-metrics->json il-opt-m))
+              (tuple2 #"x86_64" (x86-64-metrics->json x86-m))
+              (tuple2 #"wasm" (wasm-metrics->json wasm-m)))))
+        (tuple2 #"stages"
+          (json-object
+            (varargs list
+              (tuple2 #"il_unopt" (json-string il-unopt-text))
+              (tuple2 #"il_opt" (json-string il-opt-text))
+              (tuple2 #"reg_unopt" (json-string reg-u))
+              (tuple2 #"reg_opt" (json-string reg-o))
+              (tuple2 #"lowered_orig" (json-string low-o))
+              (tuple2 #"lowered_spilled" (json-string low-s))
+              (tuple2 #"color_trace" (json-string ctrace))
+              (tuple2 #"assignments" (json-string assigns))
+              (tuple2 #"assigned_opt" (json-string asgn-opt))
+              (tuple2 #"x86_64_asm" (json-string asm))
+              (tuple2 #"wasm_wat" (json-string wasm-wat)))))
+        (tuple2 #"cfg"
+          (json-object
+            (varargs list
+              (tuple2 #"reg_opt" cfg-json)))))))
+  (function-record name display-name il-unopt-m il-opt-m x86-m wasm-m fn-json))

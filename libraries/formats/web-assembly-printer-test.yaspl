@@ -1,0 +1,160 @@
+#:module (formats web-assembly-printer-test)
+#:import {
+  (bytes)
+  (data lifted-primitives)
+  (formats web-assembly)
+  (list)
+  (maybe)
+  (prim)
+  (yunit)
+}
+(export
+  (#:values main))
+(types)
+
+(define (test-sym [idx : Int]) : (Maybe Bytes)
+  (cond
+    [(= idx 1) (just #"foo_sym")]
+    [(= idx 2) (just #"desc_sym")]
+    [else (nothing)]))
+
+(define (test-func [idx : Int]) : (Maybe Bytes)
+  (if (= idx 0) (just #"fn0") (nothing)))
+
+(define (make-s64-min [max-s64 : Int]) : Int
+  (- (- 0 max-s64) 1))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (yunit/main stderr
+    (varargs list
+      (test-case #"wasm-printer: structured control flow and indentation"
+        (lambda ()
+          (match-define insts
+            (varargs list
+              (block-inst (value-block-type (i64))
+                (varargs list
+                  (loop-inst (empty-block-type)
+                    (varargs list
+                      (local-get-inst 0)
+                      (wrap-i64-i32-inst)
+                      (if-inst (value-block-type (i64))
+                        (varargs list (const-i64-inst 1) (br-if-inst 1))
+                        (varargs list (const-i64-inst 2)))))
+                  (br-table-inst (varargs list (lifted-int 0) (lifted-int 1)) 2)))))
+          ((and-check
+             (varargs list
+               (lambda () (expect-equal/int (count-wasm-instructions insts) 9))
+               (lambda ()
+                 (expect-equal/bytes
+                   (print-wasm-instructions insts test-sym test-func)
+                   (bytes-append
+                     (varargs list
+                       #"block (result i64)\n"
+                       #"  loop\n"
+                       #"    local.get 0\n"
+                       #"    i32.wrap_i64\n"
+                       #"    if (result i64)\n"
+                       #"      i64.const 1\n"
+                       #"      br_if 1\n"
+                       #"    else\n"
+                       #"      i64.const 2\n"
+                       #"    end\n"
+                       #"  end\n"
+                       #"  br_table 0 1 2\n"
+                       #"end\n")))))))))
+      (test-case #"wasm-printer: memarg, relocs, and symbolic annotations"
+        (lambda ()
+          (match-define insts
+            (varargs list
+              (load-i64-inst 3 16)
+              (load8-u-i32-inst 0 0)
+              (reloc-call-inst 1 7)
+              (reloc-return-call-inst 9 8)
+              (reloc-const-i64-memory-addr-inst 2 3)
+              (reloc-const-i64-memory-addr-inst 2 (- 0 1))
+              (reloc-const-i64-table-index-inst 1)
+              (call-inst 0)))
+          (expect-equal/bytes
+            (print-wasm-instructions insts test-sym test-func)
+            (bytes-append
+              (varargs list
+                #"i64.load offset=16 align=8\n"
+                #"i32.load8_u align=1\n"
+                #"call $foo_sym\n"
+                #"return_call sym:9\n"
+                #"i64.const &$desc_sym+3\n"
+                #"i64.const &$desc_sym-1\n"
+                #"i64.const @table($foo_sym)\n"
+                #"call $fn0\n")))))
+      (test-case #"wasm-printer: function header and locals"
+        (and-check
+          (varargs list
+            (lambda ()
+              (expect-equal/bytes
+                (print-wasm-function
+                  #"my_fn"
+                  2
+                  (varargs list (i64) (i32))
+                  (varargs list (local-get-inst 0))
+                  test-sym
+                  test-func)
+                (bytes-append
+                  (varargs list
+                    #"(func $my_fn (param i64 i64) (result i64)\n"
+                    #"  (local i64 i32)\n"
+                    #"  local.get 0\n"
+                    #")\n"))))
+            (lambda ()
+              (expect-equal/bytes
+                (print-wasm-function
+                  #"no_params"
+                  0
+                  (ann (List ValueType) (empty))
+                  (varargs list (const-i64-inst (make-s64-min #x7FFFFFFFFFFFFFFF)))
+                  test-sym
+                  test-func)
+                (bytes-append
+                  (varargs list
+                    #"(func $no_params (result i64)\n"
+                    #"  i64.const -9223372036854775808\n"
+                    #")\n")))))))
+      (test-case #"wasm-printer: single instruction, indirect calls, globals, and empty else"
+        (and-check
+          (varargs list
+            (lambda ()
+              (expect-equal/bytes
+                (print-wasm-instruction (const-i64-inst (- 0 42)) test-sym test-func)
+                #"i64.const -42"))
+            (lambda ()
+              (expect-equal/bytes
+                (print-wasm-instruction
+                  (block-inst (empty-block-type)
+                    (varargs list
+                      (if-inst (type-index-block-type 3)
+                        (varargs list (call-indirect-inst 4 0))
+                        (ann (List Instruction) (empty)))))
+                  test-sym
+                  test-func)
+                (bytes-append
+                  (varargs list
+                    #"block\n"
+                    #"  if (type 3)\n"
+                    #"    call_indirect 0 (type 4)\n"
+                    #"  end\n"
+                    #"end"))))
+            (lambda ()
+              (expect-equal/bytes
+                (print-wasm-instructions
+                  (varargs list
+                    (return-call-indirect-inst 5 0)
+                    (reloc-global-get-inst 1 0)
+                    (reloc-global-set-inst 2 1)
+                    (reloc-const-i64-memory-addr-inst 2 0))
+                  test-sym
+                  test-func)
+                (bytes-append
+                  (varargs list
+                    #"return_call_indirect 0 (type 5)\n"
+                    #"global.get $foo_sym\n"
+                    #"global.set $desc_sym\n"
+                    #"i64.const &$desc_sym\n"))))))))))

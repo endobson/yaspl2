@@ -1,0 +1,214 @@
+#:module (tools benchmarks workloads)
+#:import {
+  (bytes)
+  (compiler)
+  (data lifted-primitives)
+  (data source-location)
+  (dict)
+  (either)
+  (list)
+  (maybe)
+  (module-signature)
+  (numbers)
+  (prim)
+  (sexp-parser)
+  (tuples)
+  (yaspl conversions source-language-parser)
+  (yaspl frontend errors)
+  (yaspl top-level-objects)
+}
+(export
+  (#:values run-workload))
+
+;; Deterministic, portable (native x86-64 and Wasm/WASI) benchmark workloads
+;; returning an integer checksum so regressions in correctness or optimization
+;; output are caught immediately.
+(types
+  ;; Balanced binary tree ADT used by `pattern-cmp` to exercise variant allocation
+  ;; and multi-way pattern matching.
+  (define-type BenchTree
+    (bt-leaf [val : Int])
+    (bt-node [tag : Int] [left : BenchTree] [right : BenchTree])))
+
+;; Run a named benchmark workload for `iters` iterations. Returns `(left err)`
+;; on an unknown workload name or compilation failure.
+(define (run-workload [name : Bytes] [iters : Int]) : (Either Bytes LiftedInt)
+  (cond
+    [(bytes=? name #"dict-ops") (right (lifted-int (bench-dict-ops iters)))]
+    [(bytes=? name #"list-sort") (right (lifted-int (bench-list-sort iters)))]
+    [(bytes=? name #"pattern-cmp") (right (lifted-int (bench-pattern-cmp iters)))]
+    [(bytes=? name #"bytes-scan") (right (lifted-int (bench-bytes-scan iters)))]
+    [(bytes=? name #"compile-snippet") (bench-compile-snippet iters)]
+    [else
+     (left (bytes-append (varargs list #"Unknown workload: " name)))]))
+
+(define (lcg-next [seed : Int]) : Int
+  (bitwise-and (+ (* seed 1103515245) 12345) #x7FFFFFFF))
+
+;; Workload 1: Dict insert/lookup/remove stressing variant allocation,
+;; red-black tree balancing, and bytes comparisons.
+(define (bench-dict-ops [iters : Int]) : Int
+  (bench-dict-ops-loop iters 0))
+
+(define (bench-dict-ops-loop [rem : Int] [acc : Int]) : Int
+  (if (<= rem 0)
+      acc
+      (let ([d (insert-dict-entries 64 (ann (Dict Bytes LiftedInt) (make-dict bytes-cmp)))])
+        (match-define sum (lookup-dict-entries 64 d 0))
+        (match-define d2 (remove-dict-entries 32 d))
+        (match-define sum2 (lookup-dict-entries 64 d2 0))
+        (bench-dict-ops-loop (- rem 1) (+ acc (+ sum sum2))))))
+
+(define (insert-dict-entries [n : Int] [d : (Dict Bytes LiftedInt)]) : (Dict Bytes LiftedInt)
+  (if (<= n 0)
+      d
+      (let ([k (bytes-append (varargs list #"key_" (integer->decimal-bytes n)))])
+        (insert-dict-entries (- n 1) (dict-set d k (lifted-int (* n 3)))))))
+
+(define (lookup-dict-entries [n : Int] [d : (Dict Bytes LiftedInt)] [acc : Int]) : Int
+  (if (<= n 0)
+      acc
+      (let ([k (bytes-append (varargs list #"key_" (integer->decimal-bytes n)))])
+        (match-define v
+          (case (dict-ref d k)
+            [(just (lifted-int x)) x]
+            [(nothing) 0]))
+        (lookup-dict-entries (- n 1) d (+ acc v)))))
+
+(define (remove-dict-entries [n : Int] [d : (Dict Bytes LiftedInt)]) : (Dict Bytes LiftedInt)
+  (if (<= n 0)
+      d
+      (let ([k (bytes-append (varargs list #"key_" (integer->decimal-bytes n)))])
+        (remove-dict-entries (- n 1) (dict-remove d k)))))
+
+;; Workload 2: List construction, merge-sort, map, filter, and fold stressing
+;; closures, cons allocation, tail calls, and variant matching.
+(define (bench-list-sort [iters : Int]) : Int
+  (bench-list-sort-loop iters 42 0))
+
+(define (bench-list-sort-loop [rem : Int] [seed : Int] [acc : Int]) : Int
+  (if (<= rem 0)
+      acc
+      (let ([xs (build-rand-list 64 seed (ann (List LiftedInt) (empty)))])
+        (match-define sorted
+          (sort xs (lambda ([a : LiftedInt] [b : LiftedInt]) : Boolean
+                     (match-define (lifted-int x) a)
+                     (match-define (lifted-int y) b)
+                     (< x y))))
+        (match-define filtered
+          (filter (lambda ([v : LiftedInt]) : Boolean
+                    (match-define (lifted-int x) v)
+                    (= (remainder x 2) 0))
+                  (map (lambda ([v : LiftedInt]) : LiftedInt
+                         (match-define (lifted-int x) v)
+                         (lifted-int (+ x 1)))
+                       sorted)))
+        (match-define (lifted-int total)
+          (foldl (lambda ([v : LiftedInt] [s : LiftedInt]) : LiftedInt
+                   (match-define (lifted-int x) v)
+                   (match-define (lifted-int cur) s)
+                   (lifted-int (+ cur (remainder x 97))))
+                 filtered
+                 (lifted-int 0)))
+        (bench-list-sort-loop (- rem 1) (lcg-next seed) (+ acc total)))))
+
+(define (build-rand-list [n : Int] [seed : Int] [acc : (List LiftedInt)]) : (List LiftedInt)
+  (if (<= n 0)
+      acc
+      (let ([next (lcg-next seed)])
+        (build-rand-list (- n 1) next (cons (lifted-int (remainder next 1000)) acc)))))
+
+;; Workload 3: Variant tree construction and multi-way pattern matching using
+;; custom ADT, Maybe, Either, and Tuple2.
+(define (bench-pattern-cmp [iters : Int]) : Int
+  (bench-pattern-cmp-loop iters 0))
+
+(define (bench-pattern-cmp-loop [rem : Int] [acc : Int]) : Int
+  (if (<= rem 0)
+      acc
+      (let ([tree (build-tree 6 (+ rem 1))])
+        (match-define (tuple2 (lifted-int s) (lifted-int c)) (sum-and-count tree))
+        (bench-pattern-cmp-loop (- rem 1) (+ acc (+ s c))))))
+
+(define (build-tree [depth : Int] [seed : Int]) : BenchTree
+  (if (<= depth 0)
+      (bt-leaf (remainder seed 31))
+      (bt-node (remainder depth 3)
+               (build-tree (- depth 1) (+ (* seed 3) 1))
+               (build-tree (- depth 1) (+ (* seed 3) 2)))))
+
+(define (classify-leaf [v : Int]) : (Either LiftedInt LiftedInt)
+  (if (= (remainder v 2) 0)
+      (left (lifted-int v))
+      (right (lifted-int (+ v 1)))))
+
+(define (sum-and-count [t : BenchTree]) : (Tuple2 LiftedInt LiftedInt)
+  (case t
+    [(bt-leaf v)
+     (case (classify-leaf v)
+       [(left (lifted-int n)) (tuple2 (lifted-int n) (lifted-int 1))]
+       [(right (lifted-int n)) (tuple2 (lifted-int (* n 2)) (lifted-int 1))])]
+    [(bt-node tag l r)
+     (match-define (tuple2 (lifted-int sl) (lifted-int cl)) (sum-and-count l))
+     (match-define (tuple2 (lifted-int sr) (lifted-int cr)) (sum-and-count r))
+     (case tag
+       [0 (tuple2 (lifted-int (+ sl sr)) (lifted-int (+ 1 (+ cl cr))))]
+       [1 (tuple2 (lifted-int (+ (- sl sr) 7)) (lifted-int (+ 1 (+ cl cr))))]
+       [_ (tuple2 (lifted-int (+ sl (+ sr 3))) (lifted-int (+ 1 (+ cl cr))))])]))
+
+;; Workload 4: Byte buffer allocation, mutation, scanning, slicing, and equality.
+(define (bench-bytes-scan [iters : Int]) : Int
+  (bench-bytes-scan-loop iters 0))
+
+(define (bench-bytes-scan-loop [rem : Int] [acc : Int]) : Int
+  (if (<= rem 0)
+      acc
+      (let ([buf (make-bytes 256)])
+        (begin
+          (fill-bytes! buf 0 256 rem)
+          (let ([s (checksum-bytes buf 0 (bytes-length buf) 0)])
+            (let ([half (bytes-append (varargs list (subbytes buf 0 64) (subbytes buf 64 128)))])
+              (let ([eq-bonus (if (bytes=? half (subbytes buf 0 128)) 17 0)])
+                (bench-bytes-scan-loop (- rem 1) (+ acc (+ s eq-bonus))))))))))
+
+(define (fill-bytes! [buf : Bytes] [idx : Int] [len : Int] [seed : Int]) : Void
+  (if (= idx len)
+      (void)
+      (begin
+        (bytes-set! buf idx (u8 (bitwise-and (+ (* idx 37) seed) #xFF)))
+        (fill-bytes! buf (+ idx 1) len seed))))
+
+(define (checksum-bytes [buf : Bytes] [idx : Int] [len : Int] [acc : Int]) : Int
+  (if (= idx len)
+      acc
+      (checksum-bytes buf (+ idx 1) len (+ acc (u8->s64 (bytes-ref buf idx))))))
+
+;; Workload 5: Parse and compile a small YASPL module through compile-single-module.
+(define (snippet-source) : Bytes
+  (bytes-append
+    (varargs list
+      #"#:module (bench-snippet)\n"
+      #"#:import { (prim) }\n"
+      #"(export (#:values sum-to))\n"
+      #"(types)\n"
+      #"(define (add-pair [a : Int] [b : Int]) : Int (+ a b))\n"
+      #"(define (sum-to [n : Int] [acc : Int]) : Int\n"
+      #"  (if (<= n 0) acc (sum-to (- n 1) (add-pair acc n))))\n")))
+
+(define (bench-compile-snippet [iters : Int]) : (Either Bytes LiftedInt)
+  (bench-compile-snippet-loop iters (snippet-source) 0))
+
+(define (bench-compile-snippet-loop [rem : Int] [src : Bytes] [acc : Int])
+  : (Either Bytes LiftedInt)
+  (if (<= rem 0)
+      (right (lifted-int acc))
+      (case (parse-sexps (sourced-bytes (unnamed-source) src))
+        [(left (sexp-error msg _)) (left msg)]
+        [(right sexps)
+         (case (parse-module sexps)
+           [(left (source-parse-error msg _)) (left msg)]
+           [(right mod)
+            (case (compile-single-module mod (ann (List ModuleSignature) (empty)))
+              [(left err) (left (module-compilation-error->bytes err))]
+              [(right (compiled-module tlos _))
+               (bench-compile-snippet-loop (- rem 1) src (+ acc (length tlos)))])])])))
