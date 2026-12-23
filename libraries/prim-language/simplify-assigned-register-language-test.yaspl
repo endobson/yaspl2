@@ -1,0 +1,206 @@
+#:module (simplify-assigned-register-language-test)
+#:import {
+  (assigned-register-language)
+  (block-number)
+  (dict)
+  (either)
+  (list)
+  (lower-x86-64)
+  (maybe)
+  (prim)
+  (simplify-assigned-register-language)
+  {(simplify-assigned-register-language-x86-64)
+    {#:values
+      [simplify-function-definition simplify-x86-64]
+    }
+  }
+  (tuples)
+  (yaspl math-operations)
+  (yunit)
+}
+(export
+  (#:values main))
+
+;; Unit tests for `(simplify-assigned-register-language)` and
+;; `(simplify-assigned-register-language-x86-64)`.
+(types)
+
+(define (bn [n : Int]) : BlockNumber
+  (if (= n 0)
+      (initial-block-number)
+      (next-block-number (bn (- n 1)))))
+
+(define (make-bmap [entry : BlockNumber] [bs : (List (Tuple2 BlockNumber (BasicBlock X8664Register)))])
+  : (Either Bytes (BlockMap X8664Register))
+  (match-define ubm0 (ann (UnvalidatedBlockMap X8664Register) (empty-unvalidated-block-map entry)))
+  (match-define ubm
+    (foldl
+      (lambda ([p : (Tuple2 BlockNumber (BasicBlock X8664Register))]
+               [m : (UnvalidatedBlockMap X8664Register)])
+        : (UnvalidatedBlockMap X8664Register)
+        (match-define (tuple2 num blk) p)
+        (unvalidated-block-map-add-block m num blk))
+      bs
+      ubm0))
+  (validate-block-map ubm))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (yunit/main stderr
+    (varargs list
+      (test-case #"removes self-move and sub-0 while keeping non-trivial instructions"
+        (lambda ()
+          (case (make-bmap (bn 0)
+                  (varargs list
+                    (tuple2 (bn 0)
+                      (basic-block
+                        (varargs list
+                          (move (rax) (rax))
+                          (numeric-op-immediate (rax) (sub-op) (s32 0))
+                          (move (rdi) (rax))
+                          (numeric-op-immediate (rdi) (sub-op) (s32 8)))
+                        (return (rdi))))))
+            [(left err) (just (failure err))]
+            [(right bmap)
+             (match-define (function-definition out)
+               (simplify-function-definition (function-definition bmap) x86-64-register=?))
+             (case (dict-ref (block-map-blocks out) (bn 0))
+               [(just (basic-block (cons (move (rdi) (rax))
+                                     (cons (numeric-op-immediate (rdi) (sub-op) amt) (empty)))
+                        (return _)))
+                (expect-equal/int (s32->s64 amt) 8)]
+               [_ (just (failure #"Expected self-move and sub-0 removed only"))])])))
+      (test-case #"bypasses trivial forwarding block and survives trivial self-loop"
+        (and-check
+          (varargs list
+            (lambda ()
+              (case (make-bmap (bn 0)
+                      (varargs list
+                        (tuple2 (bn 0) (basic-block (empty) (jump (bn 1))))
+                        (tuple2 (bn 1) (basic-block (empty) (jump (bn 2))))
+                        (tuple2 (bn 2) (basic-block (empty) (halt)))))
+                [(left err) (just (failure err))]
+                [(right bmap)
+                 (match-define (function-definition out)
+                   (simplify-function-definition (function-definition bmap) x86-64-register=?))
+                 (case (tuple2 (dict-ref (block-map-blocks out) (bn 0))
+                               (dict-ref (block-map-blocks out) (bn 1)))
+                   [(tuple2 (just (basic-block (empty) (halt))) (nothing)) (nothing)]
+                   [_ (just (failure #"Expected trivial blocks collapsed into entry halt"))])]))
+            (lambda ()
+              (case (make-bmap (bn 0)
+                      (varargs list
+                        (tuple2 (bn 0) (basic-block (empty) (jump (bn 1))))
+                        (tuple2 (bn 1) (basic-block (empty) (jump (bn 2))))
+                        (tuple2 (bn 2) (basic-block (empty) (jump (bn 3))))
+                        (tuple2 (bn 3) (basic-block (empty) (halt)))))
+                [(left err) (just (failure err))]
+                [(right bmap)
+                 (match-define (function-definition out)
+                   (simplify-function-definition (function-definition bmap) x86-64-register=?))
+                 (case (tuple2 (dict-ref (block-map-blocks out) (bn 0))
+                               (tuple2 (dict-ref (block-map-blocks out) (bn 1))
+                                       (dict-ref (block-map-blocks out) (bn 2))))
+                   [(tuple2 (just (basic-block (empty) (halt))) (tuple2 (nothing) (nothing)))
+                    (nothing)]
+                   [_ (just (failure #"Expected 3-block forwarding chain collapsed into entry halt"))])]))
+            (lambda ()
+              (case (make-bmap (bn 0)
+                      (varargs list
+                        (tuple2 (bn 0) (basic-block (empty) (jump (bn 0))))))
+                [(left err) (just (failure err))]
+                [(right bmap)
+                 (match-define (function-definition out)
+                   (simplify-function-definition (function-definition bmap) x86-64-register=?))
+                 (case (dict-ref (block-map-blocks out) (bn 0))
+                   [(just (basic-block (empty) (jump target)))
+                    (expect-equal/boolean (block-number=? target (bn 0)) #t)]
+                   [_ (just (failure #"Expected self-loop block preserved"))])])))))
+      (test-case #"merges single-predecessor jump target but not multi-predecessor block"
+        (and-check
+          (varargs list
+            (lambda ()
+              (case (make-bmap (bn 0)
+                      (varargs list
+                        (tuple2 (bn 0) (basic-block (varargs list (move (rax) (rdi))) (jump (bn 1))))
+                        (tuple2 (bn 1) (basic-block (varargs list (move (rsi) (rax))) (return (rsi))))))
+                [(left err) (just (failure err))]
+                [(right bmap)
+                 (match-define (function-definition out)
+                   (simplify-function-definition (function-definition bmap) x86-64-register=?))
+                 (case (dict-ref (block-map-blocks out) (bn 0))
+                   [(just (basic-block
+                            (cons (move (rax) (rdi)) (cons (move (rsi) (rax)) (empty)))
+                            (return (rsi))))
+                    (case (dict-ref (block-map-blocks out) (bn 1))
+                      [(nothing) (nothing)]
+                      [(just _) (just (failure #"Expected merged block 1 removed"))])]
+                   [_ (just (failure #"Expected blocks 0 and 1 merged with exact move order"))])]))
+            (lambda ()
+              (case (make-bmap (bn 0)
+                      (varargs list
+                        (tuple2 (bn 0)
+                          (basic-block (empty) (cond-jump (reg-condition (rax)) (bn 1) (bn 2))))
+                        (tuple2 (bn 1) (basic-block (varargs list (move (rdi) (rax))) (jump (bn 2))))
+                        (tuple2 (bn 2) (basic-block (varargs list (move (rsi) (rdi))) (return (rsi))))))
+                [(left err) (just (failure err))]
+                [(right bmap)
+                  (match-define (function-definition out)
+                    (simplify-function-definition (function-definition bmap) x86-64-register=?))
+                  (case (tuple2 (dict-ref (block-map-blocks out) (bn 0))
+                                (tuple2 (dict-ref (block-map-blocks out) (bn 1))
+                                        (dict-ref (block-map-blocks out) (bn 2))))
+                    [(tuple2
+                       (just (basic-block (empty) (cond-jump (reg-condition (rax)) t f)))
+                       (tuple2
+                         (just (basic-block (cons (move (rdi) (rax)) (empty)) (jump j)))
+                         (just (basic-block (cons (move (rsi) (rdi)) (empty)) (return (rsi))))))
+                     (if (and (block-number=? t (bn 1))
+                              (and (block-number=? f (bn 2))
+                                   (block-number=? j (bn 2))))
+                         (nothing)
+                         (just (failure #"Unexpected block targets in multi-pred test")))]
+                    [_ (just (failure #"Expected blocks 0, 1, and 2 preserved with exact instructions"))])])))))
+      (test-case #"removes unreachable blocks"
+        (lambda ()
+          (case (make-bmap (bn 0)
+                  (varargs list
+                    (tuple2 (bn 0) (basic-block (empty) (halt)))
+                    (tuple2 (bn 1) (basic-block (empty) (halt)))))
+            [(left err) (just (failure err))]
+            [(right bmap)
+             (match-define (function-definition out)
+               (simplify-function-definition (function-definition bmap) x86-64-register=?))
+             (case (dict-ref (block-map-blocks out) (bn 1))
+               [(nothing) (nothing)]
+               [(just _) (just (failure #"Expected unreachable block 1 removed"))])])))
+      (test-case #"x86-64 drops rsp<-rbp when rsp untouched and keeps when rsp dirtied"
+        (and-check
+          (varargs list
+            (lambda ()
+              (case (make-bmap (bn 0)
+                      (varargs list
+                        (tuple2 (bn 0)
+                          (basic-block (varargs list (move (rsp) (rbp)) (move (rax) (rdi)))
+                                       (return (rax))))))
+                [(left err) (just (failure err))]
+                [(right bmap)
+                 (match-define (function-definition out) (simplify-x86-64 (function-definition bmap)))
+                 (case (dict-ref (block-map-blocks out) (bn 0))
+                   [(just (basic-block (cons (move (rax) (rdi)) (empty)) (return _))) (nothing)]
+                   [_ (just (failure #"Expected extraneous rsp<-rbp removed"))])]))
+            (lambda ()
+              (case (make-bmap (bn 0)
+                      (varargs list
+                        (tuple2 (bn 0)
+                          (basic-block (varargs list (numeric-op-immediate (rsp) (sub-op) (s32 16))
+                                                     (move (rsp) (rbp)))
+                                       (halt)))))
+                [(left err) (just (failure err))]
+                [(right bmap)
+                 (match-define (function-definition out) (simplify-x86-64 (function-definition bmap)))
+                 (case (dict-ref (block-map-blocks out) (bn 0))
+                   [(just (basic-block (cons (numeric-op-immediate (rsp) (sub-op) _)
+                                             (cons (move (rsp) (rbp)) (empty)))
+                                       (halt)))
+                    (nothing)]
+                   [_ (just (failure #"Expected rsp<-rbp preserved when rsp is modified"))])]))))))))

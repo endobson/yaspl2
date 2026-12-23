@@ -163,13 +163,63 @@ yaspl_bootstrap_library(
 
 yaspl_test(
     name = "lower-x86-64-test",
+    size = "small",
     srcs = ["lower-x86-64-test.yaspl"],
     deps = [
+        ":block-number",
         ":lower-x86-64",
+        ":lowered-register-language",
+        ":register-language",
         "//libraries:yunit",
+        "//libraries/data:bytes",
+        "//libraries/data:dict",
+        "//libraries/data:indexed-set",
         "//libraries/data:list",
         "//libraries/data:maybe",
         "//libraries/data:set",
+        "//libraries/yaspl:math-operations",
+        "//libraries/yaspl:var",
+    ],
+)
+
+yaspl_test(
+    name = "simplify-assigned-register-language-test",
+    size = "small",
+    srcs = ["simplify-assigned-register-language-test.yaspl"],
+    deps = [
+        ":assigned-register-language",
+        ":block-number",
+        ":lower-x86-64",
+        ":simplify-assigned-register-language",
+        ":simplify-assigned-register-language-x86-64",
+        "//libraries:yunit",
+        "//libraries/data:dict",
+        "//libraries/data:either",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:tuples",
+        "//libraries/yaspl:math-operations",
+    ],
+)
+
+yaspl_test(
+    name = "simplify-register-language-test",
+    size = "small",
+    srcs = ["simplify-register-language-test.yaspl"],
+    deps = [
+        ":block-number",
+        ":register-language",
+        ":simplify-register-language",
+        ":variant-info",
+        "//libraries:yunit",
+        "//libraries/data:bytes",
+        "//libraries/data:dict",
+        "//libraries/data:indexed-set",
+        "//libraries/data:list",
+        "//libraries/data:maybe",
+        "//libraries/data:tuples",
+        "//libraries/yaspl:math-operations",
+        "//libraries/yaspl:var",
     ],
 )
 
