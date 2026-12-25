@@ -230,6 +230,7 @@ yaspl_bootstrap_library(
     name = "optimize-intermediate",
     srcs = ["optimize-intermediate.yaspl"],
     deps = [
+        ":math-operations",
         ":var",
         "//libraries:intermediate-expression",
         "//libraries:intermediate-language",
@@ -237,10 +238,13 @@ yaspl_bootstrap_library(
         "//libraries:prim-names",
         "//libraries:prim-types",
         "//libraries:top-level-name",
+        "//libraries:variant-info",
         "//libraries/data:bytes",
         "//libraries/data:dict",
+        "//libraries/data:lifted-primitives",
         "//libraries/data:list",
         "//libraries/data:maybe",
+        "//libraries/data:set",
         "//libraries/data:tuples",
     ],
 )
