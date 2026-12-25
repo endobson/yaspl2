@@ -91,7 +91,9 @@
             reloc-call-indirect-inst reloc-return-call-indirect-inst
             reloc-const-i64-memory-addr-inst reloc-const-i64-table-index-inst
             reloc-global-get-inst reloc-global-set-inst
-            drop-inst select-inst)
+            drop-inst select-inst
+            count-wasm-instructions print-wasm-function
+            print-wasm-instruction print-wasm-instructions)
   (#:patterns function-type i32 i64 f32 f64 funcref
               funcref-reftype limits-min limits-min-max
               import function-import table-import memory-import global-import
@@ -1137,3 +1139,376 @@
      (if (= id target-id)
          (just payload)
          (find-wasm-section rest target-id))]))
+
+;; Human-readable WAT-style printer and recursive instruction counter for
+;; `Instruction` ASTs, including `reloc-*` variants.
+
+;; Count total instructions in `insts`, including structured `block`, `loop`,
+;; and `if` nodes plus every instruction nested inside their bodies.
+(define (count-wasm-instructions [insts : (List Instruction)]) : Int
+  (count-wasm-instructions* insts 0))
+
+(define (count-wasm-instructions* [insts : (List Instruction)] [acc : Int]) : Int
+  (case insts
+    [(empty) acc]
+    [(cons inst rest)
+     (match-define inner
+       (case inst
+         [(block-inst _ body) (count-wasm-instructions* body 0)]
+         [(loop-inst _ body) (count-wasm-instructions* body 0)]
+         [(if-inst _ then-body else-body)
+          (+ (count-wasm-instructions* then-body 0)
+             (count-wasm-instructions* else-body 0))]
+         [_ 0]))
+     (count-wasm-instructions* rest (+ acc (+ 1 inner)))]))
+
+;; Format a single instruction without a trailing newline.
+(define (print-wasm-instruction
+          [inst : Instruction]
+          [sym-name : (Int -> (Maybe Bytes))]
+          [func-name : (Int -> (Maybe Bytes))]) : Bytes
+  (bytes-append (jl->list (print-inst/jl inst 0 sym-name func-name))))
+
+;; Format a sequence of instructions, one per line (nested control flow indented by 2 spaces).
+(define (print-wasm-instructions
+          [insts : (List Instruction)]
+          [sym-name : (Int -> (Maybe Bytes))]
+          [func-name : (Int -> (Maybe Bytes))]) : Bytes
+  (bytes-append (jl->list (print-inst-list/jl insts 0 sym-name func-name))))
+
+;; Format a complete Wasm function header (params, locals) and indented instruction body.
+;; Assumes YASPL's closure ABI: all parameters are `i64` and the function returns `(result i64)`.
+(define (print-wasm-function
+          [name : Bytes]
+          [num-params : Int]
+          [locals : (List ValueType)]
+          [insts : (List Instruction)]
+          [sym-name : (Int -> (Maybe Bytes))]
+          [func-name : (Int -> (Maybe Bytes))]) : Bytes
+  (match-define params-jl
+    (if (<= num-params 0)
+        (ann (JoinList Bytes) (empty-jl))
+        (varargs append-jl*
+          (single-jl #" (param")
+          (format-param-types num-params (empty-jl))
+          (single-jl #")"))))
+  (match-define locals-jl
+    (case locals
+      [(empty) (ann (JoinList Bytes) (empty-jl))]
+      [_ (varargs append-jl* (single-jl #"  (local") (format-value-types locals) (single-jl #")\n"))]))
+  (bytes-append
+    (jl->list
+      (varargs append-jl*
+        (single-jl #"(func $")
+        (single-jl name)
+        params-jl
+        (single-jl #" (result i64)\n")
+        locals-jl
+        (print-inst-list/jl insts 2 sym-name func-name)
+        (single-jl #")\n")))))
+
+(define (format-param-types [n : Int] [acc : (JoinList Bytes)]) : (JoinList Bytes)
+  (if (<= n 0)
+      acc
+      (format-param-types (- n 1) (snoc-jl acc #" i64"))))
+
+(define (format-value-types [tys : (List ValueType)]) : (JoinList Bytes)
+  (format-value-types/loop tys (ann (JoinList Bytes) (empty-jl))))
+
+(define (format-value-types/loop [tys : (List ValueType)] [acc : (JoinList Bytes)])
+  : (JoinList Bytes)
+  (case tys
+    [(empty) acc]
+    [(cons ty rest)
+     (format-value-types/loop
+       rest
+       (snoc-jl (snoc-jl acc #" ") (value-type->bytes ty)))]))
+
+(define (value-type->bytes [ty : ValueType]) : Bytes
+  (case ty
+    [(i32) #"i32"]
+    [(i64) #"i64"]
+    [(f32) #"f32"]
+    [(f64) #"f64"]
+    [(funcref) #"funcref"]))
+
+(define (block-type->bytes [bt : BlockType]) : Bytes
+  (case bt
+    [(empty-block-type) #""]
+    [(value-block-type ty)
+     (bytes-append (varargs list #" (result " (value-type->bytes ty) #")"))]
+    [(type-index-block-type idx)
+     (bytes-append (varargs list #" (type " (integer->decimal-bytes idx) #")"))]))
+
+(define (spaces [n : Int]) : Bytes
+  (make-bytes/fill n (u8 #x20)))
+
+(define (format-memarg [align : Int] [offset : Int]) : Bytes
+  (bytes-append
+    (varargs list
+      (if (= offset 0)
+          #""
+          (bytes-append (varargs list #" offset=" (integer->decimal-bytes offset))))
+      #" align="
+      (integer->decimal-bytes (logical-shift-left 1 align)))))
+
+(define (format-sym [idx : Int] [sym-name : (Int -> (Maybe Bytes))]) : Bytes
+  (case (sym-name idx)
+    [(just name) (bytes-append (varargs list #"$" name))]
+    [(nothing) (bytes-append (varargs list #"sym:" (integer->decimal-bytes idx)))]))
+
+(define (format-func [idx : Int] [func-name : (Int -> (Maybe Bytes))]) : Bytes
+  (case (func-name idx)
+    [(just name) (bytes-append (varargs list #"$" name))]
+    [(nothing) (integer->decimal-bytes idx)]))
+
+(define (format-labels [labels : (List LiftedInt)]) : (JoinList Bytes)
+  (format-labels/loop labels (ann (JoinList Bytes) (empty-jl))))
+
+(define (format-labels/loop [labels : (List LiftedInt)] [acc : (JoinList Bytes)])
+  : (JoinList Bytes)
+  (case labels
+    [(empty) acc]
+    [(cons (lifted-int l) rest)
+     (format-labels/loop
+       rest
+       (snoc-jl (snoc-jl acc #" ") (integer->decimal-bytes l)))]))
+
+(define (print-inst-list/jl
+          [insts : (List Instruction)]
+          [indent : Int]
+          [sym-name : (Int -> (Maybe Bytes))]
+          [func-name : (Int -> (Maybe Bytes))]) : (JoinList Bytes)
+  (print-inst-list/jl-loop insts indent sym-name func-name (ann (JoinList Bytes) (empty-jl))))
+
+(define (print-inst-list/jl-loop
+          [insts : (List Instruction)]
+          [indent : Int]
+          [sym-name : (Int -> (Maybe Bytes))]
+          [func-name : (Int -> (Maybe Bytes))]
+          [acc : (JoinList Bytes)]) : (JoinList Bytes)
+  (case insts
+    [(empty) acc]
+    [(cons inst rest)
+     (print-inst-list/jl-loop
+       rest
+       indent
+       sym-name
+       func-name
+       (snoc-jl (append-jl acc (print-inst/jl inst indent sym-name func-name)) #"\n"))]))
+
+(define (print-inst/jl
+          [inst : Instruction]
+          [indent : Int]
+          [sym-name : (Int -> (Maybe Bytes))]
+          [func-name : (Int -> (Maybe Bytes))]) : (JoinList Bytes)
+  (match-define pad (spaces indent))
+  (case inst
+    [(block-inst bt body)
+     (varargs append-jl*
+       (single-jl pad)
+       (single-jl #"block")
+       (single-jl (block-type->bytes bt))
+       (single-jl #"\n")
+       (print-inst-list/jl body (+ indent 2) sym-name func-name)
+       (single-jl pad)
+       (single-jl #"end"))]
+    [(loop-inst bt body)
+     (varargs append-jl*
+       (single-jl pad)
+       (single-jl #"loop")
+       (single-jl (block-type->bytes bt))
+       (single-jl #"\n")
+       (print-inst-list/jl body (+ indent 2) sym-name func-name)
+       (single-jl pad)
+       (single-jl #"end"))]
+    [(if-inst bt then-body else-body)
+     (match-define else-jl
+       (case else-body
+         [(empty) (ann (JoinList Bytes) (empty-jl))]
+         [_
+          (varargs append-jl*
+            (single-jl pad)
+            (single-jl #"else\n")
+            (print-inst-list/jl else-body (+ indent 2) sym-name func-name))]))
+     (varargs append-jl*
+       (single-jl pad)
+       (single-jl #"if")
+       (single-jl (block-type->bytes bt))
+       (single-jl #"\n")
+       (print-inst-list/jl then-body (+ indent 2) sym-name func-name)
+       else-jl
+       (single-jl pad)
+       (single-jl #"end"))]
+    [(br-table-inst labels default)
+     (varargs append-jl*
+       (single-jl pad)
+       (single-jl #"br_table")
+       (format-labels labels)
+       (single-jl #" ")
+       (single-jl (integer->decimal-bytes default)))]
+    [_
+     (varargs append-jl*
+       (single-jl pad)
+       (single-jl (simple-inst->bytes inst sym-name func-name)))]))
+
+(define (simple-inst->bytes
+          [inst : Instruction]
+          [sym-name : (Int -> (Maybe Bytes))]
+          [func-name : (Int -> (Maybe Bytes))]) : Bytes
+  (case inst
+    [(const-i32-inst v)
+     (bytes-append (varargs list #"i32.const " (integer->decimal-bytes v)))]
+    [(const-i64-inst v)
+     (bytes-append (varargs list #"i64.const " (integer->decimal-bytes v)))]
+    [(eqz-i32-inst) #"i32.eqz"]
+    [(eq-i32-inst) #"i32.eq"]
+    [(ne-i32-inst) #"i32.ne"]
+    [(lt-s-i32-inst) #"i32.lt_s"]
+    [(lt-u-i32-inst) #"i32.lt_u"]
+    [(gt-s-i32-inst) #"i32.gt_s"]
+    [(gt-u-i32-inst) #"i32.gt_u"]
+    [(le-s-i32-inst) #"i32.le_s"]
+    [(le-u-i32-inst) #"i32.le_u"]
+    [(ge-s-i32-inst) #"i32.ge_s"]
+    [(ge-u-i32-inst) #"i32.ge_u"]
+    [(eqz-i64-inst) #"i64.eqz"]
+    [(eq-i64-inst) #"i64.eq"]
+    [(ne-i64-inst) #"i64.ne"]
+    [(lt-s-i64-inst) #"i64.lt_s"]
+    [(lt-u-i64-inst) #"i64.lt_u"]
+    [(gt-s-i64-inst) #"i64.gt_s"]
+    [(gt-u-i64-inst) #"i64.gt_u"]
+    [(le-s-i64-inst) #"i64.le_s"]
+    [(le-u-i64-inst) #"i64.le_u"]
+    [(ge-s-i64-inst) #"i64.ge_s"]
+    [(ge-u-i64-inst) #"i64.ge_u"]
+    [(add-i32-inst) #"i32.add"]
+    [(sub-i32-inst) #"i32.sub"]
+    [(mul-i32-inst) #"i32.mul"]
+    [(div-s-i32-inst) #"i32.div_s"]
+    [(div-u-i32-inst) #"i32.div_u"]
+    [(rem-s-i32-inst) #"i32.rem_s"]
+    [(rem-u-i32-inst) #"i32.rem_u"]
+    [(and-i32-inst) #"i32.and"]
+    [(or-i32-inst) #"i32.or"]
+    [(xor-i32-inst) #"i32.xor"]
+    [(shl-i32-inst) #"i32.shl"]
+    [(shr-s-i32-inst) #"i32.shr_s"]
+    [(shr-u-i32-inst) #"i32.shr_u"]
+    [(add-i64-inst) #"i64.add"]
+    [(sub-i64-inst) #"i64.sub"]
+    [(mul-i64-inst) #"i64.mul"]
+    [(div-s-i64-inst) #"i64.div_s"]
+    [(div-u-i64-inst) #"i64.div_u"]
+    [(rem-s-i64-inst) #"i64.rem_s"]
+    [(rem-u-i64-inst) #"i64.rem_u"]
+    [(and-i64-inst) #"i64.and"]
+    [(or-i64-inst) #"i64.or"]
+    [(xor-i64-inst) #"i64.xor"]
+    [(shl-i64-inst) #"i64.shl"]
+    [(shr-s-i64-inst) #"i64.shr_s"]
+    [(shr-u-i64-inst) #"i64.shr_u"]
+    [(wrap-i64-i32-inst) #"i32.wrap_i64"]
+    [(extend-i32-s-i64-inst) #"i64.extend_i32_s"]
+    [(extend-i32-u-i64-inst) #"i64.extend_i32_u"]
+    [(load-i32-inst align offset)
+     (bytes-append (varargs list #"i32.load" (format-memarg align offset)))]
+    [(load-i64-inst align offset)
+     (bytes-append (varargs list #"i64.load" (format-memarg align offset)))]
+    [(load8-u-i32-inst align offset)
+     (bytes-append (varargs list #"i32.load8_u" (format-memarg align offset)))]
+    [(load8-s-i64-inst align offset)
+     (bytes-append (varargs list #"i64.load8_s" (format-memarg align offset)))]
+    [(load8-u-i64-inst align offset)
+     (bytes-append (varargs list #"i64.load8_u" (format-memarg align offset)))]
+    [(load16-s-i64-inst align offset)
+     (bytes-append (varargs list #"i64.load16_s" (format-memarg align offset)))]
+    [(load16-u-i64-inst align offset)
+     (bytes-append (varargs list #"i64.load16_u" (format-memarg align offset)))]
+    [(load32-s-i64-inst align offset)
+     (bytes-append (varargs list #"i64.load32_s" (format-memarg align offset)))]
+    [(load32-u-i64-inst align offset)
+     (bytes-append (varargs list #"i64.load32_u" (format-memarg align offset)))]
+    [(store-i32-inst align offset)
+     (bytes-append (varargs list #"i32.store" (format-memarg align offset)))]
+    [(store-i64-inst align offset)
+     (bytes-append (varargs list #"i64.store" (format-memarg align offset)))]
+    [(store8-i32-inst align offset)
+     (bytes-append (varargs list #"i32.store8" (format-memarg align offset)))]
+    [(store8-i64-inst align offset)
+     (bytes-append (varargs list #"i64.store8" (format-memarg align offset)))]
+    [(store16-i64-inst align offset)
+     (bytes-append (varargs list #"i64.store16" (format-memarg align offset)))]
+    [(store32-i64-inst align offset)
+     (bytes-append (varargs list #"i64.store32" (format-memarg align offset)))]
+    [(memory-size-inst) #"memory.size"]
+    [(memory-grow-inst) #"memory.grow"]
+    [(local-get-inst idx)
+     (bytes-append (varargs list #"local.get " (integer->decimal-bytes idx)))]
+    [(local-set-inst idx)
+     (bytes-append (varargs list #"local.set " (integer->decimal-bytes idx)))]
+    [(local-tee-inst idx)
+     (bytes-append (varargs list #"local.tee " (integer->decimal-bytes idx)))]
+    [(global-get-inst idx)
+     (bytes-append (varargs list #"global.get " (integer->decimal-bytes idx)))]
+    [(global-set-inst idx)
+     (bytes-append (varargs list #"global.set " (integer->decimal-bytes idx)))]
+    [(unreachable-inst) #"unreachable"]
+    [(nop-inst) #"nop"]
+    [(br-inst idx)
+     (bytes-append (varargs list #"br " (integer->decimal-bytes idx)))]
+    [(br-if-inst idx)
+     (bytes-append (varargs list #"br_if " (integer->decimal-bytes idx)))]
+    [(return-inst) #"return"]
+    [(call-inst idx)
+     (bytes-append (varargs list #"call " (format-func idx func-name)))]
+    [(call-indirect-inst type-idx table-idx)
+     (bytes-append
+       (varargs list
+         #"call_indirect " (integer->decimal-bytes table-idx)
+         #" (type " (integer->decimal-bytes type-idx) #")"))]
+    [(return-call-inst idx)
+     (bytes-append (varargs list #"return_call " (format-func idx func-name)))]
+    [(return-call-indirect-inst type-idx table-idx)
+     (bytes-append
+       (varargs list
+         #"return_call_indirect " (integer->decimal-bytes table-idx)
+         #" (type " (integer->decimal-bytes type-idx) #")"))]
+    [(reloc-call-inst sym-idx _func-idx)
+     (bytes-append (varargs list #"call " (format-sym sym-idx sym-name)))]
+    [(reloc-return-call-inst sym-idx _func-idx)
+     (bytes-append (varargs list #"return_call " (format-sym sym-idx sym-name)))]
+    [(reloc-call-indirect-inst type-idx table-idx)
+     (bytes-append
+       (varargs list
+         #"call_indirect " (integer->decimal-bytes table-idx)
+         #" (type " (integer->decimal-bytes type-idx) #")"))]
+    [(reloc-return-call-indirect-inst type-idx table-idx)
+     (bytes-append
+       (varargs list
+         #"return_call_indirect " (integer->decimal-bytes table-idx)
+         #" (type " (integer->decimal-bytes type-idx) #")"))]
+    [(reloc-const-i64-memory-addr-inst sym-idx addend)
+     (bytes-append
+       (varargs list
+         #"i64.const &" (format-sym sym-idx sym-name)
+         (if (= addend 0)
+             #""
+             (bytes-append
+               (varargs list
+                 (if (> addend 0) #"+" #"")
+                 (integer->decimal-bytes addend))))))]
+    [(reloc-const-i64-table-index-inst sym-idx)
+     (bytes-append
+       (varargs list #"i64.const @table(" (format-sym sym-idx sym-name) #")"))]
+    [(reloc-global-get-inst sym-idx _global-idx)
+     (bytes-append (varargs list #"global.get " (format-sym sym-idx sym-name)))]
+    [(reloc-global-set-inst sym-idx _global-idx)
+     (bytes-append (varargs list #"global.set " (format-sym sym-idx sym-name)))]
+    [(drop-inst) #"drop"]
+    [(select-inst) #"select"]
+    [(block-inst _ _) (panic #"Internal error: block-inst handled in print-inst/jl")]
+    [(loop-inst _ _) (panic #"Internal error: loop-inst handled in print-inst/jl")]
+    [(if-inst _ _ _) (panic #"Internal error: if-inst handled in print-inst/jl")]
+    [(br-table-inst _ _) (panic #"Internal error: br-table-inst handled in print-inst/jl")]))

@@ -508,6 +508,7 @@ yaspl_bootstrap_library(
     name = "register-language-compiler",
     srcs = ["register-language-compiler.yaspl"],
     deps = [
+        ":assigned-register-language",
         ":chained-register-language",
         ":chained-register-language-to-x86-64",
         ":color-lowered-register-language",
@@ -519,6 +520,7 @@ yaspl_bootstrap_library(
         "//libraries/data:dict",
         "//libraries/data:either",
         "//libraries/data:tuples",
+        "//libraries/yaspl:var",
         "//libraries/yaspl:x86-64-assembly",
     ],
 )
