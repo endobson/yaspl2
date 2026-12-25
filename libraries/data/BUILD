@@ -459,6 +459,24 @@ yaspl_bootstrap_library(
     ],
 )
 
+yaspl_library(
+    name = "utf8",
+    srcs = ["utf8.yaspl"],
+    deps = [],
+)
+
+yaspl_test(
+    name = "utf8-test",
+    size = "small",
+    srcs = ["utf8-test.yaspl"],
+    deps = [
+        ":list",
+        ":maybe",
+        ":utf8",
+        "//libraries:yunit",
+    ],
+)
+
 test_suite(
     name = "package_tests",
     testonly = 0,
