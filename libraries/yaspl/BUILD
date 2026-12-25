@@ -234,6 +234,8 @@ yaspl_bootstrap_library(
         "//libraries:intermediate-expression",
         "//libraries:intermediate-language",
         "//libraries:module-signature",
+        "//libraries:prim-names",
+        "//libraries:prim-types",
         "//libraries:top-level-name",
         "//libraries/data:bytes",
         "//libraries/data:dict",
