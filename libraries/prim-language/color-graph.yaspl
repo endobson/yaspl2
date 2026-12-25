@@ -1,7 +1,6 @@
 #:module (color-graph)
 #:import {
   (bytes)
-  (data lifted-primitives)
   (dict)
   (either)
   (list)
@@ -40,7 +39,10 @@
       [graph : (Graph Var VertexData EdgeData)]
       [register-assignments : (List ColorTrace)]))
   (define-type CoalesceResult
-    (coalesce-result [coalesced : Boolean] [state : State])))
+    (coalesce-result [coalesced : Boolean] [state : State]))
+  (define-type BestVertex
+    (no-best)
+    (best-vertex [v : Var] [score : Int])))
 
 (define (initial-state [live-outs : (List (LiveOutState Reg))]) : State
   (state
@@ -172,18 +174,27 @@
                   (determine-color-traces (spill-once state))]))]))))
 
 (define (simplify-loop-start [state : State]) : State
-  (simplify-loop (non-move-related-vertices state) state))
+  (simplify-loop (simplifiable-vertices state) state))
 
 (define (simplify-loop
           [vertices : (Set Var)]
           [state : State]) : State
+  (match-define num-regs (num-valid-temporary-x86-64-registers))
   (case (set-split vertices)
     [(nothing) state]
     [(just (tuple2 v vertices))
-     (if (< (num-interfering-neighbors state v) (num-valid-temporary-x86-64-registers))
-         (simplify-loop
-           (set-union vertices (non-move-related-neighbors state v))
-           (remove-unconstrained-vertex state v))
+     (if (< (num-interfering-neighbors state v) num-regs)
+         (let ([neighbors (non-move-related-neighbors state v)])
+           (match-define state (remove-unconstrained-vertex state v))
+           (simplify-loop
+             (set-fold
+               neighbors
+               (lambda ([n : Var] [acc : (Set Var)]) : (Set Var)
+                 (if (< (num-interfering-neighbors state n) num-regs)
+                     (set-add acc n)
+                     acc))
+               vertices)
+             state))
          (simplify-loop vertices state))]))
 
 (define (coalesce-loop-start [state : State]) : CoalesceResult
@@ -207,15 +218,35 @@
            (coalesce-loop vertices coalesced state)])])]))
 
 (define (maybe-freeze [state : State]) : (Maybe State)
-  (case (arg-min (lambda ([v : Var]) (num-interfering-neighbors state v)) (move-related-vertices state))
-    [(nothing) (nothing)]
-    [(just v)
+  (case (graph-fold-vertices
+          (state-graph state)
+          (lambda ([v : Var] [_vd : VertexData] [best : BestVertex]) : BestVertex
+            (if (move-related-vertex? state v)
+                (let ([score (num-interfering-neighbors state v)])
+                  (case best
+                    [(no-best) (best-vertex v score)]
+                    [(best-vertex _ best-score)
+                     (if (< score best-score) (best-vertex v score) best)]))
+                best))
+          (no-best))
+    [(no-best) (nothing)]
+    [(best-vertex v _)
      (just (freeze state v))]))
 
 (define (spill-once [state : State]) : State
-  (case (arg-max (lambda ([v : Var]) (num-interfering-neighbors state v)) (non-move-related-vertices state))
-    [(nothing) (panic #"Cannot spill on empty state")]
-    [(just v)
+  (case (graph-fold-vertices
+          (state-graph state)
+          (lambda ([v : Var] [_vd : VertexData] [best : BestVertex]) : BestVertex
+            (if (move-related-vertex? state v)
+                best
+                (let ([score (num-interfering-neighbors state v)])
+                  (case best
+                    [(no-best) (best-vertex v score)]
+                    [(best-vertex _ best-score)
+                     (if (> score best-score) (best-vertex v score) best)]))))
+          (no-best))
+    [(no-best) (panic #"Cannot spill on empty state")]
+    [(best-vertex v _)
      (spill-vertex state v)]))
 
 (define (find-temporary-coalescable-neighbor [v : Var] [state : State]) : (Maybe Var)
@@ -228,23 +259,10 @@
             (lambda ([reg : X8664Register])
               (is-coalescable-fixed-edge state v reg))))
 
-
-(define [A] (arg-max [f : (A -> Int)] [elems : (Set A)]) : (Maybe A)
-  (case (set-split elems)
-    [(nothing) (nothing)]
-    [(just (tuple2 e elems)) (arg-max* f e (f e) elems)]))
-
-(define [A] (arg-max* [f : (A -> Int)] [e : A] [v : Int] [elems : (Set A)]) : (Maybe A)
-  (case (set-split elems)
-    [(nothing) (just e)]
-    [(just (tuple2 e2 elems))
-     (let ([v2 (f e2)])
-       (if (> v2 v)
-           (arg-max* f e2 v2 elems)
-           (arg-max* f e v elems)))]))
-
-(define [A] (arg-min [f : (A -> Int)] [elems : (Set A)]) : (Maybe A)
-  (arg-max (lambda ([x : A]) (- 0 (f x))) elems))
+(define (is-interference-edge? [_v : Var] [e : EdgeData]) : Boolean
+  (case e
+    [(move-edge) #f]
+    [(interference-edge) #t]))
 
 (define (num-interfering-neighbors [state : State] [v : Var]) : Int
   (match-define g (state-graph state))
@@ -259,53 +277,42 @@
     (case (graph-vertex-edges g v)
       [(nothing) (panic/int #"Bad vertex")]
       [(just edges)
-       (case
-         (dict-fold
-           edges
-           (lambda ([_v : Var] [e : EdgeData] [acc : LiftedInt]) : LiftedInt
-             (case e
-               [(move-edge) acc]
-               [(interference-edge)
-                (case acc
-                  [(lifted-int v) (lifted-int (+ 1 v))])]))
-           (lifted-int 0))
-         [(lifted-int v) v])])))
+       (dict-filter-count edges is-interference-edge?)])))
 
 (define (state-empty? [state : State]) : Boolean
-  (dict-empty? (graph-vertices (state-graph state))))
+  (graph-empty? (state-graph state)))
 
-(define (non-move-related-vertices [state : State]) : (Set Var)
-  (let ([g (state-graph state)])
-    (dict-fold
-      (graph-vertices g)
-      (lambda ([v : Var] [_vd : VertexData] [acc : (Set Var)]) : (Set Var)
-        (if (move-related-vertex? state v)
-            acc
-            (set-add acc v)))
-      (make-set var-cmp))))
+(define (simplifiable-vertices [state : State]) : (Set Var)
+  (match-define num-regs (num-valid-temporary-x86-64-registers))
+  (graph-fold-vertices
+    (state-graph state)
+    (lambda ([v : Var] [_vd : VertexData] [acc : (Set Var)]) : (Set Var)
+      (if (and (not (move-related-vertex? state v))
+               (< (num-interfering-neighbors state v) num-regs))
+          (set-add acc v)
+          acc))
+    (make-set var-cmp)))
+
+(define (is-move-edge? [_v : Var] [e : EdgeData]) : Boolean
+  (case e
+    [(move-edge) #t]
+    [(interference-edge) #f]))
 
 (define (move-related-vertices [state : State]) : (Set Var)
-  (let ([g (state-graph state)])
-    (dict-keys
-      (dict-filter
-        (graph-vertices g)
-        (lambda ([v : Var] [_vd : VertexData]) : Boolean
-          (move-related-vertex? state v))))))
+  (graph-fold-vertices
+    (state-graph state)
+    (lambda ([v : Var] [_vd : VertexData] [acc : (Set Var)]) : (Set Var)
+      (if (move-related-vertex? state v)
+          (set-add acc v)
+          acc))
+    (make-set var-cmp)))
 
 (define (move-related-vertex? [state : State] [v : Var]) : Boolean
-  (case (graph-vertex-edges (state-graph state) v)
-    [(nothing) (panic/boolean #"Bad vertex")]
-    [(just edges)
-     (case
-       (dict-find
-         edges
-         (lambda ([_v2 : Var] [e : EdgeData]) : (Maybe LiftedVoid)
-           (case e
-             [(move-edge) (just (lifted-void))]
-             [_ (nothing)])))
-       [(just _) #t]
-       [(nothing)
-        (not (set-empty? (fixed-move-neighbors v state)))])]))
+  (or (not (set-empty? (fixed-move-neighbors v state)))
+      (case (graph-vertex-edges (state-graph state) v)
+        [(nothing) (panic/boolean #"Bad vertex")]
+        [(just edges)
+         (dict-ormap edges is-move-edge?)])))
 
 (define (non-move-related-neighbors [state : State] [v : Var]) : (Set Var)
   (let ([g (state-graph state)])
@@ -337,20 +344,6 @@
   (case (graph-vertex-label (state-graph state) v)
     [(nothing) (panic #"Bad vertex: fixed-neighbors")]
     [(just (vertex-data _ move-neighbors)) move-neighbors]))
-
-
-(define (interfering-neighbors [state : State] [v : Var]) : (Set Var)
-  (let ([g (state-graph state)])
-    (case (graph-vertex-edges g v)
-      [(nothing) (panic #"Bad vertex")]
-      [(just edges)
-       (dict-fold
-         edges
-         (lambda ([v : Var] [e : EdgeData] [acc : (Set Var)]) : (Set Var)
-           (case e
-             [(move-edge) acc]
-             [(interference-edge) (set-add acc v)]))
-         (make-set var-cmp))])))
 
 
 (define (fixed-interfering-neighbors [state : State] [v : Var]) : (Set X8664Register)
@@ -393,19 +386,10 @@
         [(nothing) (panic #"Bad vertex")]
         [(just (vertex-data constraints _))
          (match-define vs (neighbors s v))
-         (match-define g
-           (set-fold
-             vs
-             (lambda ([v2 : Var] [g : (Graph Var VertexData EdgeData)])
-               (graph-remove-edge g v v2))
-             g))
-         (case (graph-remove-unconnected-vertex g v)
-           [(left _) (panic #"Bad graph")]
-           [(right g)
-            (state
-              g
-              (cons (trace-assignment (assign-free v vs constraints))
-                    trace))])])))
+         (state
+           (graph-remove-vertex g v)
+           (cons (trace-assignment (assign-free v vs constraints))
+                 trace))])))
 
 ;; This merges v1 into v2, keeping the v2 name
 (define (coalesce [s : State] [v1 : Var] [v2 : Var]) : State
@@ -481,102 +465,79 @@
   (case (graph-vertex-edges g v1)
     [(nothing) (panic #"Bad vertex")]
     [(just edges)
-     (match-define g
-       (dict-fold
-         edges
-         (lambda ([v : Var] [_ : EdgeData] [g : (Graph Var VertexData EdgeData)])
-           : (Graph Var VertexData EdgeData)
-           (graph-remove-edge g v1 v))
-         g))
-
+     (match-define g (graph-remove-vertex g v1))
      (match-define g
        (dict-fold
          edges
          (lambda ([v : Var] [e : EdgeData] [g : (Graph Var VertexData EdgeData)])
              : (Graph Var VertexData EdgeData)
-           (case (graph-update-vertex g v
-                   (lambda ([vd : VertexData])
-                     (case e
-                       [(interference-edge)
-                        (add-fixed-conflict vd reg)]
-                       [(move-edge)
-                        (add-fixed-move-neighbor vd reg)])))
+           (case (graph-vertex-label g v)
              [(nothing) (panic #"Bad vertex")]
-             [(just g) g]))
+             [(just (vertex-data conflicts move-neighbors))
+              (case e
+                [(interference-edge)
+                 (if (set-member? conflicts reg)
+                     g
+                     (case (graph-update-vertex g v
+                             (lambda ([vd : VertexData]) (add-fixed-conflict vd reg)))
+                       [(nothing) (panic #"Bad vertex")]
+                       [(just g) g]))]
+                [(move-edge)
+                 (if (or (set-member? conflicts reg) (set-member? move-neighbors reg))
+                     g
+                     (case (graph-update-vertex g v
+                             (lambda ([vd : VertexData]) (add-fixed-move-neighbor vd reg)))
+                       [(nothing) (panic #"Bad vertex")]
+                       [(just g) g]))])]))
          g))
-
-     (case (graph-remove-unconnected-vertex g v1)
-       [(left (nothing))
-        (panic
-          (bytes-append
-            (varargs list
-              #"Couldn't remove unconnected vertex it is not in the graph:\n"
-              (var->bytes v1))))]
-       [(left (just edges))
-        (panic
-          (bytes-append
-            (varargs list
-              #"Couldn't remove unconnected vertex it still has edges in the graph:\n"
-              (var->bytes v1)
-              #"\nEdges remain to :\n"
-              (bytes-append
-                (interleave
-                  (map var->bytes (set->list (dict-keys edges)))
-                  #" ")))))]
-       [(right g)
-        (state g (cons (trace-assignment (assign-fixed v1 reg)) trace))])]))
+     (state g (cons (trace-assignment (assign-fixed v1 reg)) trace))]))
 
 
 ;; TODO check that this is not move related
 (define (spill-vertex [s : State] [v : Var]) : State
   (match-define (state g trace) s)
-  (match-define vs (neighbors s v))
-  (match-define g
-    (set-fold
-      vs
-      (lambda ([v2 : Var] [g : (Graph Var VertexData EdgeData)])
-        (graph-remove-edge g v v2))
-      g))
   (case (graph-vertex-label g v)
     [(nothing) (panic #"Bad vertex")]
     [(just (vertex-data fixed-constraints _))
-     (case (graph-remove-unconnected-vertex g v)
-       [(left _) (panic #"Bad graph")]
-       [(right g)
-        (state
-          g
-          (cons (trace-assignment (assign-spill v vs fixed-constraints)) trace))])]))
+     (match-define vs (neighbors s v))
+     (state
+       (graph-remove-vertex g v)
+       (cons (trace-assignment (assign-spill v vs fixed-constraints)) trace))]))
 
 
+;; Pure George criterion for coalescing temporary v into precolored register reg:
+;; v must not interfere with reg, and every interfering neighbor of v must either
+;; already interfere with reg or have insignificant degree (< num-regs).
 (define (is-coalescable-fixed-edge [s : State] [v : Var] [reg : X8664Register]) : Boolean
   (match-define (state g _) s)
-
-  (< (+ (case (graph-vertex-edges g v)
-          [(nothing) (panic/int #"Bad vertex")]
-          [(just edges)
-           (case
-             (dict-fold
-               edges
-               (lambda ([v : Var] [e : EdgeData] [acc : LiftedInt]) : LiftedInt
-                 (case e
-                   [(move-edge) acc]
-                   [(interference-edge)
-                    (case (graph-vertex-label g v)
-                      [(nothing) (panic #"Bad vertex")]
-                      [(just (vertex-data fixed-regs _))
-                       (if (set-member? fixed-regs reg)
-                           acc
-                           (case acc
-                             [(lifted-int v) (lifted-int (+ 1 v))]))])]))
-               (lifted-int 0))
-             [(lifted-int v) v])])
-        (set-count (fixed-interfering-neighbors s v)))
-     (num-valid-temporary-x86-64-registers)))
+  (match-define num-regs (num-valid-temporary-x86-64-registers))
+  (and
+    (not (set-member? (fixed-interfering-neighbors s v) reg))
+    (case (graph-vertex-edges g v)
+      [(nothing) (panic/boolean #"Bad vertex")]
+      [(just edges)
+       (dict-andmap
+         edges
+         (lambda ([neighbor : Var] [e : EdgeData]) : Boolean
+           (case e
+             [(move-edge) #t]
+             [(interference-edge)
+              (case (graph-vertex-label g neighbor)
+                [(nothing) (panic/boolean #"Bad vertex")]
+                [(just (vertex-data fixed-regs _))
+                 (or (set-member? fixed-regs reg)
+                     (< (num-interfering-neighbors s neighbor) num-regs))])])))])))
 
 
+
+(define (has-interference-edge? [edges : (Dict Var EdgeData)] [v : Var]) : Boolean
+  (case (dict-ref edges v)
+    [(just (interference-edge)) #t]
+    [_ #f]))
 
 (define (is-coalescable-edge [s : State] [v1 : Var] [v2 : Var]) : Boolean
   (match-define (state g _) s)
+  (match-define num-regs (num-valid-temporary-x86-64-registers))
   (match-define fixed-count
     (case (graph-vertex-label g v1)
       [(nothing) (panic/int #"Bad vertex")]
@@ -584,15 +545,40 @@
        (case (graph-vertex-label g v2)
          [(nothing) (panic/int #"Bad vertex")]
          [(just (vertex-data regs2 _))
-          (set-count (set-union regs1 regs2))])]))
-  (< (+ fixed-count
-        (set-filter-count
-          (set-union
-            (interfering-neighbors s v1)
-            (interfering-neighbors s v2))
-          (lambda ([v : Var])
-            (>= (num-interfering-neighbors s v) (num-valid-temporary-x86-64-registers)))))
-     (num-valid-temporary-x86-64-registers)))
+          (+ (set-count regs1)
+             (set-filter-count regs2
+               (lambda ([r : X8664Register]) (not (set-member? regs1 r)))))])]))
+  (if (>= fixed-count num-regs)
+      #f
+      (case (graph-vertex-edges g v1)
+        [(nothing) (panic/boolean #"Bad vertex")]
+        [(just edges1)
+         (match-define count1
+           (dict-filter-count
+             edges1
+             (lambda ([v : Var] [e : EdgeData]) : Boolean
+               (and (is-interference-edge? v e)
+                    (>= (num-interfering-neighbors s v) num-regs)))))
+         (if (>= (+ fixed-count count1) num-regs)
+             #f
+             (case (graph-vertex-edges g v2)
+               [(nothing) (panic/boolean #"Bad vertex")]
+               [(just edges2)
+                (match-define count2
+                  (dict-filter-count
+                    edges2
+                    (lambda ([v : Var] [e : EdgeData]) : Boolean
+                      (and (is-interference-edge? v e)
+                           (and (not (has-interference-edge? edges1 v))
+                                (>= (num-interfering-neighbors s v) num-regs))))))
+                (< (+ fixed-count (+ count1 count2)) num-regs)]))])))
+
+;; Prefer caller-saved registers before callee-saved (rbx, r12, r13) to avoid
+;; clobbering callee-saved registers in functions that don't need them.
+(define (choose-register [unavailable : (Set X8664Register)]) : (Maybe X8664Register)
+  (findf
+    (lambda ([r : X8664Register]) (not (set-member? unavailable r)))
+    (preferred-temporary-x86-64-registers)))
 
 (define (select-loop-start [trace : (List ColorTrace)])
   : (Either (Set Var) (Dict Var X8664Register))
@@ -620,15 +606,13 @@
      (select-loop trace (dict-add acc v1 (just reg)))]
     [(cons (trace-assignment (assign-free v con fixed-con)) trace)
      (match-define acc (select-loop trace acc))
-     (case (set-elem
-             (set-difference
-               (valid-temporary-x86-64-registers)
-               (set-add-all
-                 fixed-con
-                 (filter-map
-                   (lambda ([v : Var]) : (Maybe X8664Register)
-                     (dict-ref/panic acc v))
-                   (set->list con)))))
+     (case (choose-register
+             (set-add-all
+               fixed-con
+               (filter-map
+                 (lambda ([v : Var]) : (Maybe X8664Register)
+                   (dict-ref/panic acc v))
+                 (set->list con))))
        [(nothing) (panic #"Bad assign-free 2")]
        [reg
         (dict-add acc v reg)])]
@@ -637,15 +621,13 @@
      (dict-add
        acc
        v
-       (set-elem
-         (set-difference
-           (valid-temporary-x86-64-registers)
-           (set-add-all
-             fixed-con
-             (filter-map
-               (lambda ([v : Var]) : (Maybe X8664Register)
-                 (dict-ref/panic acc v))
-               (set->list con))))))]))
+       (choose-register
+         (set-add-all
+           fixed-con
+           (filter-map
+             (lambda ([v : Var]) : (Maybe X8664Register)
+               (dict-ref/panic acc v))
+             (set->list con)))))]))
 
 (define (color-trace->bytes [v : ColorTrace]) : Bytes
   (case v
