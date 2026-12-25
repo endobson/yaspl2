@@ -10,6 +10,7 @@
   {(intermediate-language)
     {#:types
       [ConstantDefinition i:ConstantDefinition]
+      ConstantVariantField
       [FunctionDefinition i:FunctionDefinition]
       [Module i:Module]}
     {#:values
@@ -18,8 +19,11 @@
     {#:patterns
       bytes-constant
       closure-constant
+      cvf-int
+      cvf-symbol
       function-definition
       trivial-variant-constant
+      variant-constant
       variant-descriptor-constant}}
   (join-list)
   (list)
@@ -116,6 +120,7 @@
     [(bytes-constant name _) name]
     [(variant-descriptor-constant name _ _ _) name]
     [(trivial-variant-constant name _ _) name]
+    [(variant-constant name _ _ _) name]
     [(closure-constant name _) name]))
 
 (define (collect-defined-func-set
@@ -214,12 +219,25 @@
      (right (scan-add-const-ref vname-name def-consts rs))]
     [(trivial-variant-constant _ desc-name _)
      (right (scan-add-const-ref desc-name def-consts rs))]
+    [(variant-constant _ desc-name _ fields)
+     (right (scan-variant-fields fields def-consts (scan-add-const-ref desc-name def-consts rs)))]
     [(closure-constant _ fun-name)
      (scan-add-func-ref
        fun-name
        (nothing)
        def-funcs
        (scan-add-const-ref (trivial-closure-variant-descriptor-name) def-consts rs))]))
+
+(define (scan-variant-fields
+          [fields : (List ConstantVariantField)]
+          [def-consts : (Set TopLevelName)]
+          [rs : RefScan]) : RefScan
+  (case fields
+    [(empty) rs]
+    [(cons (cvf-int _) rest)
+     (scan-variant-fields rest def-consts rs)]
+    [(cons (cvf-symbol sym) rest)
+     (scan-variant-fields rest def-consts (scan-add-const-ref sym def-consts rs))]))
 
 (define (scan-constants
           [consts : (List i:ConstantDefinition)]
@@ -462,6 +480,7 @@
     [(bytes-constant _ val) (+ 16 (bytes-length val))]
     [(variant-descriptor-constant _ _ _ _) 24]
     [(trivial-variant-constant _ _ _) 8]
+    [(variant-constant _ _ _ fields) (* 8 (+ 1 (length fields)))]
     [(closure-constant _ _) 16]))
 
 (define (emit-defined-const-syms
@@ -497,6 +516,33 @@
     [(just v) (right v)]
     [(nothing)
      (left (bytes-append (varargs list #"Unknown " kind #": " (format-top-level-name name))))]))
+
+(define (build-variant-constant-fields
+          [fields : (List ConstantVariantField)]
+          [offset : Int]
+          [const-syms : (Dict TopLevelName LiftedInt)]
+          [rev-chunks : (List Bytes)]
+          [rev-relocs : (List WasmRelocation)])
+  : (Either Bytes (Tuple2 (List Bytes) (List WasmRelocation)))
+  (case fields
+    [(empty) (right (tuple2 (reverse rev-chunks) (reverse rev-relocs)))]
+    [(cons (cvf-int v) rest)
+     (build-variant-constant-fields
+       rest
+       (+ offset 8)
+       const-syms
+       (cons (bytes/s64-le v) rev-chunks)
+       rev-relocs)]
+    [(cons (cvf-symbol sym) rest)
+     (case (lookup-top-level-int const-syms #"constant" sym)
+       [(left err) (left err)]
+       [(right (lifted-int field-sym))
+        (build-variant-constant-fields
+          rest
+          (+ offset 8)
+          const-syms
+          (cons (make-bytes 8) rev-chunks)
+          (cons (wasm-relocation (r-wasm-memory-addr-i64) offset field-sym 0) rev-relocs))])]))
 
 (define (build-constant-segment
           [c : i:ConstantDefinition]
@@ -536,6 +582,26 @@
             0
             (make-bytes 8)
             (varargs list (wasm-relocation (r-wasm-memory-addr-i64) 0 desc-sym (u8->s64 tag)))))])]
+    [(variant-constant name desc-name tag fields)
+     (match-define mangled (mangle-top-level-name name))
+     (case (lookup-top-level-int const-syms #"constant" desc-name)
+       [(left err) (left err)]
+       [(right (lifted-int desc-sym))
+        (case (build-variant-constant-fields
+                fields
+                8
+                const-syms
+                (varargs list (make-bytes 8))
+                (varargs list (wasm-relocation (r-wasm-memory-addr-i64) 0 desc-sym (u8->s64 tag))))
+          [(left err) (left err)]
+          [(right (tuple2 chunks relocs))
+           (right
+             (wasm-object-data-segment
+               (bytes-append (varargs list #".rodata." mangled))
+               3
+               0
+               (bytes-append chunks)
+               relocs))])])]
     [(closure-constant name fun-name)
      (match-define mangled (mangle-top-level-name name))
      (case (lookup-top-level-int const-syms #"constant" (trivial-closure-variant-descriptor-name))

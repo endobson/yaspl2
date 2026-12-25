@@ -7,7 +7,9 @@
   (intermediate-language)
   (list)
   (maybe)
+  (module-name)
   (module-signature)
+  (numbers)
   (prim)
   (prim-names)
   (prim-types)
@@ -15,6 +17,7 @@
   (top-level-name)
   (tuples)
   (variant-info)
+  (yaspl mangle-names)
   (yaspl math-operations)
   (yaspl var)
 }
@@ -36,6 +39,13 @@
     (av-local [v : Var])
     (av-trivial-variant [tag : U8])
     (av-variant [tag : U8] [fields : (List Expression)]))
+  (define-type HoistState
+    (hoist-state
+      [mod-name : ModName]
+      [existing-names : (Set TopLevelName)]
+      [dedup : (Dict Bytes TopLevelName)]
+      [rev-constants : (List ConstantDefinition)]
+      [next-id : Int]))
   )
 
 (define (make-optimize-environment [mod : Module]) : OptimizeEnvironment
@@ -107,9 +117,14 @@
 
 (define (optimize-intermediate-module [mod : Module]) : Module
   (match-define (module name imports exports definitions constants static-info) mod)
+  (match-define opt-defs
+    (optimize-function-definitions definitions (make-optimize-environment mod)))
+  (match-define (tuple2 hoisted-defs new-consts)
+    (hoist-module-constants name constants opt-defs))
   (module name imports exports
-          (optimize-function-definitions definitions (make-optimize-environment mod))
-          constants static-info))
+          hoisted-defs
+          (append constants new-consts)
+          static-info))
 
 (define (optimize-function-definitions [functions : (List FunctionDefinition)]
                                        [env : OptimizeEnvironment])
@@ -753,3 +768,360 @@
                                         (fallback)))))))))]
        [_ (fallback)])]
     [_ (fallback)]))
+
+;; Bottom-up hoisting of immutable constant `make-variant-expr` trees into module-private
+;; `.rodata` constants (`variant-constant` / `trivial-variant-constant`), with deduplication.
+;; Runs after core IR simplification and scalar replacement so eliminated temporaries do
+;; not bloat `.rodata`.
+(define (hoist-module-constants
+          [mod-name : ModName]
+          [existing-consts : (List ConstantDefinition)]
+          [defs : (List FunctionDefinition)])
+  : (Tuple2 (List FunctionDefinition) (List ConstantDefinition))
+  (match-define const-names
+    (foldl
+      (lambda ([c : ConstantDefinition] [acc : (Set TopLevelName)])
+        (set-add acc (hoist-constant-def-name c)))
+      existing-consts
+      (ann (Set TopLevelName) (make-set top-level-name-cmp))))
+  (match-define existing-names
+    (foldl
+      (lambda ([f : FunctionDefinition] [acc : (Set TopLevelName)])
+        (set-add acc (function-definition-name f)))
+      defs
+      const-names))
+  (match-define st0
+    (hoist-state
+      mod-name
+      existing-names
+      (ann (Dict Bytes TopLevelName) (make-dict bytes-cmp))
+      (ann (List ConstantDefinition) (empty))
+      0))
+  (match-define (tuple2 hoisted-defs st1) (hoist-function-defs defs st0))
+  (case st1
+    [(hoist-state _ _ _ rev-consts _)
+     (tuple2 hoisted-defs (reverse rev-consts))]))
+
+(define (hoist-constant-def-name [c : ConstantDefinition]) : TopLevelName
+  (case c
+    [(closure-constant name _) name]
+    [(bytes-constant name _) name]
+    [(variant-descriptor-constant name _ _ _) name]
+    [(trivial-variant-constant name _ _) name]
+    [(variant-constant name _ _ _) name]))
+
+(define (hoist-function-defs
+          [defs : (List FunctionDefinition)]
+          [st : HoistState]) : (Tuple2 (List FunctionDefinition) HoistState)
+  (case defs
+    [(empty) (tuple2 (empty) st)]
+    [(cons f rest)
+     (case f
+       [(function-definition name ftype args free-vars next-var body)
+        (match-define (tuple2 h-body st1)
+          (hoist-expr body (ann (Dict Var TopLevelName) (make-dict var-cmp)) st))
+        (match-define (tuple2 h-rest st2) (hoist-function-defs rest st1))
+        (tuple2
+          (cons (function-definition name ftype args free-vars next-var h-body) h-rest)
+          st2)])]))
+
+(define (hoist-exprs
+          [es : (List Expression)]
+          [const-locals : (Dict Var TopLevelName)]
+          [st : HoistState]) : (Tuple2 (List Expression) HoistState)
+  (case es
+    [(empty) (tuple2 (empty) st)]
+    [(cons e rest)
+     (match-define (tuple2 he st1) (hoist-expr e const-locals st))
+     (match-define (tuple2 hrest st2) (hoist-exprs rest const-locals st1))
+     (tuple2 (cons he hrest) st2)]))
+
+(define (hoist-variant-clauses
+          [clauses : (List VariantCaseClause)]
+          [const-locals : (Dict Var TopLevelName)]
+          [st : HoistState]) : (Tuple2 (List VariantCaseClause) HoistState)
+  (case clauses
+    [(empty) (tuple2 (empty) st)]
+    [(cons (variant-case-clause tag vars body) rest)
+     (match-define (tuple2 h-body st1) (hoist-expr body const-locals st))
+     (match-define (tuple2 h-rest st2) (hoist-variant-clauses rest const-locals st1))
+     (tuple2 (cons (variant-case-clause tag vars h-body) h-rest) st2)]))
+
+(define (hoist-expr
+          [expr : Expression]
+          [const-locals : (Dict Var TopLevelName)]
+          [st : HoistState]) : (Tuple2 Expression HoistState)
+  (case expr
+    [(int-literal _) (tuple2 expr st)]
+    [(boolean-literal _) (tuple2 expr st)]
+    [(local-var-expr _) (tuple2 expr st)]
+    [(global-var-expr _) (tuple2 expr st)]
+    [(if-expr c t f)
+     (match-define (tuple2 hc st1) (hoist-expr c const-locals st))
+     (match-define (tuple2 ht st2) (hoist-expr t const-locals st1))
+     (match-define (tuple2 hf st3) (hoist-expr f const-locals st2))
+     (tuple2 (if-expr hc ht hf) st3)]
+    [(begin-expr es last)
+     (match-define (tuple2 hes st1) (hoist-exprs es const-locals st))
+     (match-define (tuple2 hlast st2) (hoist-expr last const-locals st1))
+     (tuple2 (begin-expr hes hlast) st2)]
+    [(create-closure-expr fun-name args)
+     (match-define (tuple2 hargs st1) (hoist-exprs args const-locals st))
+     (tuple2 (create-closure-expr fun-name hargs) st1)]
+    [(call-closure-expr tail op args)
+     (match-define (tuple2 hop st1) (hoist-expr op const-locals st))
+     (match-define (tuple2 hargs st2) (hoist-exprs args const-locals st1))
+     (tuple2 (call-closure-expr tail hop hargs) st2)]
+    [(call-function-expr tail fun-name args)
+     (match-define (tuple2 hargs st1) (hoist-exprs args const-locals st))
+     (tuple2 (call-function-expr tail fun-name hargs) st1)]
+    [(let-expr name e body)
+     (match-define (tuple2 he st1) (hoist-expr e const-locals st))
+     (case (unwrap-no-op-casts he)
+       [(global-var-expr sym)
+        (match-define inner-locals (dict-set const-locals name sym))
+        (match-define (tuple2 hbody st2) (hoist-expr body inner-locals st1))
+        (if (set-member? (expr-local-refs hbody) name)
+            (tuple2 (let-expr name he hbody) st2)
+            (tuple2 hbody st2))]
+       [_
+        (match-define (tuple2 hbody st2) (hoist-expr body const-locals st1))
+        (tuple2 (let-expr name he hbody) st2)])]
+    [(int-case-expr scrut (int-case-clause val body) (default-case-clause def))
+     (match-define (tuple2 hscrut st1) (hoist-expr scrut const-locals st))
+     (match-define (tuple2 hbody st2) (hoist-expr body const-locals st1))
+     (match-define (tuple2 hdef st3) (hoist-expr def const-locals st2))
+     (tuple2
+       (int-case-expr hscrut (int-case-clause val hbody) (default-case-clause hdef))
+       st3)]
+    [(bytes-case-expr scrut (bytes-case-clause val body) (default-case-clause def))
+     (match-define (tuple2 hscrut st1) (hoist-expr scrut const-locals st))
+     (match-define (tuple2 hbody st2) (hoist-expr body const-locals st1))
+     (match-define (tuple2 hdef st3) (hoist-expr def const-locals st2))
+     (tuple2
+       (bytes-case-expr hscrut (bytes-case-clause val hbody) (default-case-clause hdef))
+       st3)]
+    [(variant-case-expr scrut clauses def)
+     (match-define (tuple2 hscrut st1) (hoist-expr scrut const-locals st))
+     (match-define (tuple2 hclauses st2) (hoist-variant-clauses clauses const-locals st1))
+     (case def
+       [(nothing)
+        (tuple2 (variant-case-expr hscrut hclauses (nothing)) st2)]
+       [(just (default-case-clause d))
+        (match-define (tuple2 hd st3) (hoist-expr d const-locals st2))
+        (tuple2 (variant-case-expr hscrut hclauses (just (default-case-clause hd))) st3)])]
+    [(bytes-length-expr b)
+     (match-define (tuple2 hb st1) (hoist-expr b const-locals st))
+     (tuple2 (bytes-length-expr hb) st1)]
+    [(bytes-ref-expr b off)
+     (match-define (tuple2 hb st1) (hoist-expr b const-locals st))
+     (match-define (tuple2 hoff st2) (hoist-expr off const-locals st1))
+     (tuple2 (bytes-ref-expr hb hoff) st2)]
+    [(bytes-set!-expr b off val)
+     (match-define (tuple2 hb st1) (hoist-expr b const-locals st))
+     (match-define (tuple2 hoff st2) (hoist-expr off const-locals st1))
+     (match-define (tuple2 hval st3) (hoist-expr val const-locals st2))
+     (tuple2 (bytes-set!-expr hb hoff hval) st3)]
+    [(prim-numeric-bin-op op l r)
+     (match-define (tuple2 hl st1) (hoist-expr l const-locals st))
+     (match-define (tuple2 hr st2) (hoist-expr r const-locals st1))
+     (tuple2 (prim-numeric-bin-op op hl hr) st2)]
+    [(prim-comparison-bin-op op l r)
+     (match-define (tuple2 hl st1) (hoist-expr l const-locals st))
+     (match-define (tuple2 hr st2) (hoist-expr r const-locals st1))
+     (tuple2 (prim-comparison-bin-op op hl hr) st2)]
+    [(prim-logical-bin-op op l r)
+     (match-define (tuple2 hl st1) (hoist-expr l const-locals st))
+     (match-define (tuple2 hr st2) (hoist-expr r const-locals st1))
+     (tuple2 (prim-logical-bin-op op hl hr) st2)]
+    [(prim-logical-unary-op op inner)
+     (match-define (tuple2 hi st1) (hoist-expr inner const-locals st))
+     (tuple2 (prim-logical-unary-op op hi) st1)]
+    [(make-variant-expr info fields)
+     (match-define (tuple2 hfields st1) (hoist-exprs fields const-locals st))
+     (case (extract-constant-variant-fields hfields const-locals)
+       [(nothing)
+        (tuple2 (make-variant-expr info hfields) st1)]
+       [(just const-fields)
+        (case info
+          [(variant-construction-info tag desc-name indices)
+           (case const-fields
+             [(empty)
+              (match-define (tuple2 sym st2) (intern-trivial-variant desc-name tag st1))
+              (tuple2 (global-var-expr sym) st2)]
+             [_
+              (case (permute-fields-to-runtime const-fields indices)
+                [(nothing)
+                 (tuple2 (make-variant-expr info hfields) st1)]
+                [(just runtime-fields)
+                 (match-define (tuple2 sym st2)
+                   (intern-variant-constant desc-name tag runtime-fields st1))
+                 (tuple2 (global-var-expr sym) st2)])])])])]
+    [(variant-field-ref-expr target idx info)
+     (match-define (tuple2 ht st1) (hoist-expr target const-locals st))
+     (tuple2 (variant-field-ref-expr ht idx info) st1)]
+    [(no-op-cast-op src dest inner)
+     (match-define (tuple2 hi st1) (hoist-expr inner const-locals st))
+     (tuple2 (no-op-cast-op src dest hi) st1)]
+    [(halt-expr) (tuple2 expr st)]
+    [(join-expr _) (tuple2 expr st)]
+    [(join-point-expr v e body)
+     (match-define (tuple2 he st1) (hoist-expr e const-locals st))
+     (match-define (tuple2 hbody st2) (hoist-expr body const-locals st1))
+     (tuple2 (join-point-expr v he hbody) st2)]))
+
+(define (extract-constant-variant-fields
+          [fields : (List Expression)]
+          [const-locals : (Dict Var TopLevelName)]) : (Maybe (List ConstantVariantField))
+  (case fields
+    [(empty) (just (empty))]
+    [(cons f rest)
+     (case (extract-constant-variant-field f const-locals)
+       [(nothing) (nothing)]
+       [(just cf)
+        (case (extract-constant-variant-fields rest const-locals)
+          [(nothing) (nothing)]
+          [(just crest) (just (cons cf crest))])])]))
+
+(define (extract-constant-variant-field
+          [f : Expression]
+          [const-locals : (Dict Var TopLevelName)]) : (Maybe ConstantVariantField)
+  (case (unwrap-no-op-casts f)
+    [(int-literal v) (just (cvf-int v))]
+    [(boolean-literal b) (just (cvf-int (if b 1 0)))]
+    [(global-var-expr sym) (just (cvf-symbol sym))]
+    [(local-var-expr v)
+     (case (dict-ref const-locals v)
+       [(just sym) (just (cvf-symbol sym))]
+       [(nothing) (nothing)])]
+    [_ (nothing)]))
+
+(define (find-source-index-for-runtime
+          [indices : (List LiftedInt)]
+          [target-runtime : Int]
+          [source-idx : Int]) : (Maybe LiftedInt)
+  (case indices
+    [(empty) (nothing)]
+    [(cons (lifted-int ridx) rest)
+     (if (= ridx target-runtime)
+         (just (lifted-int source-idx))
+         (find-source-index-for-runtime rest target-runtime (+ source-idx 1)))]))
+
+(define (permute-fields-to-runtime/loop
+          [fields : (List ConstantVariantField)]
+          [indices : (List LiftedInt)]
+          [runtime-idx : Int]
+          [total : Int]) : (Maybe (List ConstantVariantField))
+  (if (>= runtime-idx total)
+      (just (empty))
+      (case (find-source-index-for-runtime indices runtime-idx 0)
+        [(nothing) (nothing)]
+        [(just (lifted-int src-idx))
+         (case (list-ref fields src-idx)
+           [(nothing) (nothing)]
+           [(just cf)
+            (case (permute-fields-to-runtime/loop fields indices (+ runtime-idx 1) total)
+              [(nothing) (nothing)]
+              [(just rest) (just (cons cf rest))])])])))
+
+(define (permute-fields-to-runtime
+          [fields : (List ConstantVariantField)]
+          [indices : (List LiftedInt)]) : (Maybe (List ConstantVariantField))
+  (permute-fields-to-runtime/loop fields indices 0 (length fields)))
+
+(define (encode-variant-field-key [f : ConstantVariantField]) : Bytes
+  (case f
+    [(cvf-int v)
+     (bytes-append (varargs list #"I" (bytes/s64-le v)))]
+    [(cvf-symbol sym)
+     (match-define mangled (mangle-top-level-name sym))
+     (bytes-append
+       (varargs list
+         #"S"
+         (integer->decimal-bytes (bytes-length mangled))
+         #":"
+         mangled))]))
+
+(define (variant-hoist-key
+          [desc-name : TopLevelName]
+          [tag : U8]
+          [runtime-fields : (List ConstantVariantField)]) : Bytes
+  (match-define desc-bytes (mangle-top-level-name desc-name))
+  (bytes-append
+    (varargs list
+      #"V"
+      (integer->decimal-bytes (bytes-length desc-bytes))
+      #":"
+      desc-bytes
+      #":"
+      (integer->decimal-bytes (u8->s64 tag))
+      #":"
+      (bytes-append (map encode-variant-field-key runtime-fields)))))
+
+(define (fresh-hoisted-variant-name [st : HoistState]) : (Tuple2 TopLevelName HoistState)
+  (case st
+    [(hoist-state mod-name existing dedup rev-consts next-id)
+     (match-define candidate
+       (top-level-name
+         mod-name
+         (bytes-append (varargs list #"hoisted-variant-" (integer->decimal-bytes next-id)))))
+     (if (set-member? existing candidate)
+         (fresh-hoisted-variant-name
+           (hoist-state mod-name existing dedup rev-consts (+ next-id 1)))
+         (tuple2
+           candidate
+           (hoist-state mod-name (set-add existing candidate) dedup rev-consts (+ next-id 1))))]))
+
+(define (intern-trivial-variant
+          [desc-name : TopLevelName]
+          [tag : U8]
+          [st : HoistState]) : (Tuple2 TopLevelName HoistState)
+  (match-define desc-bytes (mangle-top-level-name desc-name))
+  (match-define key
+    (bytes-append
+      (varargs list
+        #"T"
+        (integer->decimal-bytes (bytes-length desc-bytes))
+        #":"
+        desc-bytes
+        #":"
+        (integer->decimal-bytes (u8->s64 tag)))))
+  (case st
+    [(hoist-state _ _ dedup _ _)
+     (case (dict-ref dedup key)
+       [(just sym) (tuple2 sym st)]
+       [(nothing)
+        (match-define (tuple2 name st1) (fresh-hoisted-variant-name st))
+        (case st1
+          [(hoist-state mod-name existing d rev-consts next-id)
+           (tuple2
+             name
+             (hoist-state
+               mod-name
+               existing
+               (dict-set d key name)
+               (cons (trivial-variant-constant name desc-name tag) rev-consts)
+               next-id))])])]))
+
+(define (intern-variant-constant
+          [desc-name : TopLevelName]
+          [tag : U8]
+          [runtime-fields : (List ConstantVariantField)]
+          [st : HoistState]) : (Tuple2 TopLevelName HoistState)
+  (match-define key (variant-hoist-key desc-name tag runtime-fields))
+  (case st
+    [(hoist-state _ _ dedup _ _)
+     (case (dict-ref dedup key)
+       [(just sym) (tuple2 sym st)]
+       [(nothing)
+        (match-define (tuple2 name st1) (fresh-hoisted-variant-name st))
+        (case st1
+          [(hoist-state mod-name existing d rev-consts next-id)
+           (tuple2
+             name
+             (hoist-state
+               mod-name
+               existing
+               (dict-set d key name)
+               (cons (variant-constant name desc-name tag runtime-fields) rev-consts)
+               next-id))])])]))
