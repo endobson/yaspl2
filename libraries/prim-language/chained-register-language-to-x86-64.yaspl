@@ -76,6 +76,7 @@
       cmpb
       cmpq
       [cx a:cx]
+      decq
       [di a:di]
       [dil a:dil]
       [dl a:dl]
@@ -93,6 +94,7 @@
       imm8
       imulq
       imulq/imm*
+      incq
       instruction-fragment
       je
       jg
@@ -106,6 +108,7 @@
       mem
       movb
       movd
+      movl/imm32
       movq
       movq/imm*
       movw
@@ -191,6 +194,7 @@
       [syscall a:syscall]
       test
       ud2
+      xorl
       xorq
     }
   }
@@ -313,8 +317,14 @@
 
 (define (convert-instruction [i : (Instruction X8664Register)]) : (JoinList a:Instruction)
   (case i
+    [(int-literal (rsp) v)
+     (single-jl (movq/imm* v (a:rsp)))]
     [(int-literal r v)
-     (single-jl (movq/imm* v (convert-register r)))]
+     (if (= v 0)
+         (single-jl (xorl (convert-register/32 r) (convert-register/32 r)))
+         (if (and (> v 0) (<= v #xFFFFFFFF))
+             (single-jl (movl/imm32 (u32 v) (convert-register/32 r)))
+             (single-jl (movq/imm* v (convert-register r)))))]
     [(symbol-address r sym)
      (single-jl (leaq/rip-rel sym (convert-register r)))]
     ;; TODO check that the registers are sensible for function calls
@@ -419,11 +429,15 @@
     [(numeric-op-inst out (add-op) in)
      (single-jl (addq (r64mi-reg (convert-register in)) (r64m-reg (convert-register out))))]
     [(numeric-op-immediate out (add-op) v)
-     (single-jl (addq (r64mi-imm-s32* v) (r64m-reg (convert-register out))))]
+     (if (= 1 (s32->s64 v))
+         (single-jl (incq (convert-register out)))
+         (single-jl (addq (r64mi-imm-s32* v) (r64m-reg (convert-register out)))))]
     [(numeric-op-inst out (sub-op) in)
      (single-jl (subq (r64mi-reg (convert-register in)) (convert-register out)))]
     [(numeric-op-immediate out (sub-op) v)
-     (single-jl (subq (r64mi-imm-s32* v) (convert-register out)))]
+     (if (= 1 (s32->s64 v))
+         (single-jl (decq (convert-register out)))
+         (single-jl (subq (r64mi-imm-s32* v) (convert-register out))))]
     [(numeric-op-inst out (mult-op) in)
      (single-jl (imulq (convert-register in) (convert-register out)))]
     [(numeric-op-immediate out (mult-op) v)
@@ -481,7 +495,9 @@
        (movzbq (r8m-reg (convert-register/8 out)) (convert-register out)))]
     [(comparison-op-immediate out op left right)
      (varargs join-list
-       (cmpq (r64mi-imm-s32* right) (r64m-reg (convert-register left)))
+       (if (= 0 (s32->s64 right))
+           (test (convert-register left) (convert-register left))
+           (cmpq (r64mi-imm-s32* right) (r64m-reg (convert-register left))))
        (case op
          [(equal-op) (sete (convert-register/8 out))]
          [(not-equal-op) (setne (convert-register/8 out))]
@@ -544,13 +560,21 @@
        (je (make-block-label block-prefix t-block-num)))]
     [(c:cond-jump (comparison-condition c (compare-s64 reg-mem1 reg-imm2)) t-block-num)
      (varargs join-list
-       (cmpq
-         (case reg-imm2
-           [(reg-or-s32-reg r) (r64mi-reg (convert-register r))]
-           [(reg-or-s32-s32 imm) (r64mi-imm-s32* imm)])
-         (case reg-mem1
-           [(compare-mem-arg-val r) (r64m-reg (convert-register r))]
-           [(compare-mem-arg-ptr r) (r64m-mem (mem (convert-register r) 0))]))
+       (case reg-mem1
+         [(compare-mem-arg-val r)
+          (case reg-imm2
+            [(reg-or-s32-s32 imm)
+             (if (= 0 (s32->s64 imm))
+                 (test (convert-register r) (convert-register r))
+                 (cmpq (r64mi-imm-s32* imm) (r64m-reg (convert-register r))))]
+            [(reg-or-s32-reg r2)
+             (cmpq (r64mi-reg (convert-register r2)) (r64m-reg (convert-register r)))])]
+         [(compare-mem-arg-ptr r)
+          (cmpq
+            (case reg-imm2
+              [(reg-or-s32-reg r2) (r64mi-reg (convert-register r2))]
+              [(reg-or-s32-s32 imm) (r64mi-imm-s32* imm)])
+            (r64m-mem (mem (convert-register r) 0)))])
        ((case c
          [(equal-op) je]
          [(not-equal-op) jne]
