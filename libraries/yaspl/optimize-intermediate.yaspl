@@ -53,7 +53,8 @@
   (define-type InlineState
     (inline-state
       [next-var : VarNumber]
-      [budget : Int]))
+      [budget : Int]
+      [non-empty-fvs : (Set TopLevelName)]))
   )
 
 (define (make-optimize-environment [mod : Module]) : OptimizeEnvironment
@@ -123,13 +124,24 @@
            [(nothing) env])]))
     env))
 
+(define (build-non-empty-free-vars [defs : (List FunctionDefinition)]) : (Set TopLevelName)
+  (foldl
+    (lambda ([f : FunctionDefinition] [acc : (Set TopLevelName)])
+      (case f
+        [(function-definition name _ _ (cons _ _) _ _)
+         (set-add acc name)]
+        [_ acc]))
+    defs
+    (ann (Set TopLevelName) (make-set top-level-name-cmp))))
+
 (define (optimize-intermediate-module [mod : Module]) : Module
   (match-define (module name imports exports definitions constants static-info) mod)
   (match-define env (make-optimize-environment mod))
   (match-define candidates
     (build-inline-candidates definitions (optimize-environment-known-functions env)))
+  (match-define non-empty-fvs (build-non-empty-free-vars definitions))
   (match-define opt-defs
-    (optimize-function-definitions definitions env candidates))
+    (optimize-function-definitions definitions env candidates non-empty-fvs))
   (match-define (tuple2 hoisted-defs new-consts)
     (hoist-module-constants name constants opt-defs))
   (module name imports exports
@@ -139,15 +151,17 @@
 
 (define (optimize-function-definitions [functions : (List FunctionDefinition)]
                                        [env : OptimizeEnvironment]
-                                       [candidates : (Dict TopLevelName FunctionDefinition)])
+                                       [candidates : (Dict TopLevelName FunctionDefinition)]
+                                       [non-empty-fvs : (Set TopLevelName)])
   : (List FunctionDefinition)
   (map
-    (lambda ([f : FunctionDefinition]) (optimize-function-definition f env candidates))
+    (lambda ([f : FunctionDefinition]) (optimize-function-definition f env candidates non-empty-fvs))
     functions))
 
 (define (optimize-function-definition [function : FunctionDefinition]
                                       [env : OptimizeEnvironment]
-                                      [candidates : (Dict TopLevelName FunctionDefinition)])
+                                      [candidates : (Dict TopLevelName FunctionDefinition)]
+                                      [non-empty-fvs : (Set TopLevelName)])
   : FunctionDefinition
   (match-define (function-definition name type args free-vars next-var body) function)
   (match-define env (add-arguments (append args free-vars) env))
@@ -159,10 +173,10 @@
       candidates
       (optimize-environment-inlineable env)
       (ann (Dict Var ClosureInfo) (make-dict var-cmp))
-      (inline-state safe-nv 8)))
+      (inline-state safe-nv 8 non-empty-fvs)))
   (match-define final-nv
     (case st1
-      [(inline-state nv _) nv]))
+      [(inline-state nv _ _) nv]))
   ;; Bounded fixed-point simplification (3 passes handle inline -> fold -> DCE cascades).
   (function-definition name type args free-vars final-nv (optimize-expr/iters 3 b1 env)))
 
@@ -407,9 +421,10 @@
        [_ (begin-expr flat-prefix last-expr)])]))
 
 ;; Guard folded integer results so x86-64 imm-s64 assembly (which calls u64) never
-;; panics on negative 64-bit immediates below INT32_MIN.
+;; panics on negative 64-bit immediates below INT32_MIN, and Racket bootstrap bignums
+;; (e.g. `1 << 63 = 9223372036854775808`) never exceed INT64_MAX.
 (define (safe-folded-int? [v : Int]) : Boolean
-  (>= v (- 0 #x80000000)))
+  (and (>= v (- 0 #x80000000)) (<= v #x7FFFFFFFFFFFFFFF)))
 
 (define (simplify-numeric-bin-op
           [op : NumericBinOp]
@@ -439,7 +454,7 @@
               (if (safe-folded-int? res) (int-literal res) (prim-numeric-bin-op op l r)))
             (prim-numeric-bin-op op l r))]
        [(logical-shift-right-op)
-        (if (and (>= rv 0) (<= rv 63))
+        (if (and (>= lv 0) (and (>= rv 0) (<= rv 63)))
             (let ([res (logical-shift-right lv rv)])
               (if (safe-folded-int? res) (int-literal res) (prim-numeric-bin-op op l r)))
             (prim-numeric-bin-op op l r))]
@@ -583,11 +598,13 @@
     [(bytes-length-expr b) (pure-expr? b)]
     [(prim-numeric-bin-op (quotient-op) l r)
      (case (unwrap-no-op-casts r)
-       [(int-literal rv) (and (not (= rv 0)) (pure-expr? l))]
+       [(int-literal rv)
+        (and (and (not (= rv 0)) (not (= rv (- 0 1)))) (pure-expr? l))]
        [_ #f])]
     [(prim-numeric-bin-op (remainder-op) l r)
      (case (unwrap-no-op-casts r)
-       [(int-literal rv) (and (not (= rv 0)) (pure-expr? l))]
+       [(int-literal rv)
+        (and (and (not (= rv 0)) (not (= rv (- 0 1)))) (pure-expr? l))]
        [_ #f])]
     [(prim-numeric-bin-op _ l r) (and (pure-expr? l) (pure-expr? r))]
     [(prim-comparison-bin-op _ l r) (and (pure-expr? l) (pure-expr? r))]
@@ -1574,7 +1591,7 @@
           [tail-pos : Boolean]
           [st : InlineState]) : (Tuple2 Expression InlineState)
   (case st
-    [(inline-state nv budget)
+    [(inline-state nv budget non-empty-fvs)
      (match-define (tuple3 fresh-fvars vm1 nv1)
        (freshen-var-list fvars (ann (Dict Var Var) (make-dict var-cmp)) nv))
      (match-define (tuple3 fresh-args vm2 nv2)
@@ -1588,7 +1605,7 @@
          nv2))
      (tuple2
        (wrap-lets fresh-fvars captured (wrap-lets fresh-args call-args fbody))
-       (inline-state nv3 (- budget 1)))]))
+       (inline-state nv3 (- budget 1) non-empty-fvs))]))
 
 (define (resolve-closure-info
           [op : Expression]
@@ -1661,14 +1678,14 @@
        [(just (closure-info fun-name captured))
         (case captured
           [(empty)
-           (case (dict-ref candidates fun-name)
-             [(just (function-definition _ _ _ (cons _ _) _ _))
-              (tuple2 (call-closure-expr tail iop iargs) st2)]
-             [_
-              (tuple2 (call-function-expr tail fun-name iargs) st2)])]
+           (case st2
+             [(inline-state _ _ non-empty-fvs)
+              (if (set-member? non-empty-fvs fun-name)
+                  (tuple2 (call-closure-expr tail iop iargs) st2)
+                  (tuple2 (call-function-expr tail fun-name iargs) st2))])]
           [_
            (case st2
-             [(inline-state _ budget)
+             [(inline-state _ budget _)
               (if (<= budget 0)
                   (tuple2 (call-closure-expr tail iop iargs) st2)
                   (case (dict-ref candidates fun-name)
@@ -1687,7 +1704,7 @@
         (tuple2 (call-function-expr tail fun-name iargs) st1)]
        [(nothing)
         (case st1
-          [(inline-state _ budget)
+          [(inline-state _ budget _)
            (if (<= budget 0)
                (tuple2 (call-function-expr tail fun-name iargs) st1)
                (case (dict-ref candidates fun-name)
