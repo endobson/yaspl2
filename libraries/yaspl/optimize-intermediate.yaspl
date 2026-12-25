@@ -8,6 +8,8 @@
   (maybe)
   (module-signature)
   (prim)
+  (prim-names)
+  (prim-types)
   (top-level-name)
   (tuples)
   (yaspl var)
@@ -126,7 +128,7 @@
        [(just (variant-constructor-inlineable-function tag))
         (make-variant-expr tag opt-args)]
        [(nothing)
-        (call-function-expr tail-position fun-name opt-args)])]
+        (try-fold-narrow-cast tail-position fun-name opt-args)])]
     [(let-expr name expr body)
      (match-define expr (recur expr))
      (match-define av (expr->abstract-value expr env))
@@ -175,7 +177,7 @@
     [(variant-field-ref-expr expr index info)
      (variant-field-ref-expr (recur expr) index info)]
     [(no-op-cast-op src dest e)
-     (no-op-cast-op src dest e)]
+     (no-op-cast-op src dest (recur e))]
     [(halt-expr)
      (halt-expr)]
     [(join-expr v)
@@ -220,3 +222,47 @@
     [(av-symbol s)
      (dict-ref (optimize-environment-known-functions env) s)]
     [_ (nothing)]))
+
+(define (unwrap-no-op-casts [e : Expression]) : Expression
+  (case e
+    [(no-op-cast-op _ _ inner) (unwrap-no-op-casts inner)]
+    [_ e]))
+
+;; Constant-fold strictly in-range literal narrow integer casts while leaving
+;; out-of-range and non-constant calls intact so runtime panic semantics hold.
+(define (try-fold-narrow-cast
+          [tail-position : Boolean]
+          [fun-name : TopLevelName]
+          [opt-args : (List Expression)]) : Expression
+  (match-define fallback (lambda () (call-function-expr tail-position fun-name opt-args)))
+  (case opt-args
+    [(cons arg (empty))
+     (case (unwrap-no-op-casts arg)
+       [(int-literal v)
+        (if (and (top-level-name=? fun-name (prim-name #"u8"))
+                 (and (>= v 0) (<= v #xFF)))
+            (no-op-cast-op (int-type) (u8-type) (int-literal v))
+            (if (and (top-level-name=? fun-name (prim-name #"s8"))
+                     (and (>= v (- 0 #x80)) (<= v #x7F)))
+                (no-op-cast-op (int-type) (s8-type) (int-literal v))
+                (if (and (top-level-name=? fun-name (prim-name #"u16"))
+                         (and (>= v 0) (<= v #xFFFF)))
+                    (no-op-cast-op (int-type) (u16-type) (int-literal v))
+                    (if (and (top-level-name=? fun-name (prim-name #"s16"))
+                             (and (>= v (- 0 #x8000)) (<= v #x7FFF)))
+                        (no-op-cast-op (int-type) (s16-type) (int-literal v))
+                        (if (and (top-level-name=? fun-name (prim-name #"u32"))
+                                 (and (>= v 0) (<= v #xFFFFFFFF)))
+                            (no-op-cast-op (int-type) (u32-type) (int-literal v))
+                            (if (and (top-level-name=? fun-name (prim-name #"s32"))
+                                     (and (>= v (- 0 #x80000000)) (<= v #x7FFFFFFF)))
+                                (no-op-cast-op (int-type) (s32-type) (int-literal v))
+                                (if (and (top-level-name=? fun-name (prim-name #"u64"))
+                                         (>= v 0))
+                                    (no-op-cast-op (int-type) (u64-type) (int-literal v))
+                                    (if (and (top-level-name=? fun-name (prim-name #"u64_s64"))
+                                             (>= v 0))
+                                        (int-literal v)
+                                        (fallback)))))))))]
+       [_ (fallback)])]
+    [_ (fallback)]))

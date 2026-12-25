@@ -234,6 +234,8 @@ yaspl_bootstrap_library(
         "//libraries:intermediate-expression",
         "//libraries:intermediate-language",
         "//libraries:module-signature",
+        "//libraries:prim-names",
+        "//libraries:prim-types",
         "//libraries:top-level-name",
         "//libraries/data:bytes",
         "//libraries/data:dict",
@@ -444,6 +446,7 @@ yaspl_test(
     deps = [
         ":assembly-function",
         ":x86-64-assembly",
+        ":x86-64-instruction-assembler",
         ":x86-64-runtime",
         "//libraries:system-abi",
         "//libraries:yunit",
