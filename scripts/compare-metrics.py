@@ -54,8 +54,8 @@ def cmd_summarize(args):
     print(f"## Compiler Pipeline Metrics ({data.get('num_modules', len(data.get('modules', [])))} modules)\n")
     print("| Metric | Total |")
     print("| --- | ---: |")
-    print(f"| num_functions | {totals.get('num_functions', 0)} |")
-    print(f"| num_constants | {totals.get('num_constants', 0)} |")
+    print(f"| num_functions | {get_metric(totals, ('num_functions',))} |")
+    print(f"| num_constants | {get_metric(totals, ('num_constants',))} |")
     for label, path in TRACKED_METRICS:
         print(f"| {label} | {get_metric(totals, path)} |")
 
@@ -68,7 +68,7 @@ def cmd_summarize(args):
         mm = m.get("module_metrics", {})
         sp = get_metric(mm, ("x86_64", "spill_loads")) + get_metric(mm, ("x86_64", "spill_stores"))
         print(
-            f"| `{m['module_name']}` | {mm.get('num_functions', 0)} | "
+            f"| `{m['module_name']}` | {get_metric(mm, ('num_functions',))} | "
             f"{get_metric(mm, ('x86_64', 'text_bytes'))} | {sp} | "
             f"{get_metric(mm, ('wasm', 'code_bytes'))} |"
         )
@@ -157,7 +157,7 @@ def cmd_diff(args):
                 f"| `{r['display_name']}` | {r['status']} | {r['d_text_bytes']:+d} | "
                 f"{r['d_wasm_code_bytes']:+d} | {r['d_spills']:+d} |"
             )
-    else:
+    elif not movers:
         print("\nNo per-function changes in `text_bytes`, `wasm.code_bytes`, or spills.")
     return 0
 

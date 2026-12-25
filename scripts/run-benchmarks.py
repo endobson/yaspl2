@@ -50,7 +50,7 @@ process.exit(exitCode);
 def parse_checksum_output(stdout, workload):
     out = stdout.strip()
     parts = out.split()
-    if len(parts) < 2:
+    if len(parts) != 2:
         raise RuntimeError(f"Malformed benchmark output for {workload!r}: {out!r}")
     if parts[0] != workload:
         raise RuntimeError(f"Workload mismatch: expected {workload!r}, got {parts[0]!r}")
@@ -105,7 +105,7 @@ def run_native_once(binary, workload, iters):
     wall_ms = (time.perf_counter_ns() - t0) / 1e6
     if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
         raise RuntimeError(f"Native benchmark {workload} failed with status {status}")
-    out = b"".join(chunks).decode("utf-8")
+    out = b"".join(chunks).decode("utf-8", errors="replace")
     checksum = parse_checksum_output(out, workload)
     maxrss_kib = int(ru.ru_maxrss // 1024) if sys.platform == "darwin" else int(ru.ru_maxrss)
     return {"wall_ms": wall_ms, "peak_rss_kib": maxrss_kib, "checksum": checksum}
