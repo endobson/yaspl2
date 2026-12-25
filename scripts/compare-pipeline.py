@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import subprocess
 import sys
+from urllib.parse import quote, unquote
 
 
 def make_single_file_handler(html_bytes, route_name):
@@ -13,7 +14,7 @@ def make_single_file_handler(html_bytes, route_name):
 
     class SingleFileHandler(BaseHTTPRequestHandler):
         def do_GET(self):
-            path = self.path.split("?", 1)[0]
+            path = unquote(self.path.split("?", 1)[0])
             if path not in allowed_paths:
                 self.send_error(404, "Not Found")
                 return
@@ -65,7 +66,7 @@ def main(argv=None):
         html_bytes = out_path.read_bytes()
         handler = make_single_file_handler(html_bytes, out_path.name)
         server = ThreadingHTTPServer(("127.0.0.1", args.serve), handler)
-        print(f"Serving http://127.0.0.1:{server.server_port}/{out_path.name} (Ctrl+C to stop)")
+        print(f"Serving http://127.0.0.1:{server.server_port}/{quote(out_path.name)} (Ctrl+C to stop)")
         try:
             server.serve_forever()
         except KeyboardInterrupt:
