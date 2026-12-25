@@ -385,9 +385,6 @@ yaspl_test(
 test_suite(
     name = "package_tests",
     testonly = 0,
-    tests = [
-        ":pipeline-dump-test",
-    ],
 )
 
 filegroup(
