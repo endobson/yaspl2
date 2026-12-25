@@ -106,10 +106,15 @@ yaspl_test(
         ":prim-to-register",
         "//libraries:system-abi",
         "//libraries:yunit",
+        "//libraries/data:bytes",
+        "//libraries/data:dict",
+        "//libraries/data:either",
         "//libraries/data:list",
         "//libraries/data:maybe",
+        "//libraries/data:set",
         "//libraries/data:tuples",
         "//libraries/yaspl:math-operations",
+        "//libraries/yaspl:var",
     ],
 )
 

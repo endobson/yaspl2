@@ -550,28 +550,29 @@
 
 (define (is-coalescable-fixed-edge [s : State] [v : Var] [reg : X8664Register]) : Boolean
   (match-define (state g _) s)
-
+  (match-define num-regs (num-valid-temporary-x86-64-registers))
   (< (+ (case (graph-vertex-edges g v)
           [(nothing) (panic/int #"Bad vertex")]
           [(just edges)
            (case
              (dict-fold
                edges
-               (lambda ([v : Var] [e : EdgeData] [acc : LiftedInt]) : LiftedInt
+               (lambda ([neighbor : Var] [e : EdgeData] [acc : LiftedInt]) : LiftedInt
                  (case e
                    [(move-edge) acc]
                    [(interference-edge)
-                    (case (graph-vertex-label g v)
+                    (case (graph-vertex-label g neighbor)
                       [(nothing) (panic #"Bad vertex")]
                       [(just (vertex-data fixed-regs _))
-                       (if (set-member? fixed-regs reg)
+                       (if (or (set-member? fixed-regs reg)
+                               (< (num-interfering-neighbors s neighbor) num-regs))
                            acc
                            (case acc
-                             [(lifted-int v) (lifted-int (+ 1 v))]))])]))
+                             [(lifted-int count) (lifted-int (+ 1 count))]))])]))
                (lifted-int 0))
-             [(lifted-int v) v])])
+             [(lifted-int count) count])])
         (set-count (fixed-interfering-neighbors s v)))
-     (num-valid-temporary-x86-64-registers)))
+     num-regs))
 
 
 
@@ -593,6 +594,21 @@
           (lambda ([v : Var])
             (>= (num-interfering-neighbors s v) (num-valid-temporary-x86-64-registers)))))
      (num-valid-temporary-x86-64-registers)))
+
+;; Prefer caller-saved registers before callee-saved (rbx, r12, r13) to avoid
+;; clobbering callee-saved registers in functions that don't need them.
+(define (first-available-register
+          [candidates : (List X8664Register)]
+          [unavailable : (Set X8664Register)]) : (Maybe X8664Register)
+  (case candidates
+    [(empty) (nothing)]
+    [(cons r rest)
+     (if (set-member? unavailable r)
+         (first-available-register rest unavailable)
+         (just r))]))
+
+(define (choose-register [unavailable : (Set X8664Register)]) : (Maybe X8664Register)
+  (first-available-register (preferred-temporary-x86-64-registers) unavailable))
 
 (define (select-loop-start [trace : (List ColorTrace)])
   : (Either (Set Var) (Dict Var X8664Register))
@@ -620,15 +636,13 @@
      (select-loop trace (dict-add acc v1 (just reg)))]
     [(cons (trace-assignment (assign-free v con fixed-con)) trace)
      (match-define acc (select-loop trace acc))
-     (case (set-elem
-             (set-difference
-               (valid-temporary-x86-64-registers)
-               (set-add-all
-                 fixed-con
-                 (filter-map
-                   (lambda ([v : Var]) : (Maybe X8664Register)
-                     (dict-ref/panic acc v))
-                   (set->list con)))))
+     (case (choose-register
+             (set-add-all
+               fixed-con
+               (filter-map
+                 (lambda ([v : Var]) : (Maybe X8664Register)
+                   (dict-ref/panic acc v))
+                 (set->list con))))
        [(nothing) (panic #"Bad assign-free 2")]
        [reg
         (dict-add acc v reg)])]
@@ -637,15 +651,13 @@
      (dict-add
        acc
        v
-       (set-elem
-         (set-difference
-           (valid-temporary-x86-64-registers)
-           (set-add-all
-             fixed-con
-             (filter-map
-               (lambda ([v : Var]) : (Maybe X8664Register)
-                 (dict-ref/panic acc v))
-               (set->list con))))))]))
+       (choose-register
+         (set-add-all
+           fixed-con
+           (filter-map
+             (lambda ([v : Var]) : (Maybe X8664Register)
+               (dict-ref/panic acc v))
+             (set->list con)))))]))
 
 (define (color-trace->bytes [v : ColorTrace]) : Bytes
   (case v
