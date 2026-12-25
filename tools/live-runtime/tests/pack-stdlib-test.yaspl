@@ -1,0 +1,176 @@
+#:module (live-runtime tests pack-stdlib-test)
+#:import {
+  (data lifted-primitives)
+  (either)
+  (list)
+  (live-runtime pack-stdlib)
+  (live-runtime protocol)
+  (maybe)
+  (prim)
+  (yunit)
+}
+(export
+  (#:values main))
+(types)
+
+(define (check-all [checks : (List (Maybe FailedAssertion))]) : (Maybe FailedAssertion)
+  (case checks
+    [(empty) (nothing)]
+    [(cons (just f) _) (just f)]
+    [(cons (nothing) rest) (check-all rest)]))
+
+(define [a] (expect-left [res : (Either Bytes a)]) : (Maybe FailedAssertion)
+  (case res
+    [(left _) (nothing)]
+    [(right _) (just (failure #"Expected Left, got Right"))]))
+
+(define (expect-manifest-entries
+          [actual : (List ManifestEntry)]
+          [expected : (List ManifestEntry)]) : (Maybe FailedAssertion)
+  (case actual
+    [(empty)
+     (case expected
+       [(empty) (nothing)]
+       [(cons _ _) (just (failure #"Manifest list shorter than expected"))])]
+    [(cons (manifest-entry m1 s1 o1 d1) rest-a)
+     (case expected
+       [(empty) (just (failure #"Manifest list longer than expected"))]
+       [(cons (manifest-entry m2 s2 o2 d2) rest-e)
+        (check-all
+          (varargs list
+            (expect-equal/bytes m1 m2)
+            (expect-equal/bytes s1 s2)
+            (expect-equal/bytes o1 o2)
+            ((expect-equal (eq/list (eq/bytes))) d1 d2)
+            (expect-manifest-entries rest-a rest-e)))])]))
+
+(define (check-int-list [actual : (List LiftedInt)] [expected : (List LiftedInt)])
+  : (Maybe FailedAssertion)
+  (case actual
+    [(empty)
+     (case expected
+       [(empty) (nothing)]
+       [(cons _ _) (just (failure #"Dep index list shorter than expected"))])]
+    [(cons (lifted-int a) rest-a)
+     (case expected
+       [(empty) (just (failure #"Dep index list longer than expected"))]
+       [(cons (lifted-int e) rest-e)
+        (check-all
+          (varargs list
+            (expect-equal/int a e)
+            (check-int-list rest-a rest-e)))])]))
+
+(define (check-decoded-modules
+          [actual : (List StdlibModule)]
+          [expected : (List StdlibModule)]) : (Maybe FailedAssertion)
+  (case actual
+    [(empty)
+     (case expected
+       [(empty) (nothing)]
+       [(cons _ _) (just (failure #"Bundle shorter than expected"))])]
+    [(cons (stdlib-module n1 s1 o1 d1) rest-a)
+     (case expected
+       [(empty) (just (failure #"Bundle longer than expected"))]
+       [(cons (stdlib-module n2 s2 o2 d2) rest-e)
+        (check-all
+          (varargs list
+            (expect-equal/bytes n1 n2)
+            (expect-equal/bytes s1 s2)
+            (expect-equal/bytes o1 o2)
+            (check-int-list d1 d2)
+            (check-decoded-modules rest-a rest-e)))])]))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (yunit/main stderr
+    (varargs list
+      (test-case #"trim-ascii-whitespace trims edges cleanly"
+        (lambda ()
+          (check-all
+            (varargs list
+              (expect-equal/bytes (trim-ascii-whitespace #"  (dict)\n\r\x09") #"(dict)")
+              (expect-equal/bytes (trim-ascii-whitespace #"   \n\x09  ") #"")
+              (expect-equal/bytes (trim-ascii-whitespace #"") #"")
+              (expect-equal/bytes (trim-ascii-whitespace #"(a b)") #"(a b)")))))
+      (test-case #"parse-manifest-sexps parses valid manifests and rejects malformed ones"
+        (lambda ()
+          (let ([valid-src
+                  #"(#\"a.module_name\" #\"a.sig\" #\"a.o\" ())\n(#\"b.module_name\" #\"b.sig\" #\"b.o\" (#\"a.sig\"))\n"])
+            (let ([expected
+                    (varargs list
+                      (manifest-entry #"a.module_name" #"a.sig" #"a.o" (empty))
+                      (manifest-entry #"b.module_name" #"b.sig" #"b.o" (varargs list #"a.sig")))])
+              (check-all
+                (varargs list
+                  (case (parse-manifest-sexps #"manifest.sexp" valid-src)
+                    [(left err) (just (failure err))]
+                    [(right actual) (expect-manifest-entries actual expected)])
+                  (expect-left (parse-manifest-sexps #"bad.sexp" #"(broken"))
+                  (expect-left (parse-manifest-sexps #"bad.sexp" #"(#\"a\" #\"b\")"))
+                  (expect-left (parse-manifest-sexps #"bad.sexp" #"(#\"a\" #\"b\" #\"c\" (not-bytes))"))))))))
+      (test-case #"pack-stdlib-entries topologically sorts diamond DAG deterministically and deduplicates deps"
+        (lambda ()
+          (let ([entries
+                  (varargs list
+                    ;; Deliberately unsorted input order + duplicate dependency edge on (base)
+                    (raw-stdlib-entry #"(top)\n" #"top.sig" #"sig-top" #"obj-top"
+                      (varargs list #"right.sig" #"left.sig" #"right.sig"))
+                    (raw-stdlib-entry #"(right)" #"right.sig" #"sig-right" #"obj-right"
+                      (varargs list #"base.sig"))
+                    (raw-stdlib-entry #"(left) " #"left.sig" #"sig-left" #"obj-left"
+                      (varargs list #"base.sig"))
+                    (raw-stdlib-entry #" (base)\n" #"base.sig" #"sig-base" #"obj-base" (empty)))])
+            (case (pack-stdlib-entries entries)
+              [(left err) (just (failure err))]
+              [(right bundle-bytes)
+               (case (decode-stdlib-bundle bundle-bytes)
+                 [(left err) (just (failure err))]
+                 [(right (stdlib-bundle mods))
+                  (check-decoded-modules
+                    mods
+                    (varargs list
+                      ;; Lexicographical topo order: (base) < (left) < (right) < (top)
+                      (stdlib-module #"(base)" #"sig-base" #"obj-base" (empty))
+                      (stdlib-module #"(left)" #"sig-left" #"obj-left" (varargs list (lifted-int 0)))
+                      (stdlib-module #"(right)" #"sig-right" #"obj-right" (varargs list (lifted-int 0)))
+                      (stdlib-module #"(top)" #"sig-top" #"obj-top"
+                        (varargs list (lifted-int 1) (lifted-int 2)))))])]))))
+      (test-case #"pack-stdlib-entries rejects invalid inputs and cycles"
+        (lambda ()
+          (check-all
+            (varargs list
+              ;; Empty module name
+              (expect-left
+                (pack-stdlib-entries
+                  (varargs list (raw-stdlib-entry #" \n" #"a.sig" #"s" #"o" (empty)))))
+              ;; Reserved (prim)
+              (expect-left
+                (pack-stdlib-entries
+                  (varargs list (raw-stdlib-entry #"(prim)" #"p.sig" #"s" #"o" (empty)))))
+              ;; Duplicate sigPath
+              (expect-left
+                (pack-stdlib-entries
+                  (varargs list
+                    (raw-stdlib-entry #"(a)" #"dup.sig" #"s" #"o" (empty))
+                    (raw-stdlib-entry #"(b)" #"dup.sig" #"s" #"o" (empty)))))
+              ;; Duplicate module name
+              (expect-left
+                (pack-stdlib-entries
+                  (varargs list
+                    (raw-stdlib-entry #"(dup)" #"a.sig" #"s" #"o" (empty))
+                    (raw-stdlib-entry #"(dup)" #"b.sig" #"s" #"o" (empty)))))
+              ;; Self dependency
+              (expect-left
+                (pack-stdlib-entries
+                  (varargs list
+                    (raw-stdlib-entry #"(self)" #"self.sig" #"s" #"o" (varargs list #"self.sig")))))
+              ;; Missing dependency
+              (expect-left
+                (pack-stdlib-entries
+                  (varargs list
+                    (raw-stdlib-entry #"(a)" #"a.sig" #"s" #"o" (varargs list #"missing.sig")))))
+              ;; 2-node cycle
+              (expect-left
+                (pack-stdlib-entries
+                  (varargs list
+                    (raw-stdlib-entry #"(a)" #"a.sig" #"s" #"o" (varargs list #"b.sig"))
+                    (raw-stdlib-entry #"(b)" #"b.sig" #"s" #"o" (varargs list #"a.sig"))))))))))))
