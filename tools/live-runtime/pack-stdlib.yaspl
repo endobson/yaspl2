@@ -1,0 +1,362 @@
+#:module (live-runtime pack-stdlib)
+#:import {
+  (bytes)
+  (data lifted-primitives)
+  (data source-location)
+  (dict)
+  (either)
+  (formats sexp)
+  (list)
+  (live-runtime protocol)
+  (maybe)
+  (prim)
+  (set)
+  (sexp-parser)
+  (tuples)
+}
+(export
+  (#:types ManifestEntry RawStdlibEntry)
+  (#:values manifest-entry pack-stdlib-entries parse-manifest-sexps raw-stdlib-entry
+            trim-ascii-whitespace)
+  (#:patterns manifest-entry raw-stdlib-entry))
+
+;; Precompiled stdlib packer built directly on `(live-runtime protocol)`.
+;;
+;; Parses a S-expression manifest produced by `yaspl_wasm_stdlib_bundle`, validates unique
+;; signatures/module names and dependency closure integrity, performs deterministic
+;; lexicographical Kahn's topological sorting, and encodes the resulting `YSB1` bundle.
+
+(types
+  ;; File paths extracted from one entry in `<bundle>.manifest.sexp`.
+  (define-type ManifestEntry
+    (manifest-entry
+      [module-name-path : Bytes]
+      [sig-path : Bytes]
+      [obj-path : Bytes]
+      [input-sig-paths : (List Bytes)]))
+  ;; Loaded per-module inputs ready for topological sorting and `YSB1` encoding.
+  (define-type RawStdlibEntry
+    (raw-stdlib-entry
+      [name : Bytes]
+      [sig-path : Bytes]
+      [sig-bytes : Bytes]
+      [obj-bytes : Bytes]
+      [input-sig-paths : (List Bytes)]))
+  (define-type ValidatedNode
+    (validated-node
+      [name : Bytes]
+      [sig-path : Bytes]
+      [sig-bytes : Bytes]
+      [obj-bytes : Bytes]
+      [dep-sig-paths : (List Bytes)]))
+  (define-type GraphData
+    (graph-data
+      [deps-by-name : (Dict Bytes (List Bytes))]
+      [dependents : (Dict Bytes (List Bytes))]
+      [in-degree : (Dict Bytes LiftedInt)])))
+
+(define (ascii-ws? [b : U8]) : Boolean
+  (let ([v (u8->s64 b)])
+    (or (= v 32)
+        (or (= v 9)
+            (or (= v 10) (= v 13))))))
+
+(define (find-trim-start [bs : Bytes] [i : Int] [len : Int]) : Int
+  (if (< i len)
+      (if (ascii-ws? (bytes-ref bs i))
+          (find-trim-start bs (+ i 1) len)
+          i)
+      i))
+
+(define (find-trim-end [bs : Bytes] [start : Int] [end : Int]) : Int
+  (if (> end start)
+      (if (ascii-ws? (bytes-ref bs (- end 1)))
+          (find-trim-end bs start (- end 1))
+          end)
+      end))
+
+;; Strips leading and trailing ASCII whitespace (`SP`, `\t`, `\n`, `\r`).
+(define (trim-ascii-whitespace [bs : Bytes]) : Bytes
+  (let ([len (bytes-length bs)])
+    (let ([start (find-trim-start bs 0 len)])
+      (let ([end (find-trim-end bs start len)])
+        (subbytes bs start end)))))
+
+(define (parse-dep-paths [sexps : (List Sexp)] [rev-acc : (List Bytes)])
+  : (Either Bytes (List Bytes))
+  (case sexps
+    [(empty) (right (reverse rev-acc))]
+    [(cons item rest)
+     (case item
+       [(bytes-sexp path _)
+        (parse-dep-paths rest (cons path rev-acc))]
+       [_
+        (left #"Malformed manifest dependency entry: expected bytes literal")])]))
+
+(define (parse-manifest-entry [s : Sexp]) : (Either Bytes ManifestEntry)
+  (case s
+    [(node
+       (cons (bytes-sexp mod-name-path _)
+         (cons (bytes-sexp sig-path _)
+           (cons (bytes-sexp obj-path _)
+             (cons (node dep-sexps _) (empty)))))
+       _)
+     (case (parse-dep-paths dep-sexps (empty))
+       [(left err) (left err)]
+       [(right dep-paths)
+        (right (manifest-entry mod-name-path sig-path obj-path dep-paths))])]
+    [_
+     (left #"Malformed manifest entry: expected (mod-name-file sig-file obj-file (deps...))")]))
+
+(define (parse-manifest-entries [sexps : (List Sexp)] [rev-acc : (List ManifestEntry)])
+  : (Either Bytes (List ManifestEntry))
+  (case sexps
+    [(empty) (right (reverse rev-acc))]
+    [(cons s rest)
+     (case (parse-manifest-entry s)
+       [(left err) (left err)]
+       [(right entry) (parse-manifest-entries rest (cons entry rev-acc))])]))
+
+;; Parses the S-expression stdlib manifest emitted by `yaspl_wasm_stdlib_bundle`.
+(define (parse-manifest-sexps [path : Bytes] [raw : Bytes]) : (Either Bytes (List ManifestEntry))
+  (case (parse-sexps (sourced-bytes (source-file path) raw))
+    [(left (sexp-error msg span))
+     (left
+       (bytes-append
+         (varargs list #"Malformed manifest " (source-span->start-location-bytes span) #": " msg)))]
+    [(right (source-span-annotated sexps _))
+     (parse-manifest-entries sexps (empty))]))
+
+(define (dedup-bytes [xs : (List Bytes)] [seen : (Set Bytes)] [rev-acc : (List Bytes)])
+  : (List Bytes)
+  (case xs
+    [(empty) (reverse rev-acc)]
+    [(cons x rest)
+     (if (set-member? seen x)
+         (dedup-bytes rest seen rev-acc)
+         (dedup-bytes rest (set-add seen x) (cons x rev-acc)))]))
+
+(define (validate-raw-entries
+          [entries : (List RawStdlibEntry)]
+          [seen-sigs : (Set Bytes)]
+          [by-name : (Dict Bytes ValidatedNode)]
+          [sig->name : (Dict Bytes Bytes)]
+          [rev-nodes : (List ValidatedNode)])
+  : (Either Bytes (Tuple3 (Dict Bytes ValidatedNode) (Dict Bytes Bytes) (List ValidatedNode)))
+  (case entries
+    [(empty) (right (tuple3 by-name sig->name (reverse rev-nodes)))]
+    [(cons (raw-stdlib-entry raw-name sig-path sig-bytes obj-bytes input-sig-paths) rest)
+     (let ([name (trim-ascii-whitespace raw-name)])
+       (cond
+         [(= (bytes-length name) 0)
+          (left (bytes-append (varargs list #"Empty module name for signature " sig-path)))]
+         [(bytes=? name #"(prim)")
+          (left #"Malformed stdlib bundle: reserved module (prim)")]
+         [(set-member? seen-sigs sig-path)
+          (left (bytes-append (varargs list #"Duplicate sigFile in manifest: " sig-path)))]
+         [else
+          (let ([uniq-deps (dedup-bytes input-sig-paths (ann (Set Bytes) (make-set bytes-cmp)) (empty))])
+            (let ([node (validated-node name sig-path sig-bytes obj-bytes uniq-deps)])
+              (case (dict-maybe-add by-name name node)
+                [(nothing)
+                 (left (bytes-append (varargs list #"Duplicate module name " name #" in stdlib bundle")))]
+                [(just next-by-name)
+                 (validate-raw-entries
+                   rest
+                   (set-add seen-sigs sig-path)
+                   next-by-name
+                   (dict-set sig->name sig-path name)
+                   (cons node rev-nodes))])))]))]))
+
+(define (resolve-dep-names
+          [mod-name : Bytes]
+          [self-sig-path : Bytes]
+          [dep-sig-paths : (List Bytes)]
+          [sig->name : (Dict Bytes Bytes)]
+          [rev-acc : (List Bytes)]) : (Either Bytes (List Bytes))
+  (case dep-sig-paths
+    [(empty) (right (reverse rev-acc))]
+    [(cons dep-sig rest)
+     (if (bytes=? dep-sig self-sig-path)
+         (left (bytes-append (varargs list #"Self-dependency in module " mod-name #" (" self-sig-path #")")))
+         (case (dict-ref sig->name dep-sig)
+           [(nothing)
+            (left
+              (bytes-append
+                (varargs list #"Missing dependency signature " dep-sig #" required by " mod-name)))]
+           [(just dep-name)
+            (resolve-dep-names mod-name self-sig-path rest sig->name (cons dep-name rev-acc))]))]))
+
+(define (dict-ref-list [d : (Dict Bytes (List Bytes))] [k : Bytes]) : (List Bytes)
+  (case (dict-ref d k)
+    [(nothing) (empty)]
+    [(just xs) xs]))
+
+(define (add-reverse-edges
+          [dep-names : (List Bytes)]
+          [dependent-name : Bytes]
+          [dependents : (Dict Bytes (List Bytes))]) : (Dict Bytes (List Bytes))
+  (case dep-names
+    [(empty) dependents]
+    [(cons dep-name rest)
+     (add-reverse-edges
+       rest
+       dependent-name
+       (dict-set dependents dep-name (cons dependent-name (dict-ref-list dependents dep-name))))]))
+
+(define (build-graph-data
+          [nodes : (List ValidatedNode)]
+          [sig->name : (Dict Bytes Bytes)]
+          [data : GraphData]) : (Either Bytes GraphData)
+  (case nodes
+    [(empty) (right data)]
+    [(cons (validated-node name sig-path _ _ dep-sigs) rest)
+     (case (resolve-dep-names name sig-path dep-sigs sig->name (empty))
+       [(left err) (left err)]
+       [(right dep-names)
+        (match-define (graph-data deps-by-name dependents in-degree) data)
+        (build-graph-data
+          rest
+          sig->name
+          (graph-data
+            (dict-set deps-by-name name dep-names)
+            (add-reverse-edges dep-names name dependents)
+            (dict-set in-degree name (lifted-int (length dep-names)))))])]))
+
+(define (insert-sorted-bytes [x : Bytes] [xs : (List Bytes)]) : (List Bytes)
+  (insert-sorted-bytes* x xs (empty)))
+
+(define (insert-sorted-bytes* [x : Bytes] [xs : (List Bytes)] [rev-prefix : (List Bytes)])
+  : (List Bytes)
+  (case xs
+    [(empty) (reverse (cons x rev-prefix))]
+    [(cons y rest)
+     (cond
+       [(bytes=? x y) (append (reverse rev-prefix) xs)]
+       [(bytes< x y) (append (reverse rev-prefix) (cons x xs))]
+       [else (insert-sorted-bytes* x rest (cons y rev-prefix))])]))
+
+(define (collect-zero-degree-names [in-degree : (Dict Bytes LiftedInt)]) : (List Bytes)
+  (sort
+    (dict-fold
+      in-degree
+      (lambda ([name : Bytes] [(lifted-int deg) : LiftedInt] [acc : (List Bytes)]) : (List Bytes)
+        (if (= deg 0) (cons name acc) acc))
+      (ann (List Bytes) (empty)))
+    bytes<))
+
+(define (collect-stuck-names [in-degree : (Dict Bytes LiftedInt)]) : (List Bytes)
+  (sort
+    (dict-fold
+      in-degree
+      (lambda ([name : Bytes] [(lifted-int deg) : LiftedInt] [acc : (List Bytes)]) : (List Bytes)
+        (if (> deg 0) (cons name acc) acc))
+      (ann (List Bytes) (empty)))
+    bytes<))
+
+(define (release-dependents
+          [targets : (List Bytes)]
+          [ready : (List Bytes)]
+          [in-degree : (Dict Bytes LiftedInt)])
+  : (Tuple2 (List Bytes) (Dict Bytes LiftedInt))
+  (case targets
+    [(empty) (tuple2 ready in-degree)]
+    [(cons target rest)
+     (case (dict-ref in-degree target)
+       [(nothing) (release-dependents rest ready in-degree)]
+       [(just (lifted-int deg))
+        (let ([next-deg (- deg 1)])
+          (let ([next-in-deg (dict-set in-degree target (lifted-int next-deg))])
+            (let ([next-ready (if (= next-deg 0) (insert-sorted-bytes target ready) ready)])
+              (release-dependents rest next-ready next-in-deg))))])]))
+
+(define (kahn-toposort
+          [ready : (List Bytes)]
+          [dependents : (Dict Bytes (List Bytes))]
+          [in-degree : (Dict Bytes LiftedInt)]
+          [rev-sorted : (List Bytes)]) : (Either Bytes (List Bytes))
+  (case ready
+    [(empty)
+     (if (= (length rev-sorted) (dict-count in-degree))
+         (right (reverse rev-sorted))
+         (let ([stuck (collect-stuck-names in-degree)])
+           (left
+             (bytes-append
+               (cons #"Cycle detected in stdlib module graph involving: "
+                 (interleave stuck #", "))))))]
+    [(cons current rest-ready)
+     (match-define (tuple2 next-ready next-in-deg)
+       (release-dependents (dict-ref-list dependents current) rest-ready in-degree))
+     (kahn-toposort next-ready dependents next-in-deg (cons current rev-sorted))]))
+
+(define (build-index-by-name
+          [sorted-names : (List Bytes)]
+          [idx : Int]
+          [acc : (Dict Bytes LiftedInt)]) : (Dict Bytes LiftedInt)
+  (case sorted-names
+    [(empty) acc]
+    [(cons name rest)
+     (build-index-by-name rest (+ idx 1) (dict-set acc name (lifted-int idx)))]))
+
+(define (lifted-int< [a : LiftedInt] [b : LiftedInt]) : Boolean
+  (case (tuple2 a b)
+    [(tuple2 (lifted-int ia) (lifted-int ib)) (< ia ib)]))
+
+(define (resolve-dep-indices
+          [dep-names : (List Bytes)]
+          [idx-by-name : (Dict Bytes LiftedInt)]
+          [rev-acc : (List LiftedInt)]) : (List LiftedInt)
+  (case dep-names
+    [(empty) (sort rev-acc lifted-int<)]
+    [(cons dep-name rest)
+     (resolve-dep-indices
+       rest
+       idx-by-name
+       (cons (dict-ref/panic idx-by-name dep-name) rev-acc))]))
+
+(define (build-stdlib-modules
+          [sorted-names : (List Bytes)]
+          [by-name : (Dict Bytes ValidatedNode)]
+          [deps-by-name : (Dict Bytes (List Bytes))]
+          [idx-by-name : (Dict Bytes LiftedInt)]
+          [rev-acc : (List StdlibModule)]) : (List StdlibModule)
+  (case sorted-names
+    [(empty) (reverse rev-acc)]
+    [(cons name rest)
+     (match-define (validated-node _ _ sig-bytes obj-bytes _) (dict-ref/panic by-name name))
+     (match-define dep-indices
+       (resolve-dep-indices (dict-ref-list deps-by-name name) idx-by-name (empty)))
+     (build-stdlib-modules
+       rest
+       by-name
+       deps-by-name
+       idx-by-name
+       (cons (stdlib-module name sig-bytes obj-bytes dep-indices) rev-acc))]))
+
+;; Validates `entries`, sorts topologically by `(bytes<)` tie-break, and encodes a `YSB1` bundle.
+(define (pack-stdlib-entries [entries : (List RawStdlibEntry)]) : (Either Bytes Bytes)
+  (case (validate-raw-entries
+          entries
+          (ann (Set Bytes) (make-set bytes-cmp))
+          (ann (Dict Bytes ValidatedNode) (make-dict bytes-cmp))
+          (ann (Dict Bytes Bytes) (make-dict bytes-cmp))
+          (empty))
+    [(left err) (left err)]
+    [(right (tuple3 by-name sig->name nodes))
+     (case (build-graph-data
+             nodes
+             sig->name
+             (graph-data
+               (ann (Dict Bytes (List Bytes)) (make-dict bytes-cmp))
+               (ann (Dict Bytes (List Bytes)) (make-dict bytes-cmp))
+               (ann (Dict Bytes LiftedInt) (make-dict bytes-cmp))))
+       [(left err) (left err)]
+       [(right (graph-data deps-by-name dependents in-degree))
+        (case (kahn-toposort (collect-zero-degree-names in-degree) dependents in-degree (empty))
+          [(left err) (left err)]
+          [(right sorted-names)
+           (let ([idx-by-name
+                   (build-index-by-name sorted-names 0 (ann (Dict Bytes LiftedInt) (make-dict bytes-cmp)))])
+             (encode-stdlib-bundle
+               (stdlib-bundle
+                 (build-stdlib-modules sorted-names by-name deps-by-name idx-by-name (empty)))))])])]))
