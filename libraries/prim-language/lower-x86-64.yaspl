@@ -449,17 +449,18 @@
   (match-define lowered-entry-block next-block)
   (match-define next-block (next-block-number next-block))
 
-  (match-define (tuple2 saved-registers _next-var)
+  (match-define (tuple2 saved-registers next-var)
     (compute-saved-registers next-var))
 
   (match-define extended-blocks (extend-blocks blocks))
 
-  (match-define (tuple2 _next-block new-blocks)
+  (match-define (tuple3 _next-block _next-var new-blocks)
     (indexed-set-fold
       extended-blocks
-      (lambda ([b : ExtendedBasicBlock] [acc : (Tuple2 BlockNumber (l:UnvalidatedBlockMap Reg))])
+      (lambda ([b : ExtendedBasicBlock]
+               [acc : (Tuple3 BlockNumber VarNumber (l:UnvalidatedBlockMap Reg))])
         (lower-block b extended-blocks saved-registers acc))
-      (tuple2 next-block (empty-blocks lowered-entry-block))))
+      (tuple3 next-block next-var (empty-blocks lowered-entry-block))))
   (match-define entry-block (make-entry-block convention extended-blocks saved-registers))
   (match-define new-blocks
     (l:unvalidated-block-map-add-block
@@ -574,13 +575,14 @@
 (define (lower-block [b : ExtendedBasicBlock]
                      [blocks : (IndexedSet ExtendedBasicBlock BlockNumber)]
                      [saved-registers : SavedRegisters]
-                     [acc : (Tuple2 BlockNumber (l:UnvalidatedBlockMap Reg))])
-  : (Tuple2 BlockNumber (l:UnvalidatedBlockMap Reg))
+                     [acc : (Tuple3 BlockNumber VarNumber (l:UnvalidatedBlockMap Reg))])
+  : (Tuple3 BlockNumber VarNumber (l:UnvalidatedBlockMap Reg))
   (match-define (extended-basic-block block-num _ instructions terminal) b)
-  (match-define (tuple3 end-insts terminal (tuple2 next-block acc-blocks))
+  (match-define (tuple3 end-insts terminal (tuple3 next-block next-var acc-blocks))
     (lower-extended-terminal terminal blocks saved-registers acc))
-  (tuple2
+  (tuple3
     next-block
+    next-var
     (l:unvalidated-block-map-add-block
       acc-blocks
       block-num
@@ -609,40 +611,68 @@
               (integer->decimal-bytes (length block-args)))))]
        [(just v) v])]))
 
-(define (move-args [args : (List (Tuple2 Var Var))]) : (List (l:Instruction Reg))
-  (match-define args
+;; Lower a simultaneous parallel move list `dest := src` into sequential moves.
+;; Acyclic leaves (`dest` not read as any remaining `src`) are emitted directly;
+;; pure cycles are broken by copying one `dest` to a fresh swap temporary and
+;; rewriting all remaining reads of that `dest` to the temporary.
+(define (move-args [args : (List (Tuple2 Var Var))] [next-var : VarNumber])
+  : (Tuple2 (List (l:Instruction Reg)) VarNumber)
+  (match-define filtered
     (filter
       (lambda ([arg : (Tuple2 Var Var)])
         (case arg
           [(tuple2 v1 v2)
            (not (var=? v1 v2))]))
       args))
-  (match-define moves : (Dict Var Var) (dict-add-all (make-dict var-cmp) args))
-  (if (has-cycle? moves)
-      (panic #"Cannot currently perform permutation of args when jumping to block")
-      (move-args/dict moves (empty))))
+  (match-define moves : (Dict Var Var) (dict-add-all (make-dict var-cmp) filtered))
+  (move-args/loop moves next-var (empty)))
 
+(define (find-acyclic-move [moves : (Dict Var Var)] [src-set : (Set Var)])
+  : (Maybe (Tuple2 Var Var))
+  (dict-fold
+    moves
+    (lambda ([dest : Var] [src : Var] [acc : (Maybe (Tuple2 Var Var))])
+      : (Maybe (Tuple2 Var Var))
+      (case acc
+        [(just _) acc]
+        [(nothing)
+         (if (set-member? src-set dest)
+             acc
+             (just (tuple2 dest src)))]))
+    (ann (Maybe (Tuple2 Var Var)) (nothing))))
 
-;; TODO implement this to avoid the posibility of infinite loops
-(define (has-cycle? [args : (Dict Var Var)]) : Boolean
-  #f)
+(define (rewrite-move-sources [moves : (Dict Var Var)] [old-src : Var] [new-src : Var])
+  : (Dict Var Var)
+  (dict-fold
+    moves
+    (lambda ([dest : Var] [src : Var] [acc : (Dict Var Var)])
+      (dict-set acc dest (if (var=? src old-src) new-src src)))
+    (ann (Dict Var Var) (make-dict var-cmp))))
 
-(define (move-args/dict [args : (Dict Var Var)] [list : (List (l:Instruction Reg))]) :
-  (List (l:Instruction Reg))
-  (case (dict-split args)
-    [(nothing) list]
-    [(just (tuple2 (tuple2 dest src) args))
-     (match-define (tuple2 args list) (move-args/dict* args src list))
-     (move-args/dict args (cons (l:move (temporary-reg dest) (temporary-reg src)) list))]))
-
-
-(define (move-args/dict* [args : (Dict Var Var)] [src : Var] [list : (List (l:Instruction Reg))]) :
-  (Tuple2 (Dict Var Var) (List (l:Instruction Reg)))
-  (case (dict-ref args src)
-    [(nothing) (tuple2 args list)]
-    [(just src2)
-     (match-define (tuple2 args list) (move-args/dict* (dict-remove args src) src2 list))
-     (tuple2 args (cons (l:move (temporary-reg src) (temporary-reg src2)) list))]))
+(define (move-args/loop
+          [moves : (Dict Var Var)]
+          [next-var : VarNumber]
+          [rev-insts : (List (l:Instruction Reg))])
+  : (Tuple2 (List (l:Instruction Reg)) VarNumber)
+  (if (dict-empty? moves)
+      (tuple2 (reverse rev-insts) next-var)
+      (let ([src-set (set-add-all (ann (Set Var) (make-set var-cmp)) (dict-values moves))])
+        (case (find-acyclic-move moves src-set)
+          [(just (tuple2 dest src))
+           (move-args/loop
+             (dict-remove moves dest)
+             next-var
+             (cons (l:move (temporary-reg dest) (temporary-reg src)) rev-insts))]
+          [(nothing)
+           (case (dict-split moves)
+             [(nothing) (tuple2 (reverse rev-insts) next-var)]
+             [(just (tuple2 (tuple2 dest _) _))
+              (match-define tmp (var #"swap" next-var))
+              (match-define next-var1 (next-var-number next-var))
+              (move-args/loop
+                (rewrite-move-sources moves dest tmp)
+                next-var1
+                (cons (l:move (temporary-reg tmp) (temporary-reg dest)) rev-insts))])]))))
 
 (define (find-block-arg [index : BlockNumber]
                         [blocks : (IndexedSet ExtendedBasicBlock BlockNumber)])
@@ -657,8 +687,9 @@
           [t : ExtendedTerminal]
           [blocks : (IndexedSet ExtendedBasicBlock BlockNumber)]
           [saved-registers : SavedRegisters]
-          [acc : (Tuple2 BlockNumber (l:UnvalidatedBlockMap Reg))])
-  : (Tuple3 (List (l:Instruction Reg)) (l:Terminal Reg) (Tuple2 BlockNumber (l:UnvalidatedBlockMap Reg)))
+          [acc : (Tuple3 BlockNumber VarNumber (l:UnvalidatedBlockMap Reg))])
+  : (Tuple3 (List (l:Instruction Reg)) (l:Terminal Reg)
+            (Tuple3 BlockNumber VarNumber (l:UnvalidatedBlockMap Reg)))
   (case t
     [(extended-terminal (r:return name))
      (tuple3
@@ -707,41 +738,49 @@
        (l:tail-call lowered-kind arg-regs)
        acc)]
     [(extended-terminal (r:jump (r:jump-target index args)))
+     (match-define (tuple3 next-block next-var acc-blocks) acc)
+     (match-define (tuple2 move-insts next-var1) (move-args (match-args index args blocks) next-var))
      (tuple3
-       (move-args (match-args index args blocks))
+       move-insts
        (l:jump index)
-       acc)]
+       (tuple3 next-block next-var1 acc-blocks))]
     [(extended-terminal (r:cond-jump condition (r:jump-target t-index t-args)
                                                (r:jump-target f-index f-args)))
-     (match-define (tuple2 next-block acc-blocks) acc)
-     (match-define (tuple3 t-target next-block acc-blocks)
-       : (Tuple3 BlockNumber BlockNumber (l:UnvalidatedBlockMap Reg))
+     (match-define (tuple3 next-block next-var acc-blocks) acc)
+     (match-define (tuple2 t-target (tuple3 next-block next-var acc-blocks))
+       : (Tuple2 BlockNumber (Tuple3 BlockNumber VarNumber (l:UnvalidatedBlockMap Reg)))
        (case t-args
          [(empty)
-          (tuple3 t-index next-block acc-blocks)]
+          (tuple2 t-index (tuple3 next-block next-var acc-blocks))]
          [_
-          (tuple3
+          (match-define (tuple2 move-insts next-var1)
+            (move-args (match-args t-index t-args blocks) next-var))
+          (tuple2
             next-block
-            (next-block-number next-block)
-            (l:unvalidated-block-map-add-block
-              acc-blocks
-              next-block
-              (l:basic-block (move-args (match-args t-index t-args blocks))
-                             (l:jump t-index))))]))
-     (match-define (tuple3 f-target next-block acc-blocks)
-       : (Tuple3 BlockNumber BlockNumber (l:UnvalidatedBlockMap Reg))
+            (tuple3
+              (next-block-number next-block)
+              next-var1
+              (l:unvalidated-block-map-add-block
+                acc-blocks
+                next-block
+                (l:basic-block move-insts (l:jump t-index)))))]))
+     (match-define (tuple2 f-target (tuple3 next-block next-var acc-blocks))
+       : (Tuple2 BlockNumber (Tuple3 BlockNumber VarNumber (l:UnvalidatedBlockMap Reg)))
        (case f-args
          [(empty)
-          (tuple3 f-index next-block acc-blocks)]
+          (tuple2 f-index (tuple3 next-block next-var acc-blocks))]
          [_
-          (tuple3
+          (match-define (tuple2 move-insts next-var1)
+            (move-args (match-args f-index f-args blocks) next-var))
+          (tuple2
             next-block
-            (next-block-number next-block)
-            (l:unvalidated-block-map-add-block
-              acc-blocks
-              next-block
-              (l:basic-block (move-args (match-args f-index f-args blocks))
-                             (l:jump f-index))))]))
+            (tuple3
+              (next-block-number next-block)
+              next-var1
+              (l:unvalidated-block-map-add-block
+                acc-blocks
+                next-block
+                (l:basic-block move-insts (l:jump f-index)))))]))
 
      (tuple3
        (case condition
@@ -790,7 +829,7 @@
               negated? (fixed-reg (rcx)) (fixed-reg (rdi)) (fixed-reg (rsi)))])
          t-target
          f-target)
-       (tuple2 next-block acc-blocks))]))
+       (tuple3 next-block next-var acc-blocks))]))
 
 (define (put-arguments-in-registers [args : (List Var)] [initial-offset : Int])
   : (Tuple2 (List (l:Instruction Reg)) (List Reg))

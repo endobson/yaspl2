@@ -13,6 +13,9 @@
       num-valid-temporary-x86-64-registers
       valid-temporary-x86-64-registers
     }
+    {#:patterns
+      temporary-reg
+    }
   }
   {(lowered-register-language)
     {#:types
@@ -26,6 +29,7 @@
       [basic-block l:basic-block]
       [cond-jump l:cond-jump]
       [function-definition l:function-definition]
+      [move l:move]
       [numeric-op-immediate l:numeric-op-immediate]
       [store-8byte/immediate l:store-8byte/immediate]
       [store-least-significant-byte/immediate l:store-least-significant-byte/immediate]
@@ -44,6 +48,7 @@
       fixed-pointer-offset
       function-definition
       int-literal
+      jump
       jump-target
       one-byte-mem-op
       plain-function-convention
@@ -163,6 +168,42 @@
                   (just (failure #"Expected direct cond-jump without trampoline blocks"))
                   (nothing))))))
 
+(define (test-cyclic-parallel-move) : (Maybe FailedAssertion)
+  (match-define b0 (initial-block-number))
+  (match-define b1 (next-block-number b0))
+  (match-define va (make-var #"a" 0))
+  (match-define vb (make-var #"b" 1))
+  (match-define blk0
+    (basic-block b0 (varargs list va vb) (empty)
+      (jump (jump-target b1 (varargs list vb va)))))
+  (match-define blk1
+    (basic-block b1 (varargs list va vb) (empty) (return va)))
+  (match-define blocks
+    (indexed-set-add-all
+      (make-indexed-set basic-block-number block-number-cmp)
+      (varargs list blk0 blk1)))
+  (match-define fn
+    (function-definition
+      (plain-function-convention 2 b0)
+      blocks
+      (var-number 2)
+      (next-block-number b1)))
+  (match-define (l:function-definition _ bmap) (lower-function fn))
+  (case (dict-ref (block-map-blocks bmap) b0)
+    [(nothing) (just (failure #"Missing lowered block b0"))]
+    [(just (l:basic-block insts _))
+     (case insts
+       [(cons (l:move (temporary-reg t1) (temporary-reg s1))
+          (cons (l:move (temporary-reg d2) (temporary-reg s2))
+            (cons (l:move (temporary-reg d3) (temporary-reg s3)) (empty))))
+        (if (and (and (not (var=? t1 va)) (not (var=? t1 vb)))
+                 (and (not (var=? s1 s2))
+                      (and (var=? s1 d2)
+                           (and (var=? s2 d3) (var=? t1 s3)))))
+            (nothing)
+            (just (failure #"Cyclic swap moves do not preserve both original values")))]
+       [_ (just (failure #"Expected exactly 3 moves for 2-variable swap"))])]))
+
 (define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
   (yunit/main stderr
     (varargs list
@@ -173,4 +214,6 @@
               (nothing)
               (just (failure #"Values should match.")))))
       (test-case #"lower-x86-64: immediate ops, tag-0 alloc, direct cond-jump"
-        test-immediate-ops))))
+        test-immediate-ops)
+      (test-case #"lower-x86-64: cyclic parallel-move swap uses fresh temporary"
+        test-cyclic-parallel-move))))
