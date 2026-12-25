@@ -1,0 +1,349 @@
+#:module (live-runtime protocol)
+#:import {
+  (bytes)
+  (data lifted-primitives)
+  (either)
+  (join-list)
+  (list)
+  (maybe)
+  (prim)
+  (tuples)
+}
+(export
+  (#:types ByteSpan CompileRequest CompileResponse StdlibBundle StdlibBundleIndex
+           StdlibModule StdlibModuleSpan)
+  (#:values byte-span compile-request compile-response stdlib-bundle stdlib-bundle-index
+            stdlib-module stdlib-module-span
+            decode-request decode-response decode-stdlib-bundle decode-stdlib-bundle-index
+            decode-u32-le encode-request encode-response encode-stdlib-bundle encode-u32-le
+            slice-byte-span)
+  (#:patterns byte-span compile-request compile-response stdlib-bundle stdlib-bundle-index
+              stdlib-module stdlib-module-span))
+
+;; Binary framing codecs for the live-runtime Wasm compiler and precompiled stdlib bundle.
+;;
+;; All integer headers and length prefixes are unsigned little-endian 32-bit integers (`u32_le`).
+;; Encoders assemble fragments with tail-recursive left-leaning `JoinList` accumulators so
+;; `jl->list` flattens in O(1) stack space prior to a single `bytes-append` allocation.
+;; `decode-stdlib-bundle-index` validates `YSB1` magic, strict topological DAG ordering
+;; (`0 <= dep-idx < current-module-idx`), byte bounds, and absence of trailing bytes while
+;; recording zero-copy `ByteSpan` ranges so unselected modules are never copied onto the heap.
+
+(types
+  ;; Half-open `[start, end)` slice within a backing `Bytes` buffer.
+  (define-type ByteSpan
+    (byte-span [start : Int] [end : Int]))
+  ;; Single precompiled stdlib module packed into a `YSB1` bundle.
+  (define-type StdlibModule
+    (stdlib-module
+      [name : Bytes]
+      [sig-bytes : Bytes]
+      [obj-bytes : Bytes]
+      [dep-indices : (List LiftedInt)]))
+  ;; Topologically ordered collection of precompiled stdlib modules.
+  (define-type StdlibBundle
+    (stdlib-bundle [modules : (List StdlibModule)]))
+  ;; Indexed `YSB1` module metadata storing zero-copy spans into the bundle buffer.
+  (define-type StdlibModuleSpan
+    (stdlib-module-span
+      [name : Bytes]
+      [sig-span : ByteSpan]
+      [obj-span : ByteSpan]
+      [dep-indices : (List LiftedInt)]))
+  ;; Validated `YSB1` bundle header + module table backed by the uncopied raw `Bytes`.
+  (define-type StdlibBundleIndex
+    (stdlib-bundle-index
+      [raw : Bytes]
+      [modules : (List StdlibModuleSpan)]))
+  ;; Compilation request sent to `compiler.wasm` over stdin.
+  (define-type CompileRequest
+    (compile-request
+      [stdlib-bundle : Bytes]
+      [user-source : Bytes]))
+  ;; Compilation response emitted by `compiler.wasm` on stdout.
+  (define-type CompileResponse
+    (compile-response
+      [ok : Boolean]
+      [module-name : Bytes]
+      [imports : Bytes]
+      [exports : Bytes]
+      [ir : Bytes]
+      [error : Bytes]
+      [wasm : Bytes])))
+
+;; Encodes an integer in `[0, 2^32 - 1]` as 4 little-endian bytes, or `(nothing)` if out of range.
+(define (encode-u32-le [v : Int]) : (Maybe Bytes)
+  (if (and (>= v 0) (<= v #xFFFFFFFF))
+      (just (bytes/u32-le (u32 v)))
+      (nothing)))
+
+(define (encode-u32-le! [v : Int]) : Bytes
+  (case (encode-u32-le v)
+    [(nothing) (panic #"Value out of u32_le range")]
+    [(just bs) bs]))
+
+;; Decodes a 4-byte little-endian unsigned integer starting at `offset` in `buf`.
+(define (decode-u32-le [buf : Bytes] [offset : Int]) : (Either Bytes LiftedInt)
+  (if (and (>= offset 0) (>= (- (bytes-length buf) offset) 4))
+      (right (lifted-int (bytes-ref/quad-le buf offset)))
+      (left #"Truncated u32_le")))
+
+;; Extracts the `Bytes` slice covered by `span` from `raw`.
+(define (slice-byte-span [raw : Bytes] [span : ByteSpan]) : Bytes
+  (match-define (byte-span start end) span)
+  (subbytes raw start end))
+
+(define (encode-len-prefixed-jl* [b : Bytes]) : (Either Bytes (JoinList Bytes))
+  (case (encode-u32-le (bytes-length b))
+    [(nothing) (left #"Field length exceeds u32_le range")]
+    [(just len-bytes) (right (varargs join-list len-bytes b))]))
+
+(define (encode-len-prefixed-jl! [b : Bytes]) : (JoinList Bytes)
+  (varargs join-list (encode-u32-le! (bytes-length b)) b))
+
+(define (decode-len-prefixed-span [buf : Bytes] [offset : Int]) : (Either Bytes ByteSpan)
+  (case (decode-u32-le buf offset)
+    [(left err) (left err)]
+    [(right (lifted-int len))
+     (let ([data-start (+ offset 4)])
+       (if (and (>= len 0) (>= (- (bytes-length buf) data-start) len))
+           (right (byte-span data-start (+ data-start len)))
+           (left #"Truncated length-prefixed field")))]))
+
+(define (decode-len-prefixed [buf : Bytes] [offset : Int])
+  : (Either Bytes (Tuple2 Bytes LiftedInt))
+  (case (decode-len-prefixed-span buf offset)
+    [(left err) (left err)]
+    [(right (byte-span start end))
+     (right (tuple2 (subbytes buf start end) (lifted-int end)))]))
+
+(define (encode-dep-indices-jl*
+          [deps : (List LiftedInt)]
+          [current-mod-idx : Int]
+          [acc : (JoinList Bytes)]) : (Either Bytes (JoinList Bytes))
+  (case deps
+    [(empty) (right acc)]
+    [(cons (lifted-int dep-idx) rest)
+     (if (and (>= dep-idx 0) (< dep-idx current-mod-idx))
+         (case (encode-u32-le dep-idx)
+           [(nothing) (left #"Dependency index exceeds u32_le range")]
+           [(just dep-bytes)
+            (encode-dep-indices-jl* rest current-mod-idx (snoc-jl acc dep-bytes))])
+         (left #"Malformed stdlib bundle: dependency index violates topological order"))]))
+
+(define (encode-stdlib-modules-jl*
+          [mods : (List StdlibModule)]
+          [mod-idx : Int]
+          [acc : (JoinList Bytes)]) : (Either Bytes (JoinList Bytes))
+  (case mods
+    [(empty) (right acc)]
+    [(cons (stdlib-module name sig-bytes obj-bytes deps) rest)
+     (case (encode-len-prefixed-jl* name)
+       [(left err) (left err)]
+       [(right name-jl)
+        (case (encode-len-prefixed-jl* sig-bytes)
+          [(left err) (left err)]
+          [(right sig-jl)
+           (case (encode-len-prefixed-jl* obj-bytes)
+             [(left err) (left err)]
+             [(right obj-jl)
+              (case (encode-u32-le (length deps))
+                [(nothing) (left #"Dependency count exceeds u32_le range")]
+                [(just num-deps-bytes)
+                 (case (encode-dep-indices-jl* deps mod-idx (empty-jl))
+                   [(left err) (left err)]
+                   [(right deps-jl)
+                    (encode-stdlib-modules-jl*
+                      rest
+                      (+ mod-idx 1)
+                      (varargs append-jl*
+                        acc
+                        name-jl
+                        sig-jl
+                        obj-jl
+                        (single-jl num-deps-bytes)
+                        deps-jl))])])])])])]))
+
+;; Encodes `bundle` in the `YSB1` binary stdlib bundle format, validating DAG dependency bounds.
+(define (encode-stdlib-bundle [bundle : StdlibBundle]) : (Either Bytes Bytes)
+  (match-define (stdlib-bundle mods) bundle)
+  (case (encode-u32-le (length mods))
+    [(nothing) (left #"Stdlib module count exceeds u32_le range")]
+    [(just mod-count-bytes)
+     (case (encode-stdlib-modules-jl* mods 0 (empty-jl))
+       [(left err) (left err)]
+       [(right mods-jl)
+        (right
+          (bytes-append
+            (jl->list
+              (varargs append-jl*
+                (single-jl #"YSB1")
+                (single-jl mod-count-bytes)
+                mods-jl))))])]))
+
+(define (decode-dep-indices
+          [input : Bytes]
+          [offset : Int]
+          [remaining : Int]
+          [current-mod-idx : Int]
+          [acc : (List LiftedInt)])
+  : (Either Bytes (Tuple2 (List LiftedInt) LiftedInt))
+  (if (= remaining 0)
+      (right (tuple2 (reverse acc) (lifted-int offset)))
+      (case (decode-u32-le input offset)
+        [(left err) (left err)]
+        [(right (lifted-int dep-idx))
+         (if (and (>= dep-idx 0) (< dep-idx current-mod-idx))
+             (decode-dep-indices
+               input
+               (+ offset 4)
+               (- remaining 1)
+               current-mod-idx
+               (cons (lifted-int dep-idx) acc))
+             (left #"Malformed stdlib bundle: dependency index out of range"))])))
+
+(define (decode-stdlib-modules-spans
+          [input : Bytes]
+          [offset : Int]
+          [mod-idx : Int]
+          [remaining : Int]
+          [acc : (List StdlibModuleSpan)])
+  : (Either Bytes (Tuple2 (List StdlibModuleSpan) LiftedInt))
+  (if (= remaining 0)
+      (right (tuple2 (reverse acc) (lifted-int offset)))
+      (case (decode-len-prefixed input offset)
+        [(left err) (left err)]
+        [(right (tuple2 name (lifted-int o1)))
+         (case (decode-len-prefixed-span input o1)
+           [(left err) (left err)]
+           [(right sig-span)
+            (match-define (byte-span _ o2) sig-span)
+            (case (decode-len-prefixed-span input o2)
+              [(left err) (left err)]
+              [(right obj-span)
+               (match-define (byte-span _ o3) obj-span)
+               (case (decode-u32-le input o3)
+                 [(left err) (left err)]
+                 [(right (lifted-int num-deps))
+                  (case (decode-dep-indices input (+ o3 4) num-deps mod-idx (empty))
+                    [(left err) (left err)]
+                    [(right (tuple2 deps (lifted-int o4)))
+                     (decode-stdlib-modules-spans
+                       input
+                       o4
+                       (+ mod-idx 1)
+                       (- remaining 1)
+                       (cons (stdlib-module-span name sig-span obj-span deps) acc))])])])])])))
+
+(define (has-ysb1-magic? [input : Bytes]) : Boolean
+  (if (>= (bytes-length input) 4)
+      (bytes=? (subbytes input 0 4) #"YSB1")
+      #f))
+
+;; Decodes and validates a `YSB1` bundle header and module directory without copying payloads.
+(define (decode-stdlib-bundle-index [input : Bytes]) : (Either Bytes StdlibBundleIndex)
+  (if (< (bytes-length input) 8)
+      (left #"Truncated stdlib bundle: header too short")
+      (if (not (has-ysb1-magic? input))
+          (left #"Malformed stdlib bundle: invalid magic")
+          (case (decode-u32-le input 4)
+            [(left _) (left #"Truncated stdlib bundle: missing module count")]
+            [(right (lifted-int num-mods))
+             (case (decode-stdlib-modules-spans input 8 0 num-mods (empty))
+               [(left err) (left err)]
+               [(right (tuple2 mods (lifted-int final-offset)))
+                (if (= final-offset (bytes-length input))
+                    (right (stdlib-bundle-index input mods))
+                    (left #"Malformed stdlib bundle: trailing bytes"))])]))))
+
+(define (materialize-stdlib-modules
+          [raw : Bytes]
+          [spans : (List StdlibModuleSpan)]
+          [rev-acc : (List StdlibModule)]) : (List StdlibModule)
+  (case spans
+    [(empty) (reverse rev-acc)]
+    [(cons (stdlib-module-span name sig-span obj-span deps) rest)
+     (materialize-stdlib-modules
+       raw
+       rest
+       (cons
+         (stdlib-module
+           name
+           (slice-byte-span raw sig-span)
+           (slice-byte-span raw obj-span)
+           deps)
+         rev-acc))]))
+
+;; Decodes and materializes all module signatures and objects from a `YSB1` stdlib bundle.
+(define (decode-stdlib-bundle [input : Bytes]) : (Either Bytes StdlibBundle)
+  (case (decode-stdlib-bundle-index input)
+    [(left err) (left err)]
+    [(right (stdlib-bundle-index raw mod-spans))
+     (right (stdlib-bundle (materialize-stdlib-modules raw mod-spans (empty))))]))
+
+;; Encodes a `CompileRequest` frame.
+(define (encode-request [req : CompileRequest]) : Bytes
+  (match-define (compile-request bundle user-src) req)
+  (bytes-append
+    (jl->list
+      (append-jl
+        (encode-len-prefixed-jl! bundle)
+        (encode-len-prefixed-jl! user-src)))))
+
+;; Decodes a `CompileRequest` frame.
+(define (decode-request [input : Bytes]) : (Either Bytes CompileRequest)
+  (case (decode-len-prefixed input 0)
+    [(left _) (left #"Truncated request: missing stdlib_bundle")]
+    [(right (tuple2 bundle (lifted-int o1)))
+     (case (decode-len-prefixed input o1)
+       [(left _) (left #"Truncated request: missing user_source")]
+       [(right (tuple2 user-src (lifted-int final-offset)))
+        (if (= final-offset (bytes-length input))
+            (right (compile-request bundle user-src))
+            (left #"Malformed request: trailing bytes"))])]))
+
+;; Encodes a `CompileResponse` frame.
+(define (encode-response [resp : CompileResponse]) : Bytes
+  (match-define (compile-response ok mod-name imports exports ir error wasm) resp)
+  (bytes-append
+    (jl->list
+      (varargs append-jl*
+        (single-jl (bytes/1 (u8 (if ok 1 0))))
+        (encode-len-prefixed-jl! mod-name)
+        (encode-len-prefixed-jl! imports)
+        (encode-len-prefixed-jl! exports)
+        (encode-len-prefixed-jl! ir)
+        (encode-len-prefixed-jl! error)
+        (encode-len-prefixed-jl! wasm)))))
+
+;; Decodes a `CompileResponse` frame.
+(define (decode-response [input : Bytes]) : (Either Bytes CompileResponse)
+  (if (< (bytes-length input) 1)
+      (left #"Truncated response: missing ok byte")
+      (let ([ok-byte (u8->s64 (bytes-ref input 0))])
+        (if (and (not (= ok-byte 0)) (not (= ok-byte 1)))
+            (left #"Malformed response: invalid ok byte")
+            (let ([ok (= ok-byte 1)])
+              (case (decode-len-prefixed input 1)
+                [(left err) (left err)]
+                [(right (tuple2 mod-name (lifted-int o1)))
+                 (case (decode-len-prefixed input o1)
+                   [(left err) (left err)]
+                   [(right (tuple2 imports (lifted-int o2)))
+                    (case (decode-len-prefixed input o2)
+                      [(left err) (left err)]
+                      [(right (tuple2 exports (lifted-int o3)))
+                       (case (decode-len-prefixed input o3)
+                         [(left err) (left err)]
+                         [(right (tuple2 ir (lifted-int o4)))
+                          (case (decode-len-prefixed input o4)
+                            [(left err) (left err)]
+                            [(right (tuple2 error (lifted-int o5)))
+                             (case (decode-len-prefixed input o5)
+                               [(left err) (left err)]
+                               [(right (tuple2 wasm (lifted-int o6)))
+                                (if (= o6 (bytes-length input))
+                                    (right
+                                      (compile-response
+                                        ok mod-name imports exports ir error wasm))
+                                    (left #"Malformed response: trailing bytes"))])])])])])]) )))))
