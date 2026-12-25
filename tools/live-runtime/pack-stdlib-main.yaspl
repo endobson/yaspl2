@@ -1,0 +1,54 @@
+#:module (live-runtime pack-stdlib-main)
+#:import {
+  (bytes)
+  (either)
+  (io)
+  (list)
+  (live-runtime pack-stdlib)
+  (prim)
+}
+(export
+  (#:values main))
+
+;; CLI entrypoint packing a `.manifest.sexp` produced by `yaspl_wasm_stdlib_bundle` into `YSB1`.
+
+(types)
+
+(define (load-raw-entries
+          [entries : (List ManifestEntry)]
+          [rev-acc : (List RawStdlibEntry)]) : (List RawStdlibEntry)
+  (case entries
+    [(empty) (reverse rev-acc)]
+    [(cons (manifest-entry name-path sig-path obj-path dep-sig-paths) rest)
+     (let ([name (call-with-input-file name-path read-all-bytes)])
+       (let ([sig-bytes (call-with-input-file sig-path read-all-bytes)])
+         (let ([obj-bytes (call-with-input-file obj-path read-all-bytes)])
+           (load-raw-entries
+             rest
+             (cons (raw-stdlib-entry name sig-path sig-bytes obj-bytes dep-sig-paths) rev-acc)))))]))
+
+(define (run [manifest-path : Bytes] [output-path : Bytes]) : (Either Bytes Bytes)
+  (let ([manifest-bytes (call-with-input-file manifest-path read-all-bytes)])
+    (case (parse-manifest-sexps manifest-path manifest-bytes)
+      [(left err) (left err)]
+      [(right entries)
+       (pack-stdlib-entries (load-raw-entries entries (empty)))])))
+
+(define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
+  (case (args->list args)
+    [(cons _ (cons manifest-path (cons output-path (empty))))
+     (case (run manifest-path output-path)
+       [(left err)
+        (begin
+          (write-line err stderr)
+          1)]
+       [(right bundle-bytes)
+        (begin
+          (call-with-output-file/void output-path
+            (lambda ([out : OutputPort]) : Void
+              (write-all-bytes bundle-bytes out)))
+          0)])]
+    [_
+     (begin
+       (write-line #"Usage: pack-stdlib <manifest.sexp> <output.bin>" stderr)
+       1)]))

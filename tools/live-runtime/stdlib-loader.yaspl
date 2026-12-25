@@ -1,0 +1,198 @@
+#:module (live-runtime stdlib-loader)
+#:import {
+  (bytes)
+  (data lifted-primitives)
+  (data source-location)
+  (dict)
+  (either)
+  (formats web-assembly-object)
+  (list)
+  (live-runtime protocol)
+  (maybe)
+  (module-name)
+  (module-signature)
+  (module-signature-serialization)
+  (prim)
+  (set)
+  (tuples)
+  {(yaspl languages source-language)
+    {#:types
+      Imports
+      Module
+    }
+    {#:values
+      module-imports
+      module-name*
+    }
+    {#:patterns
+      full-imports
+      partial-imports
+    }
+  }
+}
+(export
+  (#:values load-stdlib-closure))
+
+;; Lazy transitive stdlib loader backed by zero-copy `StdlibBundleIndex` spans.
+;;
+;; Validates the `YSB1` directory once, traces only the transitive stdlib modules
+;; reachable from `user-mod`'s direct imports in post-order (preserving the bundle's
+;; validated topological DAG invariant), checks collisions against `user-mod`, and
+;; slices/deserializes `.sig` + `.o` payloads strictly for selected modules.
+
+(types)
+
+(define (index-stdlib-spans
+          [spans : (List StdlibModuleSpan)]
+          [idx : Int]
+          [by-name : (Dict Bytes LiftedInt)]
+          [by-idx : (Dict LiftedInt StdlibModuleSpan)])
+  : (Either Bytes (Tuple2 (Dict Bytes LiftedInt) (Dict LiftedInt StdlibModuleSpan)))
+  (case spans
+    [(empty) (right (tuple2 by-name by-idx))]
+    [(cons sp rest)
+     (match-define (stdlib-module-span name _ _ _) sp)
+     (if (bytes=? name #"(prim)")
+         (left #"Malformed stdlib bundle: reserved module (prim)")
+         (case (dict-maybe-add by-name name (lifted-int idx))
+           [(nothing)
+            (left (bytes-append (varargs list #"Malformed stdlib bundle: duplicate module " name)))]
+           [(just next-by-name)
+            (index-stdlib-spans
+              rest
+              (+ idx 1)
+              next-by-name
+              (dict-set by-idx (lifted-int idx) sp))]))]))
+
+(define (extract-import-names [imps : (List Imports)]) : (List Bytes)
+  (map
+    (lambda ([imp : Imports]) : Bytes
+      (case imp
+        [(full-imports (source-span-annotated m _)) (mod-name->bytes m)]
+        [(partial-imports (source-span-annotated m _) _ _ _ _) (mod-name->bytes m)]))
+    imps))
+
+(define (visit-stdlib-idx
+          [idx : Int]
+          [span-by-idx : (Dict LiftedInt StdlibModuleSpan)]
+          [visited : (Set LiftedInt)]
+          [rev-order : (List StdlibModuleSpan)])
+  : (Tuple2 (Set LiftedInt) (List StdlibModuleSpan))
+  (let ([key (lifted-int idx)])
+    (if (set-member? visited key)
+        (tuple2 visited rev-order)
+        (let ([visited1 (set-add visited key)])
+          (case (dict-ref span-by-idx key)
+            [(nothing) (tuple2 visited1 rev-order)]
+            [(just sp)
+             (match-define (stdlib-module-span _ _ _ deps) sp)
+             (match-define (tuple2 visited2 rev-order2)
+               (foldl
+                 (lambda ([dep : LiftedInt]
+                          [st : (Tuple2 (Set LiftedInt) (List StdlibModuleSpan))])
+                   : (Tuple2 (Set LiftedInt) (List StdlibModuleSpan))
+                   (case dep
+                     [(lifted-int dep-idx)
+                      (case st
+                        [(tuple2 v r)
+                         (visit-stdlib-idx dep-idx span-by-idx v r)])]))
+                 deps
+                 (tuple2 visited1 rev-order)))
+             (tuple2 visited2 (cons sp rev-order2))])))))
+
+(define (visit-import-names
+          [names : (List Bytes)]
+          [user-mod-name : Bytes]
+          [idx-by-name : (Dict Bytes LiftedInt)]
+          [span-by-idx : (Dict LiftedInt StdlibModuleSpan)]
+          [visited : (Set LiftedInt)]
+          [rev-order : (List StdlibModuleSpan)])
+  : (List StdlibModuleSpan)
+  (case names
+    [(empty) (reverse rev-order)]
+    [(cons name rest)
+     (if (or (bytes=? name #"(prim)") (bytes=? name user-mod-name))
+         (visit-import-names rest user-mod-name idx-by-name span-by-idx visited rev-order)
+         (case (dict-ref idx-by-name name)
+           [(nothing)
+            (visit-import-names rest user-mod-name idx-by-name span-by-idx visited rev-order)]
+           [(just (lifted-int idx))
+            (case (visit-stdlib-idx idx span-by-idx visited rev-order)
+              [(tuple2 next-visited next-rev-order)
+               (visit-import-names
+                 rest
+                 user-mod-name
+                 idx-by-name
+                 span-by-idx
+                 next-visited
+                 next-rev-order)])]))]))
+
+(define (check-selected-collisions
+          [spans : (List StdlibModuleSpan)]
+          [user-mod-name : Bytes]) : (Maybe Bytes)
+  (case spans
+    [(empty) (nothing)]
+    [(cons (stdlib-module-span name _ _ _) rest)
+     (if (bytes=? name user-mod-name)
+         (just (bytes-append (varargs list #"Error: module name collides with stdlib module " name)))
+         (check-selected-collisions rest user-mod-name))]))
+
+(define (deserialize-stdlib-spans
+          [raw : Bytes]
+          [spans : (List StdlibModuleSpan)]
+          [rev-sigs : (List ModuleSignature)]
+          [rev-objs : (List WasmObject)])
+  : (Either Bytes (Tuple2 (List ModuleSignature) (List WasmObject)))
+  (case spans
+    [(empty) (right (tuple2 (reverse rev-sigs) (reverse rev-objs)))]
+    [(cons (stdlib-module-span name sig-span obj-span _) rest)
+     (let ([sig-bytes (slice-byte-span raw sig-span)])
+       (case (deserialize-module-signature (sourced-bytes (source-file name) sig-bytes))
+         [(left err)
+          (left
+            (bytes-append
+              (varargs list #"Failed to deserialize stdlib signature for " name #": " err)))]
+         [(right sig)
+          (let ([actual-name (mod-name->bytes (module-signature-name sig))])
+            (if (not (bytes=? actual-name name))
+                (left
+                  (bytes-append
+                    (varargs list #"Stdlib signature mismatch for " name #": got " actual-name)))
+                (let ([obj-bytes (slice-byte-span raw obj-span)])
+                  (case (deserialize-wasm-object obj-bytes)
+                    [(left err)
+                     (left
+                       (bytes-append
+                         (varargs list #"Failed to deserialize stdlib object for " name #": " err)))]
+                    [(right obj)
+                     (deserialize-stdlib-spans raw rest (cons sig rev-sigs) (cons obj rev-objs))]))))]))]))
+
+;; Validates `stdlib-raw`, resolves transitive stdlib dependencies of `user-mod`,
+;; and deserializes only those selected modules' signatures and Wasm objects.
+(define (load-stdlib-closure [stdlib-raw : Bytes] [user-mod : Module])
+  : (Either Bytes (Tuple2 (List ModuleSignature) (List WasmObject)))
+  (if (= (bytes-length stdlib-raw) 0)
+      (right (tuple2 (empty) (empty)))
+      (case (decode-stdlib-bundle-index stdlib-raw)
+        [(left bundle-err) (left bundle-err)]
+        [(right (stdlib-bundle-index raw mod-spans))
+         (case (index-stdlib-spans
+                 mod-spans
+                 0
+                 (ann (Dict Bytes LiftedInt) (make-dict bytes-cmp))
+                 (ann (Dict LiftedInt StdlibModuleSpan) (make-dict lifted-int-cmp)))
+           [(left idx-err) (left idx-err)]
+           [(right (tuple2 idx-by-name span-by-idx))
+            (let ([user-mod-name (mod-name->bytes (module-name* user-mod))])
+              (let ([selected
+                      (visit-import-names
+                        (extract-import-names (module-imports user-mod))
+                        user-mod-name
+                        idx-by-name
+                        span-by-idx
+                        (ann (Set LiftedInt) (make-set lifted-int-cmp))
+                        (ann (List StdlibModuleSpan) (empty)))])
+                (case (check-selected-collisions selected user-mod-name)
+                  [(just coll-err) (left coll-err)]
+                  [(nothing)
+                   (deserialize-stdlib-spans raw selected (empty) (empty))])))])])))
