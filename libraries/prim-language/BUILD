@@ -170,11 +170,19 @@ yaspl_test(
     name = "lower-x86-64-test",
     srcs = ["lower-x86-64-test.yaspl"],
     deps = [
+        ":block-number",
         ":lower-x86-64",
+        ":lowered-register-language",
+        ":register-language",
+        ":variant-info",
         "//libraries:yunit",
+        "//libraries/data:dict",
+        "//libraries/data:indexed-set",
         "//libraries/data:list",
         "//libraries/data:maybe",
         "//libraries/data:set",
+        "//libraries/yaspl:math-operations",
+        "//libraries/yaspl:var",
     ],
 )
 

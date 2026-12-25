@@ -68,12 +68,14 @@
       [reg-or-s8-s8 l:reg-or-s8-s8]
       [return l:return]
       [store-8byte l:store-8byte]
+      [store-8byte/immediate l:store-8byte/immediate]
       [store-8byte/scaled l:store-8byte/scaled]
       [store-least-significant-2byte l:store-least-significant-2byte]
       [store-least-significant-2byte/scaled l:store-least-significant-2byte/scaled]
       [store-least-significant-4byte l:store-least-significant-4byte]
       [store-least-significant-4byte/scaled l:store-least-significant-4byte/scaled]
       [store-least-significant-byte l:store-least-significant-byte]
+      [store-least-significant-byte/immediate l:store-least-significant-byte/immediate]
       [store-least-significant-byte/scaled l:store-least-significant-byte/scaled]
       [symbol-address l:symbol-address]
       [syscall l:syscall]
@@ -217,7 +219,9 @@
   (define-type ExtendedInstruction
     (extended-instruction [i : r:Instruction])
     (ex:numeric-op-immediate-inst [output : Var] [op : NumericBinOp] [input : Var] [amount : S32])
-    (ex:comparison-op-immediate-inst [output : Var] [op : ComparisonBinOp] [input : Var] [amount : S32]))
+    (ex:comparison-op-immediate-inst [output : Var] [op : ComparisonBinOp] [input : Var] [amount : S32])
+    (ex:store-8byte-immediate-inst [loc : Var] [offset : Int] [val : S32])
+    (ex:store-1byte-immediate-inst [loc : Var] [offset : Int] [val : U8]))
 
   (define-type ExtendedTerminal
     (extended-terminal [t : r:Terminal]))
@@ -710,16 +714,34 @@
     [(extended-terminal (r:cond-jump condition (r:jump-target t-index t-args)
                                                (r:jump-target f-index f-args)))
      (match-define (tuple2 next-block acc-blocks) acc)
-     (match-define new-acc-blocks : (l:UnvalidatedBlockMap Reg)
-       (l:unvalidated-block-map-add-block
-         (l:unvalidated-block-map-add-block
-            acc-blocks
+     (match-define (tuple3 t-target next-block acc-blocks)
+       : (Tuple3 BlockNumber BlockNumber (l:UnvalidatedBlockMap Reg))
+       (case t-args
+         [(empty)
+          (tuple3 t-index next-block acc-blocks)]
+         [_
+          (tuple3
             next-block
-            (l:basic-block (move-args (match-args t-index t-args blocks))
-                           (l:jump t-index)))
-         (next-block-number next-block)
-         (l:basic-block (move-args (match-args f-index f-args blocks))
-                        (l:jump f-index))))
+            (next-block-number next-block)
+            (l:unvalidated-block-map-add-block
+              acc-blocks
+              next-block
+              (l:basic-block (move-args (match-args t-index t-args blocks))
+                             (l:jump t-index))))]))
+     (match-define (tuple3 f-target next-block acc-blocks)
+       : (Tuple3 BlockNumber BlockNumber (l:UnvalidatedBlockMap Reg))
+       (case f-args
+         [(empty)
+          (tuple3 f-index next-block acc-blocks)]
+         [_
+          (tuple3
+            next-block
+            (next-block-number next-block)
+            (l:unvalidated-block-map-add-block
+              acc-blocks
+              next-block
+              (l:basic-block (move-args (match-args f-index f-args blocks))
+                             (l:jump f-index))))]))
 
      (tuple3
        (case condition
@@ -766,9 +788,9 @@
            [(r:memory-compare-condition negated? _size _v1 _v2)
             (l:memory-compare-condition
               negated? (fixed-reg (rcx)) (fixed-reg (rdi)) (fixed-reg (rsi)))])
-         next-block
-         (next-block-number next-block))
-       (tuple2 (next-block-number (next-block-number next-block)) new-acc-blocks))]))
+         t-target
+         f-target)
+       (tuple2 next-block acc-blocks))]))
 
 (define (put-arguments-in-registers [args : (List Var)] [initial-offset : Int])
   : (Tuple2 (List (l:Instruction Reg)) (List Reg))
@@ -838,7 +860,13 @@
        (l:numeric-op-immediate (temporary-reg output) op v))]
     [(ex:comparison-op-immediate-inst output op l v)
      (varargs list
-       (l:comparison-op-immediate (temporary-reg output) op (temporary-reg l) v))]))
+       (l:comparison-op-immediate (temporary-reg output) op (temporary-reg l) v))]
+    [(ex:store-8byte-immediate-inst loc offset val)
+     (varargs list
+       (l:store-8byte/immediate (temporary-reg loc) offset val))]
+    [(ex:store-1byte-immediate-inst loc offset val)
+     (varargs list
+       (l:store-least-significant-byte/immediate (temporary-reg loc) offset val))]))
 
 (define (lower-register-instruction [i : r:Instruction]) : (List (l:Instruction Reg))
   (case i
@@ -904,14 +932,20 @@
            (l:store-8byte (temporary-reg output) (* 8 field-number) (temporary-reg v)))
          fields))]
     [(r:variant-allocate-inst output (variant-info tag symbol) tag-var fields)
+     (match-define tag-val (u8->s64 tag))
      (append
-       (varargs list
-         (l:int-literal (fixed-reg (rax)) (+ 8 (* 8 (length fields))))
-         (heap-allocate)
-         (l:move (temporary-reg output) (fixed-reg (rax)))
-         (l:symbol-address (temporary-reg tag-var) symbol)
-         (l:numeric-op-immediate (temporary-reg tag-var) (add-op) (s32 (u8->s64 tag)))
-         (l:store-8byte (temporary-reg output) 0 (temporary-reg tag-var)))
+       (append
+         (varargs list
+           (l:int-literal (fixed-reg (rax)) (+ 8 (* 8 (length fields))))
+           (heap-allocate)
+           (l:move (temporary-reg output) (fixed-reg (rax)))
+           (l:symbol-address (temporary-reg tag-var) symbol))
+         (if (= tag-val 0)
+             (varargs list
+               (l:store-8byte (temporary-reg output) 0 (temporary-reg tag-var)))
+             (varargs list
+               (l:numeric-op-immediate (temporary-reg tag-var) (add-op) (s32 tag-val))
+               (l:store-8byte (temporary-reg output) 0 (temporary-reg tag-var)))))
        (map/indexed
          (lambda ([v : Var] [field-number : Int])
            (l:store-8byte (temporary-reg output) (+ 8 (* 8 field-number)) (temporary-reg v)))
@@ -1002,6 +1036,45 @@
       (empty)))
   (extended-basic-block block-num vars instructions terminal))
 
+(define (specialize-commutative-numeric-immediate
+          [i : r:Instruction]
+          [v : Var]
+          [op : NumericBinOp]
+          [left : Var]
+          [right : Var]
+          [constants : (Dict Var LiftedInt)]) : ExtendedInstruction
+  (case (dict-ref constants left)
+    [(just (lifted-int val))
+     (case (maybe-s32 val)
+       [(just (lifted-s32 imm))
+        (ex:numeric-op-immediate-inst v op right imm)]
+       [(nothing)
+        (extended-instruction i)])]
+    [(nothing)
+     (case (dict-ref constants right)
+       [(just (lifted-int val))
+        (case (maybe-s32 val)
+          [(just (lifted-s32 imm))
+           (ex:numeric-op-immediate-inst v op left imm)]
+          [(nothing)
+           (extended-instruction i)])]
+       [(nothing)
+        (extended-instruction i)])]))
+
+(define (specialize-shift-immediate
+          [i : r:Instruction]
+          [v : Var]
+          [op : NumericBinOp]
+          [left : Var]
+          [right : Var]
+          [constants : (Dict Var LiftedInt)]) : ExtendedInstruction
+  (case (dict-ref constants right)
+    [(just (lifted-int val))
+     (if (and (>= val 0) (<= val 63))
+         (ex:numeric-op-immediate-inst v op left (s32 val))
+         (extended-instruction i))]
+    [(nothing) (extended-instruction i)]))
+
 (define (specialize-instructions-to-immediate/block*
           [instructions : (List r:Instruction)]
           [terminal : r:Terminal]
@@ -1012,7 +1085,6 @@
     [(cons i instructions)
      (match-define new-instruction
        (case i
-         ;; TODO Handle more operations
          [(r:bin-op-inst v (numeric-bin-op (sub-op)) left right)
           (case (dict-ref constants right)
             [(nothing) (extended-instruction i)]
@@ -1023,41 +1095,17 @@
                [(nothing)
                 (extended-instruction i)])])]
          [(r:bin-op-inst v (numeric-bin-op (add-op)) left right)
-          (case (dict-ref constants left)
-            [(just (lifted-int val))
-             (case (maybe-s32 val)
-               [(just (lifted-s32 val))
-                (ex:numeric-op-immediate-inst v (add-op) right val)]
-               [(nothing)
-                (extended-instruction i)])]
-            [(nothing)
-             (case (dict-ref constants right)
-               [(just (lifted-int val))
-                (case (maybe-s32 val)
-                  [(just (lifted-s32 val))
-                   (ex:numeric-op-immediate-inst v (add-op) left val)]
-                  [(nothing)
-                   (extended-instruction i)])]
-               [(nothing)
-                (extended-instruction i)])])]
+          (specialize-commutative-numeric-immediate i v (add-op) left right constants)]
          [(r:bin-op-inst v (numeric-bin-op (mult-op)) left right)
-          (case (dict-ref constants left)
-            [(just (lifted-int val))
-             (case (maybe-s32 val)
-               [(just (lifted-s32 val))
-                (ex:numeric-op-immediate-inst v (mult-op) right val)]
-               [(nothing)
-                (extended-instruction i)])]
-            [(nothing)
-             (case (dict-ref constants right)
-               [(just (lifted-int val))
-                (case (maybe-s32 val)
-                  [(just (lifted-s32 val))
-                   (ex:numeric-op-immediate-inst v (mult-op) left val)]
-                  [(nothing)
-                   (extended-instruction i)])]
-               [(nothing)
-                (extended-instruction i)])])]
+          (specialize-commutative-numeric-immediate i v (mult-op) left right constants)]
+         [(r:bin-op-inst v (numeric-bin-op (bitwise-and-op)) left right)
+          (specialize-commutative-numeric-immediate i v (bitwise-and-op) left right constants)]
+         [(r:bin-op-inst v (numeric-bin-op (bitwise-ior-op)) left right)
+          (specialize-commutative-numeric-immediate i v (bitwise-ior-op) left right constants)]
+         [(r:bin-op-inst v (numeric-bin-op (logical-shift-left-op)) left right)
+          (specialize-shift-immediate i v (logical-shift-left-op) left right constants)]
+         [(r:bin-op-inst v (numeric-bin-op (logical-shift-right-op)) left right)
+          (specialize-shift-immediate i v (logical-shift-right-op) left right constants)]
          [(r:bin-op-inst v (comparison-bin-op op) left right)
           (case (dict-ref constants right)
             [(just (lifted-int val))
@@ -1075,6 +1123,22 @@
                   [(just (lifted-s32 val))
                    (ex:comparison-op-immediate-inst v (flip-comparison op) right val)])]
                [(nothing) (extended-instruction i)])])]
+         [(r:pointer-set!-inst (r:eight-byte-mem-op) ptr (r:fixed-pointer-offset offset) val-var)
+          (case (dict-ref constants val-var)
+            [(just (lifted-int val))
+             (case (maybe-s32 val)
+               [(just (lifted-s32 imm))
+                (ex:store-8byte-immediate-inst ptr offset imm)]
+               [(nothing)
+                (extended-instruction i)])]
+            [(nothing) (extended-instruction i)])]
+         [(r:pointer-set!-inst (r:one-byte-mem-op) ptr (r:fixed-pointer-offset offset) val-var)
+          (case (dict-ref constants val-var)
+            [(just (lifted-int val))
+             (if (and (>= val 0) (<= val 255))
+                 (ex:store-1byte-immediate-inst ptr offset (u8 val))
+                 (extended-instruction i))]
+            [(nothing) (extended-instruction i)])]
          [i (extended-instruction i)]))
      (match-define new-constants
        (case i
@@ -1141,7 +1205,9 @@
       (case i
         [(extended-instruction i) (r:used-vars/instruction i acc)]
         [(ex:numeric-op-immediate-inst _ _ v _) (set-add acc v)]
-        [(ex:comparison-op-immediate-inst _ _ v _) (set-add acc v)]))
+        [(ex:comparison-op-immediate-inst _ _ v _) (set-add acc v)]
+        [(ex:store-8byte-immediate-inst ptr _ _) (set-add acc ptr)]
+        [(ex:store-1byte-immediate-inst ptr _ _) (set-add acc ptr)]))
     instructions
     (used-vars/terminal terminal)))
 
@@ -1153,10 +1219,14 @@
   (case i
     [(extended-instruction i) (r:side-effect-free-instruction? i)]
     [(ex:numeric-op-immediate-inst _ _ _ _) #t]
-    [(ex:comparison-op-immediate-inst _ _ _ _) #t]))
+    [(ex:comparison-op-immediate-inst _ _ _ _) #t]
+    [(ex:store-8byte-immediate-inst _ _ _) #f]
+    [(ex:store-1byte-immediate-inst _ _ _) #f]))
 
 (define (output-var [i : ExtendedInstruction]) : (Maybe Var)
   (case i
     [(extended-instruction i) (r:output-var i)]
     [(ex:numeric-op-immediate-inst v _ _ _) (just v)]
-    [(ex:comparison-op-immediate-inst v _ _ _) (just v)]))
+    [(ex:comparison-op-immediate-inst v _ _ _) (just v)]
+    [(ex:store-8byte-immediate-inst _ _ _) (nothing)]
+    [(ex:store-1byte-immediate-inst _ _ _) (nothing)]))
