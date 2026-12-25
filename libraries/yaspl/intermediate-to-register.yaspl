@@ -51,6 +51,7 @@
       [tail-call r:tail-call]
       [unary-op-inst r:unary-op-inst]
       var-or-s32-s32
+      var-or-s32-var
       [variant-allocate-inst r:variant-allocate-inst]
       [variant-ref-inst r:variant-ref-inst]
     }
@@ -348,6 +349,7 @@
        (start-block join-block (varargs list join-var) acc))]
     [(bytes-case-expr expr (bytes-case-clause name body) (default-case-clause default-expr))
      (match-define (tuple2 value-var acc) (convert-expr expr env acc))
+     (match-define (tuple2 cmp-block acc) (fresh-block-number acc))
      (match-define (tuple2 continue-block acc) (fresh-block-number acc))
      (match-define (tuple2 fail-block acc) (fresh-block-number acc))
 
@@ -355,11 +357,24 @@
      (match-define (tuple2 bytes-var acc) (fresh-var acc #"bytes"))
      (match-define (tuple2 adj-size-var acc) (fresh-var acc #"adj"))
      (match-define (tuple2 base-size-var acc) (fresh-var acc #"base-size"))
+     (match-define (tuple2 val-len-var acc) (fresh-var acc #"val-len"))
      (match-define (tuple2 size-var acc) (fresh-var acc #"size"))
      (match-define acc (add-instruction acc (r:symbol-address-inst bytes-var symbol)))
      (match-define acc
        (add-instruction acc (r:pointer-ref-inst base-size-var (eight-byte-mem-op) bytes-var
                                                 (fixed-pointer-offset 8))))
+     (match-define acc
+       (add-instruction acc (r:pointer-ref-inst val-len-var (eight-byte-mem-op) value-var
+                                                (fixed-pointer-offset 8))))
+     (match-define acc
+       (add-terminal acc
+         (r:cond-jump
+           (comparison-condition
+             (not-equal-op)
+             (compare-s64 (compare-mem-arg-val val-len-var) (var-or-s32-var base-size-var)))
+           (jump-target fail-block (empty))
+           (jump-target cmp-block (empty)))))
+     (match-define acc (start-block cmp-block (empty) acc))
      (match-define acc (add-instruction acc (r:int-literal adj-size-var 16)))
      (match-define acc (add-instruction acc (r:bin-op-inst size-var (numeric-bin-op (add-op))
                                                            base-size-var adj-size-var)))
@@ -382,7 +397,10 @@
     [(variant-case-expr expr clauses default-clause)
      (match-define (tuple2 value-var acc) (convert-expr expr env acc))
      (match-define (tuple2 join-block acc) (fresh-block-number acc))
-     (match-define acc (convert-variant-clauses value-var clauses default-clause join-block env acc))
+     (match-define acc
+       (if (>= (length clauses) 3)
+           (convert-variant-clauses-binary value-var clauses default-clause join-block env acc)
+           (convert-variant-clauses value-var clauses default-clause join-block env acc)))
      (match-define (tuple2 join-var acc) (fresh-var* acc #"join"))
      (tuple2
        join-var
@@ -422,6 +440,129 @@
      (tuple2
        result-var
        (start-block dead-block-num (varargs list result-var) acc))]))
+
+(define (variant-clause-tag [c : VariantCaseClause]) : Int
+  (case c
+    [(variant-case-clause (variant-destruction-info tag _ _) _ _)
+     (u8->s64 tag)]))
+
+(define (split-list-at [xs : (List VariantCaseClause)] [n : Int])
+  : (Tuple2 (List VariantCaseClause) (List VariantCaseClause))
+  (if (<= n 0)
+      (tuple2 (empty) xs)
+      (case xs
+        [(empty) (tuple2 (empty) (empty))]
+        [(cons x rest)
+         (match-define (tuple2 l r) (split-list-at rest (- n 1)))
+         (tuple2 (cons x l) r)])))
+
+(define (convert-variant-clauses-binary
+          [value-var : Var]
+          [clauses : (List VariantCaseClause)]
+          [default-clause : (Maybe DefaultCaseClause)]
+          [join-block : BlockNumber]
+          [env : Environment]
+          [acc : Accumulator])
+  : BlockAccumulator
+  (match-define (tuple2 tag-var acc) (fresh-var acc #"tag"))
+  (match-define acc
+    (add-instruction acc
+      (r:pointer-ref-inst tag-var (one-byte-mem-op) value-var (fixed-pointer-offset 0))))
+  (match-define sorted
+    (sort clauses
+      (lambda ([a : VariantCaseClause] [b : VariantCaseClause]) : Boolean
+        (< (variant-clause-tag a) (variant-clause-tag b)))))
+  (case default-clause
+    [(nothing)
+     (emit-variant-tag-tree value-var tag-var sorted (nothing) join-block env acc)]
+    [(just (default-case-clause default-expr))
+     (match-define (tuple2 default-block acc) (fresh-block-number acc))
+     (match-define acc
+       (emit-variant-tag-tree value-var tag-var sorted (just default-block) join-block env acc))
+     (match-define acc (start-block default-block (empty) acc))
+     (match-define (tuple2 fail-val acc) (convert-expr default-expr env acc))
+     (add-terminal acc (r:jump (jump-target join-block (varargs list fail-val))))]))
+
+(define (emit-variant-clause-body
+          [value-var : Var]
+          [clause : VariantCaseClause]
+          [join-block : BlockNumber]
+          [env : Environment]
+          [acc : Accumulator]) : BlockAccumulator
+  (case clause
+    [(variant-case-clause info fields body)
+     (match-define (tuple2 continue-env acc) (extract-fields value-var info fields env acc))
+     (match-define (tuple2 success-val acc) (convert-expr body continue-env acc))
+     (add-terminal acc (r:jump (jump-target join-block (varargs list success-val))))]))
+
+(define (emit-variant-tag-tree
+          [value-var : Var]
+          [tag-var : Var]
+          [clauses : (List VariantCaseClause)]
+          [default-block : (Maybe BlockNumber)]
+          [join-block : BlockNumber]
+          [env : Environment]
+          [acc : Accumulator]) : BlockAccumulator
+  (case clauses
+    [(empty)
+     (case default-block
+       [(just db) (add-terminal acc (r:jump (jump-target db (empty))))]
+       [(nothing) (panic #"Variant clause without cases or default clause")])]
+    [(cons c0 (empty))
+     (case default-block
+       [(nothing)
+        (emit-variant-clause-body value-var c0 join-block env acc)]
+       [(just db)
+        (match-define (tuple2 hit-block acc) (fresh-block-number acc))
+        (match-define acc
+          (add-terminal acc
+            (r:cond-jump
+              (comparison-condition
+                (not-equal-op)
+                (compare-s64 (compare-mem-arg-val tag-var) (var-or-s32-s32 (s32 (variant-clause-tag c0)))))
+              (jump-target db (empty))
+              (jump-target hit-block (empty)))))
+        (emit-variant-clause-body value-var c0 join-block env (start-block hit-block (empty) acc))])]
+    [(cons c0 (cons c1 (empty)))
+     (match-define (tuple2 hit0-block acc) (fresh-block-number acc))
+     (match-define (tuple2 miss0-block acc) (fresh-block-number acc))
+     (match-define acc
+       (add-terminal acc
+         (r:cond-jump
+           (comparison-condition
+             (not-equal-op)
+             (compare-s64 (compare-mem-arg-val tag-var) (var-or-s32-s32 (s32 (variant-clause-tag c0)))))
+           (jump-target miss0-block (empty))
+           (jump-target hit0-block (empty)))))
+     (match-define acc
+       (emit-variant-clause-body value-var c0 join-block env (start-block hit0-block (empty) acc)))
+     (emit-variant-tag-tree
+       value-var tag-var (varargs list c1) default-block join-block env
+       (start-block miss0-block (empty) acc))]
+    [_
+     (match-define mid (quotient (length clauses) 2))
+     (match-define (tuple2 left-clauses right-clauses) (split-list-at clauses mid))
+     (case right-clauses
+       [(empty) (panic #"Empty right half in binary variant dispatch")]
+       [(cons first _)
+        (match-define mid-tag (variant-clause-tag first))
+        (match-define (tuple2 left-block acc) (fresh-block-number acc))
+        (match-define (tuple2 right-block acc) (fresh-block-number acc))
+        (match-define acc
+          (add-terminal acc
+            (r:cond-jump
+              (comparison-condition
+                (less-than-op)
+                (compare-s64 (compare-mem-arg-val tag-var) (var-or-s32-s32 (s32 mid-tag))))
+              (jump-target left-block (empty))
+              (jump-target right-block (empty)))))
+        (match-define acc
+          (emit-variant-tag-tree
+            value-var tag-var left-clauses default-block join-block env
+            (start-block left-block (empty) acc)))
+        (emit-variant-tag-tree
+          value-var tag-var right-clauses default-block join-block env
+          (start-block right-block (empty) acc))])]))
 
 (define (convert-variant-clauses
           [value-var : Var]
