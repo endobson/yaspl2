@@ -1,6 +1,9 @@
 #:module (color-graph-test)
 #:import {
+  (bytes)
   (color-graph)
+  (dict)
+  (either)
   (list)
   (lower-x86-64)
   (lowered-live-variables)
@@ -8,9 +11,11 @@
   (prim)
   (prim-language)
   (prim-to-register)
+  (set)
   (system-abi)
   (tuples)
   (yaspl math-operations)
+  (yaspl var)
   (yunit)
 }
 (export
@@ -27,7 +32,6 @@
     (varargs list
       (return (bin-op-expr (numeric-bin-op (add-op)) (int-literal 1) (int-literal 2))))))
 
-
 (define (color-function [fun : FunctionDefinition]) : (Maybe FailedAssertion)
   (match-define (tuple2 _name reg-f) (convert-function fun (osx-syscall-abi)))
   (case (color-graph
@@ -36,7 +40,31 @@
               (live-variables
                 (lower-function reg-f)
                 reg-cmp))))
-    [_ (nothing)]))
+    [(left _) (just (failure #"Unexpected spill"))]
+    [(right _) (nothing)]))
+
+(define (check-caller-saved-preference [fun : FunctionDefinition]) : (Maybe FailedAssertion)
+  (match-define (tuple2 _name reg-f) (convert-function fun (osx-syscall-abi)))
+  (case (color-graph
+          (initial-state
+            (blocks->live-out-states
+              (live-variables
+                (lower-function reg-f)
+                reg-cmp))))
+    [(left _) (just (failure #"Unexpected spill"))]
+    [(right mapping)
+     (match-define callee-saved (callee-saved-temporary-x86-64-registers))
+     (match-define bad
+       (dict-filter
+         mapping
+         (lambda ([v : Var] [r : X8664Register])
+           (case v
+             [(var name _)
+              (and (not (bytes=? name #"saved"))
+                   (set-member? callee-saved r))]))))
+     (if (= 0 (dict-count bad))
+         (nothing)
+         (just (failure #"Non-saved variable assigned to callee-saved register in simple function")))]))
 
 (define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
   (yunit/main stderr
@@ -48,4 +76,6 @@
       (test-case #"color-graph: fun1"
         (lambda () (color-function (function1))))
       (test-case #"color-graph: fun2"
-        (lambda () (color-function (function2)))))))
+        (lambda () (color-function (function2))))
+      (test-case #"color-graph: caller-saved preference"
+        (lambda () (check-caller-saved-preference (function2)))))))

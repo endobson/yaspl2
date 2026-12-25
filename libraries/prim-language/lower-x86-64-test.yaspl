@@ -1,20 +1,208 @@
 #:module (lower-x86-64-test)
 #:import {
+  (block-number)
+  (data indexed-set)
+  (dict)
   (list)
   {(lower-x86-64)
+    {#:types
+      Reg
+    }
     {#:values
+      lower-function
       num-valid-temporary-x86-64-registers
       valid-temporary-x86-64-registers
+    }
+    {#:patterns
+      temporary-reg
+    }
+  }
+  {(lowered-register-language)
+    {#:types
+      [BasicBlock l:BasicBlock]
+      Instruction
+    }
+    {#:values
+      block-map-blocks
+    }
+    {#:patterns
+      [basic-block l:basic-block]
+      [cond-jump l:cond-jump]
+      [function-definition l:function-definition]
+      [move l:move]
+      [numeric-op-immediate l:numeric-op-immediate]
+      [store-8byte/immediate l:store-8byte/immediate]
+      [store-least-significant-byte/immediate l:store-least-significant-byte/immediate]
     }
   }
   (maybe)
   (prim)
+  (prim-language variant-info)
+  {(register-language)
+    {#:values
+      basic-block
+      basic-block-number
+      bin-op-inst
+      cond-jump
+      eight-byte-mem-op
+      fixed-pointer-offset
+      function-definition
+      int-literal
+      jump
+      jump-target
+      one-byte-mem-op
+      plain-function-convention
+      pointer-set!-inst
+      return
+      var-condition
+      variant-allocate-inst
+    }
+  }
   (set)
+  (yaspl math-operations)
+  (yaspl var)
   (yunit)
 }
 (export
   (#:values main))
 (types)
+
+(define (make-var [name : Bytes] [n : Int]) : Var
+  (var name (var-number n)))
+
+(define (block-instructions [b : (l:BasicBlock Reg)]) : (List (Instruction Reg))
+  (case b
+    [(l:basic-block insts _) insts]))
+
+(define (test-immediate-ops) : (Maybe FailedAssertion)
+  (match-define b0 (initial-block-number))
+  (match-define ptr (make-var #"p" 0))
+  (match-define c8 (make-var #"c8" 1))
+  (match-define cff (make-var #"cff" 2))
+  (match-define c0 (make-var #"c0" 3))
+  (match-define r1 (make-var #"r1" 4))
+  (match-define r2 (make-var #"r2" 5))
+  (match-define r3 (make-var #"r3" 6))
+  (match-define r4 (make-var #"r4" 7))
+  (match-define r5 (make-var #"r5" 8))
+  (match-define tag-v (make-var #"t" 9))
+  (match-define b1 (next-block-number b0))
+  (match-define b2 (next-block-number b1))
+  (match-define b3 (next-block-number b2))
+  (match-define blocks
+    (indexed-set-add
+      (indexed-set-add
+        (indexed-set-add
+          (make-indexed-set basic-block-number block-number-cmp)
+          (basic-block b0 (varargs list ptr)
+            (varargs list
+              (int-literal c8 8)
+              (int-literal cff #xFF)
+              (int-literal c0 0)
+              (bin-op-inst r1 (numeric-bin-op (logical-shift-right-op)) ptr c8)
+              (bin-op-inst r2 (numeric-bin-op (logical-shift-left-op)) r1 c8)
+              (bin-op-inst r3 (numeric-bin-op (bitwise-and-op)) r2 cff)
+              (bin-op-inst r4 (numeric-bin-op (bitwise-ior-op)) r3 c8)
+              (pointer-set!-inst (eight-byte-mem-op) ptr (fixed-pointer-offset 0) c0)
+              (pointer-set!-inst (one-byte-mem-op) ptr (fixed-pointer-offset 1) cff)
+              (variant-allocate-inst r5 (variant-info (u8 0) #"desc") tag-v (empty)))
+            (cond-jump (var-condition r4) (jump-target b1 (empty)) (jump-target b2 (empty)))))
+        (basic-block b1 (empty) (empty) (return r4)))
+      (basic-block b2 (empty) (empty) (return r5))))
+  (match-define lf
+    (lower-function
+      (function-definition
+        (plain-function-convention 1 b0)
+        blocks
+        (var-number 10)
+        b3)))
+  (match-define lowered-blocks
+    (case lf
+      [(l:function-definition _ bm) (block-map-blocks bm)]))
+  (match-define b0-lowered (dict-ref/panic lowered-blocks b0))
+  (match-define insts (block-instructions b0-lowered))
+  (match-define num-imm-ops
+    (length
+      (filter
+        (lambda ([i : (Instruction Reg)])
+          (case i
+            [(l:numeric-op-immediate _ (logical-shift-right-op) _) #t]
+            [(l:numeric-op-immediate _ (logical-shift-left-op) _) #t]
+            [(l:numeric-op-immediate _ (bitwise-and-op) _) #t]
+            [(l:numeric-op-immediate _ (bitwise-ior-op) _) #t]
+            [_ #f]))
+        insts)))
+  (match-define has-store8
+    (> (length
+         (filter
+           (lambda ([i : (Instruction Reg)])
+             (case i [(l:store-8byte/immediate _ _ _) #t] [_ #f]))
+           insts))
+       0))
+  (match-define has-store1
+    (> (length
+         (filter
+           (lambda ([i : (Instruction Reg)])
+             (case i [(l:store-least-significant-byte/immediate _ _ _) #t] [_ #f]))
+           insts))
+       0))
+  (match-define has-add0
+    (> (length
+         (filter
+           (lambda ([i : (Instruction Reg)])
+             (case i [(l:numeric-op-immediate _ (add-op) v) (= 0 (s32->s64 v))] [_ #f]))
+           insts))
+       0))
+  (match-define direct-cond-jump?
+    (case b0-lowered
+      [(l:basic-block _ (l:cond-jump _ t f))
+       (and (block-number=? t b1) (block-number=? f b2))]
+      [_ #f]))
+  (if (not (= num-imm-ops 4))
+      (just (failure #"Expected 4 immediate shift/bitwise ops"))
+      (if (not (and has-store8 has-store1))
+          (just (failure #"Expected immediate 8-byte and 1-byte stores"))
+          (if has-add0
+              (just (failure #"Did not expect addq $0 for tag-0 variant allocation"))
+              (if (not direct-cond-jump?)
+                  (just (failure #"Expected direct cond-jump without trampoline blocks"))
+                  (nothing))))))
+
+(define (test-cyclic-parallel-move) : (Maybe FailedAssertion)
+  (match-define b0 (initial-block-number))
+  (match-define b1 (next-block-number b0))
+  (match-define va (make-var #"a" 0))
+  (match-define vb (make-var #"b" 1))
+  (match-define blk0
+    (basic-block b0 (varargs list va vb) (empty)
+      (jump (jump-target b1 (varargs list vb va)))))
+  (match-define blk1
+    (basic-block b1 (varargs list va vb) (empty) (return va)))
+  (match-define blocks
+    (indexed-set-add-all
+      (make-indexed-set basic-block-number block-number-cmp)
+      (varargs list blk0 blk1)))
+  (match-define fn
+    (function-definition
+      (plain-function-convention 2 b0)
+      blocks
+      (var-number 2)
+      (next-block-number b1)))
+  (match-define (l:function-definition _ bmap) (lower-function fn))
+  (case (dict-ref (block-map-blocks bmap) b0)
+    [(nothing) (just (failure #"Missing lowered block b0"))]
+    [(just (l:basic-block insts _))
+     (case insts
+       [(cons (l:move (temporary-reg t1) (temporary-reg s1))
+          (cons (l:move (temporary-reg d2) (temporary-reg s2))
+            (cons (l:move (temporary-reg d3) (temporary-reg s3)) (empty))))
+        (if (and (and (not (var=? t1 va)) (not (var=? t1 vb)))
+                 (and (not (var=? s1 s2))
+                      (and (var=? s1 d2)
+                           (and (var=? s2 d3) (var=? t1 s3)))))
+            (nothing)
+            (just (failure #"Cyclic swap moves do not preserve both original values")))]
+       [_ (just (failure #"Expected exactly 3 moves for 2-variable swap"))])]))
 
 (define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
   (yunit/main stderr
@@ -24,4 +212,8 @@
           (if (= (set-count (valid-temporary-x86-64-registers))
                  (num-valid-temporary-x86-64-registers))
               (nothing)
-              (just (failure #"Values should match."))))))))
+              (just (failure #"Values should match.")))))
+      (test-case #"lower-x86-64: immediate ops, tag-0 alloc, direct cond-jump"
+        test-immediate-ops)
+      (test-case #"lower-x86-64: cyclic parallel-move swap uses fresh temporary"
+        test-cyclic-parallel-move))))

@@ -1,15 +1,24 @@
 #:module (yaspl optimize-intermediate)
 #:import {
   (bytes)
+  (data lifted-primitives)
   (dict)
   (intermediate-expression)
   (intermediate-language)
   (list)
   (maybe)
+  (module-name)
   (module-signature)
+  (numbers)
   (prim)
+  (prim-names)
+  (prim-types)
+  (set)
   (top-level-name)
   (tuples)
+  (variant-info)
+  (yaspl mangle-names)
+  (yaspl math-operations)
   (yaspl var)
 }
 (export
@@ -19,12 +28,37 @@
     (optimize-environment
       [inlineable : (Dict TopLevelName InlineableFunction)]
       [known-functions : (Dict TopLevelName TopLevelName)]
+      [byte-lengths : (Dict TopLevelName LiftedInt)]
+      [trivial-variants : (Dict TopLevelName LiftedU8)]
       [locals : (Dict Var AbstractValue)]))
   (define-type AbstractValue
     (av-unknown)
-    (av-symbol [s : TopLevelName])))
+    (av-symbol [s : TopLevelName])
+    (av-int [v : Int])
+    (av-bool [v : Boolean])
+    (av-local [v : Var])
+    (av-trivial-variant [tag : U8])
+    (av-variant [tag : U8] [fields : (List Expression)]))
+  (define-type HoistState
+    (hoist-state
+      [mod-name : ModName]
+      [existing-names : (Set TopLevelName)]
+      [dedup : (Dict Bytes TopLevelName)]
+      [rev-constants : (List ConstantDefinition)]
+      [next-id : Int]))
+  (define-type ClosureInfo
+    (closure-info
+      [fun-name : TopLevelName]
+      [captured : (List Expression)]))
+  (define-type InlineState
+    (inline-state
+      [next-var : VarNumber]
+      [budget : Int]
+      [non-empty-fvs : (Set TopLevelName)]))
+  )
 
 (define (make-optimize-environment [mod : Module]) : OptimizeEnvironment
+  (match-define consts (module-constants mod))
   (optimize-environment
     (add-all-inlineable-functions
       (imports-static-info (module-imports mod))
@@ -36,7 +70,29 @@
       (add-all-known-functions
         (module-static-info mod)
         (make-dict top-level-name-cmp)))
+    (collect-byte-lengths consts (ann (Dict TopLevelName LiftedInt) (make-dict top-level-name-cmp)))
+    (collect-trivial-variants consts (ann (Dict TopLevelName LiftedU8) (make-dict top-level-name-cmp)))
     (make-dict var-cmp)))
+
+(define (collect-byte-lengths
+          [consts : (List ConstantDefinition)]
+          [acc : (Dict TopLevelName LiftedInt)]) : (Dict TopLevelName LiftedInt)
+  (case consts
+    [(empty) acc]
+    [(cons (bytes-constant name value) rest)
+     (collect-byte-lengths rest (dict-set acc name (lifted-int (bytes-length value))))]
+    [(cons _ rest)
+     (collect-byte-lengths rest acc)]))
+
+(define (collect-trivial-variants
+          [consts : (List ConstantDefinition)]
+          [acc : (Dict TopLevelName LiftedU8)]) : (Dict TopLevelName LiftedU8)
+  (case consts
+    [(empty) acc]
+    [(cons (trivial-variant-constant name _ tag) rest)
+     (collect-trivial-variants rest (dict-set acc name (lifted-u8 tag)))]
+    [(cons _ rest)
+     (collect-trivial-variants rest acc)]))
 
 (define (add-all-inlineable-functions
           [sigs : (Dict TopLevelName TopLevelSignature)]
@@ -68,46 +124,94 @@
            [(nothing) env])]))
     env))
 
+(define (build-non-empty-free-vars [defs : (List FunctionDefinition)]) : (Set TopLevelName)
+  (foldl
+    (lambda ([f : FunctionDefinition] [acc : (Set TopLevelName)])
+      (case f
+        [(function-definition name _ _ (cons _ _) _ _)
+         (set-add acc name)]
+        [_ acc]))
+    defs
+    (ann (Set TopLevelName) (make-set top-level-name-cmp))))
+
 (define (optimize-intermediate-module [mod : Module]) : Module
   (match-define (module name imports exports definitions constants static-info) mod)
+  (match-define env (make-optimize-environment mod))
+  (match-define candidates
+    (build-inline-candidates definitions (optimize-environment-known-functions env)))
+  (match-define non-empty-fvs (build-non-empty-free-vars definitions))
+  (match-define opt-defs
+    (optimize-function-definitions definitions env candidates non-empty-fvs))
+  (match-define (tuple2 hoisted-defs new-consts)
+    (hoist-module-constants name constants opt-defs))
   (module name imports exports
-          (optimize-function-definitions definitions (make-optimize-environment mod))
-          constants static-info))
+          hoisted-defs
+          (append constants new-consts)
+          static-info))
 
 (define (optimize-function-definitions [functions : (List FunctionDefinition)]
-                                       [env : OptimizeEnvironment])
+                                       [env : OptimizeEnvironment]
+                                       [candidates : (Dict TopLevelName FunctionDefinition)]
+                                       [non-empty-fvs : (Set TopLevelName)])
   : (List FunctionDefinition)
   (map
-    (lambda ([f : FunctionDefinition]) (optimize-function-definition f env))
+    (lambda ([f : FunctionDefinition]) (optimize-function-definition f env candidates non-empty-fvs))
     functions))
 
 (define (optimize-function-definition [function : FunctionDefinition]
-                                      [env : OptimizeEnvironment])
+                                      [env : OptimizeEnvironment]
+                                      [candidates : (Dict TopLevelName FunctionDefinition)]
+                                      [non-empty-fvs : (Set TopLevelName)])
   : FunctionDefinition
   (match-define (function-definition name type args free-vars next-var body) function)
   (match-define env (add-arguments (append args free-vars) env))
-  (function-definition name type args free-vars next-var (optimize-expr body env)))
+  (match-define b0 (optimize-expr body env))
+  (match-define safe-nv (ensure-fresh-var-number next-var b0))
+  (match-define (tuple2 b1 st1)
+    (inline-expr
+      b0
+      candidates
+      (optimize-environment-inlineable env)
+      (ann (Dict Var ClosureInfo) (make-dict var-cmp))
+      (inline-state safe-nv 8 non-empty-fvs)))
+  (match-define final-nv
+    (case st1
+      [(inline-state nv _ _) nv]))
+  ;; Bounded fixed-point simplification (3 passes handle inline -> fold -> DCE cascades).
+  (function-definition name type args free-vars final-nv (optimize-expr/iters 3 b1 env)))
+
+(define (optimize-expr/iters [iters : Int] [expr : Expression] [env : OptimizeEnvironment])
+  : Expression
+  (if (<= iters 0)
+      expr
+      (optimize-expr/iters (- iters 1) (optimize-expr expr env) env)))
 
 (define (optimize-expr [expr : Expression] [env : OptimizeEnvironment]) : Expression
   (match-define recur (lambda ([e : Expression]) (optimize-expr e env)))
   (case expr
     [(int-literal _) expr]
     [(boolean-literal _) expr]
-    [(local-var-expr _) expr]
+    [(local-var-expr v)
+     (case (dict-ref (optimize-environment-locals env) v)
+       [(just (av-int n)) (int-literal n)]
+       [(just (av-bool b)) (boolean-literal b)]
+       [(just (av-local target)) (local-var-expr target)]
+       [(just (av-symbol s)) (global-var-expr s)]
+       [_ expr])]
     [(global-var-expr _) expr]
     [(if-expr c t f)
-     (if-expr (recur c) (recur t) (recur f))]
+     (simplify-if (recur c) (recur t) (recur f))]
     [(begin-expr exprs last-expr)
-     (begin-expr (map recur exprs) (recur last-expr))]
+     (simplify-begin (map recur exprs) (recur last-expr))]
     [(create-closure-expr fun-name args)
      (create-closure-expr fun-name (map recur args))]
     [(call-closure-expr tail-position op args)
-     (match-define op (recur op))
-     (case (abstract-value->known-function (expr->abstract-value op env) env)
+     (match-define opt-op (recur op))
+     (case (abstract-value->known-function (expr->abstract-value opt-op env) env)
        [(just fun-name)
         (recur (call-function-expr tail-position fun-name args))]
        [(nothing)
-        (call-closure-expr tail-position op (map recur args))])]
+        (call-closure-expr tail-position opt-op (map recur args))])]
     [(call-function-expr tail-position fun-name args)
      (match-define opt-args (map recur args))
      (case (dict-ref (optimize-environment-inlineable env) fun-name)
@@ -116,7 +220,7 @@
        [(just (variant-accessor-inlineable-function index info))
         (case opt-args
           [(cons opt-expr (empty))
-           (variant-field-ref-expr opt-expr index info)]
+           (simplify-variant-field-ref opt-expr index info env)]
           [_ (panic #"Bad variant access inlining")])]
        [(just (zero-arg-constant-inlineable-function value))
         (case opt-args
@@ -126,92 +230,534 @@
        [(just (variant-constructor-inlineable-function tag))
         (make-variant-expr tag opt-args)]
        [(nothing)
-        (call-function-expr tail-position fun-name opt-args)])]
+        (try-fold-narrow-cast tail-position fun-name opt-args)])]
     [(let-expr name expr body)
-     (match-define expr (recur expr))
-     (match-define av (expr->abstract-value expr env))
-     (match-define body (optimize-expr body (add-local name av env)))
-     (let-expr name expr body)]
-    [(int-case-expr expr (int-case-clause val body) (default-case-clause default))
-     (int-case-expr
-       (recur expr)
-       (int-case-clause val (recur body))
-       (default-case-clause (recur default)))]
-    [(bytes-case-expr expr (bytes-case-clause val body) (default-case-clause default))
+     (match-define opt-expr (recur expr))
+     (match-define av (expr->abstract-value opt-expr env))
+     (match-define opt-body (optimize-expr body (add-local name av env)))
+     (if (set-member? (expr-local-refs opt-body) name)
+         (let-expr name opt-expr opt-body)
+         (if (pure-expr? opt-expr)
+             opt-body
+             (simplify-begin (varargs list opt-expr) opt-body)))]
+    [(int-case-expr scrutinee (int-case-clause val body) (default-case-clause default))
+     (match-define opt-scrut (recur scrutinee))
+     (case (unwrap-no-op-casts opt-scrut)
+       [(int-literal v)
+        (if (= v val)
+            (recur body)
+            (recur default))]
+       [_
+        (int-case-expr
+          opt-scrut
+          (int-case-clause val (recur body))
+          (default-case-clause (recur default)))])]
+    [(bytes-case-expr scrutinee (bytes-case-clause val body) (default-case-clause default))
      (bytes-case-expr
-       (recur expr)
+       (recur scrutinee)
        (bytes-case-clause val (recur body))
        (default-case-clause (recur default)))]
-    [(variant-case-expr expr clauses default)
-     (variant-case-expr
-       (recur expr)
-       (map (lambda ([v : VariantCaseClause])
-              (case v
-                [(variant-case-clause info fields body)
-                 (match-define env
-                   (add-locals (map (lambda ([v : Var]) (tuple2 v (av-unknown))) fields) env))
-                 (variant-case-clause info fields (optimize-expr body env))]))
-            clauses)
-       (case default
-         [(nothing) (nothing)]
-         [(just (default-case-clause default-expr))
-          (just (default-case-clause (recur default-expr)))]))]
-    [(bytes-length-expr bytes)
-     (bytes-length-expr (recur bytes))]
-    [(bytes-ref-expr bytes off)
-     (bytes-ref-expr (recur bytes) (recur off))]
-    [(bytes-set!-expr bytes off val)
-     (bytes-set!-expr (recur bytes) (recur off) (recur val))]
+    [(variant-case-expr scrutinee clauses default)
+     (match-define opt-scrut (recur scrutinee))
+     (match-define scrut-av (expr->abstract-value opt-scrut env))
+     (case scrut-av
+       [(av-trivial-variant tag)
+        (case (find-matching-variant-clause tag clauses default)
+          [(just matched)
+           (recur matched)]
+          [(nothing)
+           (optimize-variant-case-default opt-scrut clauses default env)])]
+       [(av-variant tag fields)
+        (case (find-matching-variant-clause/fields tag fields clauses default)
+          [(just matched)
+           (recur matched)]
+          [(nothing)
+           (optimize-variant-case-default opt-scrut clauses default env)])]
+       [_
+        (optimize-variant-case-default opt-scrut clauses default env)])]
+    [(bytes-length-expr b)
+     (match-define opt-b (recur b))
+     (case (unwrap-no-op-casts opt-b)
+       [(global-var-expr name)
+        (case (dict-ref (optimize-environment-byte-lengths env) name)
+          [(just (lifted-int len)) (int-literal len)]
+          [(nothing) (bytes-length-expr opt-b)])]
+       [_ (bytes-length-expr opt-b)])]
+    [(bytes-ref-expr b off)
+     (bytes-ref-expr (recur b) (recur off))]
+    [(bytes-set!-expr b off val)
+     (bytes-set!-expr (recur b) (recur off) (recur val))]
     [(prim-numeric-bin-op op l r)
-     (prim-numeric-bin-op op (recur l) (recur r))]
+     (simplify-numeric-bin-op op (recur l) (recur r))]
     [(prim-comparison-bin-op op l r)
-     (prim-comparison-bin-op op (recur l) (recur r))]
+     (simplify-comparison-bin-op op (recur l) (recur r))]
     [(prim-logical-bin-op op l r)
-     (prim-logical-bin-op op (recur l) (recur r))]
+     (simplify-logical-bin-op op (recur l) (recur r))]
     [(prim-logical-unary-op op e)
-     (prim-logical-unary-op op (recur e))]
+     (simplify-logical-unary-op op (recur e))]
     [(make-variant-expr info exprs)
      (make-variant-expr info (map recur exprs))]
-    [(variant-field-ref-expr expr index info)
-     (variant-field-ref-expr (recur expr) index info)]
+    [(variant-field-ref-expr target index info)
+     (simplify-variant-field-ref (recur target) index info env)]
     [(no-op-cast-op src dest e)
-     (no-op-cast-op src dest e)]
+     (no-op-cast-op src dest (recur e))]
     [(halt-expr)
      (halt-expr)]
     [(join-expr v)
      (join-expr v)]
     [(join-point-expr v expr body)
-     (join-point-expr v (recur expr) (recur body))]))
+     (match-define opt-body (recur body))
+     (if (set-member? (expr-join-refs opt-body) v)
+         (join-point-expr v (recur expr) opt-body)
+         opt-body)]))
+
+(define (optimize-variant-case-default
+          [opt-scrut : Expression]
+          [clauses : (List VariantCaseClause)]
+          [default : (Maybe DefaultCaseClause)]
+          [env : OptimizeEnvironment]) : Expression
+  (variant-case-expr
+    opt-scrut
+    (map (lambda ([v : VariantCaseClause])
+           (case v
+             [(variant-case-clause info fields body)
+              (match-define env2
+                (add-locals (map (lambda ([fv : Var]) (tuple2 fv (av-unknown))) fields) env))
+              (variant-case-clause info fields (optimize-expr body env2))]))
+         clauses)
+    (case default
+      [(nothing) (nothing)]
+      [(just (default-case-clause default-expr))
+       (just (default-case-clause (optimize-expr default-expr env)))])))
+
+(define (find-matching-variant-clause
+          [tag : U8]
+          [clauses : (List VariantCaseClause)]
+          [default : (Maybe DefaultCaseClause)]) : (Maybe Expression)
+  (case clauses
+    [(empty)
+     (case default
+       [(just (default-case-clause d)) (just d)]
+       [(nothing) (nothing)])]
+    [(cons (variant-case-clause (variant-destruction-info ctag _ _) fields body) rest)
+     (if (= (u8->s64 tag) (u8->s64 ctag))
+         (case fields
+           [(empty) (just body)]
+           [_ (nothing)])
+         (find-matching-variant-clause tag rest default))]))
+
+(define (bind-fields-as-lets
+          [fields : (List Var)]
+          [values : (List Expression)]
+          [body : Expression]) : (Maybe Expression)
+  (case (tuple2 fields values)
+    [(tuple2 (empty) (empty)) (just body)]
+    [(tuple2 (cons fvar rest-f) (cons val rest-v))
+     (case (bind-fields-as-lets rest-f rest-v body)
+       [(just inner) (just (let-expr fvar val inner))]
+       [(nothing) (nothing)])]
+    [_ (nothing)]))
+
+(define (find-matching-variant-clause/fields
+          [tag : U8]
+          [field-values : (List Expression)]
+          [clauses : (List VariantCaseClause)]
+          [default : (Maybe DefaultCaseClause)]) : (Maybe Expression)
+  (case clauses
+    [(empty)
+     (case default
+       [(just (default-case-clause d)) (just d)]
+       [(nothing) (nothing)])]
+    [(cons (variant-case-clause (variant-destruction-info ctag _ _) fields body) rest)
+     (if (= (u8->s64 tag) (u8->s64 ctag))
+         (bind-fields-as-lets fields field-values body)
+         (find-matching-variant-clause/fields tag field-values rest default))]))
+
+(define (simplify-variant-field-ref
+          [target : Expression]
+          [index : Int]
+          [info : VariantDestructionInfo]
+          [env : OptimizeEnvironment]) : Expression
+  (case (expr->abstract-value target env)
+    [(av-variant _ fields)
+     (case (list-ref fields index)
+       [(just field-e) field-e]
+       [(nothing) (variant-field-ref-expr target index info)])]
+    [_ (variant-field-ref-expr target index info)]))
+
+(define (simplify-if [c : Expression] [t : Expression] [f : Expression]) : Expression
+  (case (unwrap-no-op-casts c)
+    [(boolean-literal b) (if b t f)]
+    [(prim-logical-unary-op (not-op) inner)
+     (simplify-if inner f t)]
+    [_ (if-expr c t f)]))
+
+(define (flatten-begin-exprs [es : (List Expression)] [acc : (List Expression)])
+  : (List Expression)
+  (case es
+    [(empty) (reverse acc)]
+    [(cons e rest)
+     (case e
+       [(begin-expr inner-es inner-last)
+        (flatten-begin-exprs
+          (append inner-es (cons inner-last rest))
+          acc)]
+       [_
+        (if (pure-expr? e)
+            (flatten-begin-exprs rest acc)
+            (flatten-begin-exprs rest (cons e acc)))])]))
+
+(define (simplify-begin [exprs : (List Expression)] [last-expr : Expression]) : Expression
+  (match-define flat-prefix (flatten-begin-exprs exprs (empty)))
+  (case last-expr
+    [(begin-expr inner-es inner-last)
+     (match-define all-prefix (append flat-prefix (flatten-begin-exprs inner-es (empty))))
+     (case all-prefix
+       [(empty) inner-last]
+       [_ (begin-expr all-prefix inner-last)])]
+    [_
+     (case flat-prefix
+       [(empty) last-expr]
+       [_ (begin-expr flat-prefix last-expr)])]))
+
+;; Guard folded integer results so x86-64 imm-s64 assembly (which calls u64) never
+;; panics on negative 64-bit immediates below INT32_MIN, and Racket bootstrap bignums
+;; (e.g. `1 << 63 = 9223372036854775808`) never exceed INT64_MAX.
+(define (safe-folded-int? [v : Int]) : Boolean
+  (and (>= v (- 0 #x80000000)) (<= v #x7FFFFFFFFFFFFFFF)))
+
+(define (simplify-numeric-bin-op
+          [op : NumericBinOp]
+          [l : Expression]
+          [r : Expression]) : Expression
+  (case (tuple2 (unwrap-no-op-casts l) (unwrap-no-op-casts r))
+    [(tuple2 (int-literal lv) (int-literal rv))
+     (case op
+       [(add-op)
+        (match-define res (+ lv rv))
+        (if (safe-folded-int? res) (int-literal res) (prim-numeric-bin-op op l r))]
+       [(sub-op)
+        (match-define res (- lv rv))
+        (if (safe-folded-int? res) (int-literal res) (prim-numeric-bin-op op l r))]
+       [(mult-op)
+        (match-define res (* lv rv))
+        (if (safe-folded-int? res) (int-literal res) (prim-numeric-bin-op op l r))]
+       [(bitwise-and-op)
+        (match-define res (bitwise-and lv rv))
+        (if (safe-folded-int? res) (int-literal res) (prim-numeric-bin-op op l r))]
+       [(bitwise-ior-op)
+        (match-define res (bitwise-ior lv rv))
+        (if (safe-folded-int? res) (int-literal res) (prim-numeric-bin-op op l r))]
+       [(logical-shift-left-op)
+        (if (and (>= rv 0) (<= rv 63))
+            (let ([res (logical-shift-left lv rv)])
+              (if (safe-folded-int? res) (int-literal res) (prim-numeric-bin-op op l r)))
+            (prim-numeric-bin-op op l r))]
+       [(logical-shift-right-op)
+        (if (and (>= lv 0) (and (>= rv 0) (<= rv 63)))
+            (let ([res (logical-shift-right lv rv)])
+              (if (safe-folded-int? res) (int-literal res) (prim-numeric-bin-op op l r)))
+            (prim-numeric-bin-op op l r))]
+       ;; Never fold negative dividends on x86-64 host due to idivq zero-extension bug.
+       [(quotient-op)
+        (if (and (>= lv 0) (> rv 0))
+            (int-literal (quotient lv rv))
+            (prim-numeric-bin-op op l r))]
+       [(remainder-op)
+        (if (and (>= lv 0) (> rv 0))
+            (int-literal (remainder lv rv))
+            (prim-numeric-bin-op op l r))])]
+    [(tuple2 _ (int-literal rv))
+     (case op
+       [(add-op) (if (= rv 0) l (prim-numeric-bin-op op l r))]
+       [(sub-op) (if (= rv 0) l (prim-numeric-bin-op op l r))]
+       [(mult-op)
+        (if (= rv 1)
+            l
+            (if (and (= rv 0) (pure-expr? l))
+                (int-literal 0)
+                (prim-numeric-bin-op op l r)))]
+       [(bitwise-and-op)
+        (if (= rv (- 0 1))
+            l
+            (if (and (= rv 0) (pure-expr? l))
+                (int-literal 0)
+                (prim-numeric-bin-op op l r)))]
+       [(bitwise-ior-op) (if (= rv 0) l (prim-numeric-bin-op op l r))]
+       [(logical-shift-left-op) (if (= rv 0) l (prim-numeric-bin-op op l r))]
+       [(logical-shift-right-op) (if (= rv 0) l (prim-numeric-bin-op op l r))]
+       [_ (prim-numeric-bin-op op l r)])]
+    [(tuple2 (int-literal lv) _)
+     (case op
+       [(add-op) (if (= lv 0) r (prim-numeric-bin-op op l r))]
+       [(mult-op)
+        (if (= lv 1)
+            r
+            (if (and (= lv 0) (pure-expr? r))
+                (int-literal 0)
+                (prim-numeric-bin-op op l r)))]
+       [(bitwise-and-op)
+        (if (= lv (- 0 1))
+            r
+            (if (and (= lv 0) (pure-expr? r))
+                (int-literal 0)
+                (prim-numeric-bin-op op l r)))]
+       [(bitwise-ior-op) (if (= lv 0) r (prim-numeric-bin-op op l r))]
+       [_ (prim-numeric-bin-op op l r)])]
+    [_ (prim-numeric-bin-op op l r)]))
+
+(define (simplify-comparison-bin-op
+          [op : ComparisonBinOp]
+          [l : Expression]
+          [r : Expression]) : Expression
+  (case (tuple2 (unwrap-no-op-casts l) (unwrap-no-op-casts r))
+    [(tuple2 (int-literal lv) (int-literal rv))
+     (boolean-literal
+       (case op
+         [(equal-op) (= lv rv)]
+         [(not-equal-op) (not (= lv rv))]
+         [(less-than-op) (< lv rv)]
+         [(less-than-or-equal-op) (<= lv rv)]
+         [(greater-than-op) (> lv rv)]
+         [(greater-than-or-equal-op) (>= lv rv)]))]
+    [_ (prim-comparison-bin-op op l r)]))
+
+(define (simplify-logical-bin-op
+          [op : LogicalBinOp]
+          [l : Expression]
+          [r : Expression]) : Expression
+  (case (tuple2 (unwrap-no-op-casts l) (unwrap-no-op-casts r))
+    [(tuple2 (boolean-literal lv) (boolean-literal rv))
+     (boolean-literal
+       (case op
+         [(and-op) (and lv rv)]
+         [(ior-op) (or lv rv)]))]
+    [(tuple2 (boolean-literal lv) _)
+     (case op
+       [(and-op)
+        (if lv r (if (pure-expr? r) (boolean-literal #f) (prim-logical-bin-op op l r)))]
+       [(ior-op)
+        (if lv (if (pure-expr? r) (boolean-literal #t) (prim-logical-bin-op op l r)) r)])]
+    [(tuple2 _ (boolean-literal rv))
+     (case op
+       [(and-op)
+        (if rv l (if (pure-expr? l) (boolean-literal #f) (prim-logical-bin-op op l r)))]
+       [(ior-op)
+        (if rv (if (pure-expr? l) (boolean-literal #t) (prim-logical-bin-op op l r)) l)])]
+    [_ (prim-logical-bin-op op l r)]))
+
+(define (simplify-logical-unary-op [op : LogicalUnaryOp] [e : Expression]) : Expression
+  (case op
+    [(not-op)
+     (case (unwrap-no-op-casts e)
+       [(boolean-literal v) (boolean-literal (not v))]
+       [(prim-logical-unary-op (not-op) inner) inner]
+       [_ (prim-logical-unary-op op e)])]))
 
 (define (add-arguments [args : (List Var)] [env : OptimizeEnvironment]) : OptimizeEnvironment
-  (match-define (optimize-environment inlineable known locals) env)
+  (match-define (optimize-environment inlineable known blens tvars locals) env)
   (match-define locals
     (dict-add-all
       locals
       (map
         (lambda ([v : Var]) (tuple2 v (av-unknown)))
         args)))
-  (optimize-environment inlineable known locals))
+  (optimize-environment inlineable known blens tvars locals))
 
 (define (add-local [name : Var] [v : AbstractValue] [env : OptimizeEnvironment]) : OptimizeEnvironment
-  (match-define (optimize-environment inlineable known locals) env)
-  (match-define locals (dict-add locals name v))
-  (optimize-environment inlineable known locals))
+  (match-define (optimize-environment inlineable known blens tvars locals) env)
+  (optimize-environment inlineable known blens tvars (dict-set locals name v)))
 
 (define (add-locals [vars : (List (Tuple2 Var AbstractValue))] [env : OptimizeEnvironment])
   : OptimizeEnvironment
-  (match-define (optimize-environment inlineable known locals) env)
-  (match-define locals (dict-add-all locals vars))
-  (optimize-environment inlineable known locals))
+  (match-define (optimize-environment inlineable known blens tvars locals) env)
+  (optimize-environment inlineable known blens tvars (dict-add-all locals vars)))
 
+(define (atomic-pure-expr? [e : Expression]) : Boolean
+  (case e
+    [(int-literal _) #t]
+    [(boolean-literal _) #t]
+    [(local-var-expr _) #t]
+    [(global-var-expr _) #t]
+    [(no-op-cast-op _ _ inner) (atomic-pure-expr? inner)]
+    [_ #f]))
+
+(define (all-atomic-pure? [es : (List Expression)]) : Boolean
+  (case es
+    [(empty) #t]
+    [(cons e rest)
+     (if (atomic-pure-expr? e) (all-atomic-pure? rest) #f)]))
+
+(define (pure-expr? [e : Expression]) : Boolean
+  (case e
+    [(int-literal _) #t]
+    [(boolean-literal _) #t]
+    [(local-var-expr _) #t]
+    [(global-var-expr _) #t]
+    [(no-op-cast-op _ _ inner) (pure-expr? inner)]
+    [(bytes-length-expr b) (pure-expr? b)]
+    [(prim-numeric-bin-op (quotient-op) l r)
+     (case (unwrap-no-op-casts r)
+       [(int-literal rv)
+        (and (and (not (= rv 0)) (not (= rv (- 0 1)))) (pure-expr? l))]
+       [_ #f])]
+    [(prim-numeric-bin-op (remainder-op) l r)
+     (case (unwrap-no-op-casts r)
+       [(int-literal rv)
+        (and (and (not (= rv 0)) (not (= rv (- 0 1)))) (pure-expr? l))]
+       [_ #f])]
+    [(prim-numeric-bin-op _ l r) (and (pure-expr? l) (pure-expr? r))]
+    [(prim-comparison-bin-op _ l r) (and (pure-expr? l) (pure-expr? r))]
+    [(prim-logical-bin-op _ l r) (and (pure-expr? l) (pure-expr? r))]
+    [(prim-logical-unary-op _ inner) (pure-expr? inner)]
+    [(variant-field-ref-expr target _ _) (pure-expr? target)]
+    [(make-variant-expr _ fields) (all-pure? fields)]
+    [(create-closure-expr _ args) (all-pure? args)]
+    [_ #f]))
+
+(define (all-pure? [es : (List Expression)]) : Boolean
+  (case es
+    [(empty) #t]
+    [(cons e rest)
+     (if (pure-expr? e) (all-pure? rest) #f)]))
+
+(define (expr-local-refs [e : Expression]) : (Set Var)
+  (collect-local-refs e (make-set var-cmp)))
+
+(define (collect-local-refs/list [es : (List Expression)] [acc : (Set Var)]) : (Set Var)
+  (case es
+    [(empty) acc]
+    [(cons e rest)
+     (collect-local-refs/list rest (collect-local-refs e acc))]))
+
+(define (collect-local-refs [e : Expression] [acc : (Set Var)]) : (Set Var)
+  (case e
+    [(int-literal _) acc]
+    [(boolean-literal _) acc]
+    [(local-var-expr v) (set-add acc v)]
+    [(global-var-expr _) acc]
+    [(if-expr c t f)
+     (collect-local-refs f (collect-local-refs t (collect-local-refs c acc)))]
+    [(begin-expr es last)
+     (collect-local-refs last (collect-local-refs/list es acc))]
+    [(create-closure-expr _ args) (collect-local-refs/list args acc)]
+    [(call-closure-expr _ op args)
+     (collect-local-refs/list args (collect-local-refs op acc))]
+    [(call-function-expr _ _ args) (collect-local-refs/list args acc)]
+    [(let-expr _ expr body)
+     (collect-local-refs body (collect-local-refs expr acc))]
+    [(int-case-expr expr (int-case-clause _ body) (default-case-clause de))
+     (collect-local-refs de (collect-local-refs body (collect-local-refs expr acc)))]
+    [(bytes-case-expr expr (bytes-case-clause _ body) (default-case-clause de))
+     (collect-local-refs de (collect-local-refs body (collect-local-refs expr acc)))]
+    [(variant-case-expr expr clauses default)
+     (match-define acc1 (collect-local-refs expr acc))
+     (match-define acc2
+       (foldl
+         (lambda ([c : VariantCaseClause] [a : (Set Var)])
+           (case c
+             [(variant-case-clause _ _ body) (collect-local-refs body a)]))
+         clauses
+         acc1))
+     (case default
+       [(nothing) acc2]
+       [(just (default-case-clause de)) (collect-local-refs de acc2)])]
+    [(bytes-length-expr b) (collect-local-refs b acc)]
+    [(bytes-ref-expr b off) (collect-local-refs off (collect-local-refs b acc))]
+    [(bytes-set!-expr b off val)
+     (collect-local-refs val (collect-local-refs off (collect-local-refs b acc)))]
+    [(prim-numeric-bin-op _ l r) (collect-local-refs r (collect-local-refs l acc))]
+    [(prim-comparison-bin-op _ l r) (collect-local-refs r (collect-local-refs l acc))]
+    [(prim-logical-bin-op _ l r) (collect-local-refs r (collect-local-refs l acc))]
+    [(prim-logical-unary-op _ inner) (collect-local-refs inner acc)]
+    [(make-variant-expr _ fields) (collect-local-refs/list fields acc)]
+    [(variant-field-ref-expr target _ _) (collect-local-refs target acc)]
+    [(no-op-cast-op _ _ inner) (collect-local-refs inner acc)]
+    [(halt-expr) acc]
+    [(join-expr _) acc]
+    [(join-point-expr _ expr body)
+     (collect-local-refs body (collect-local-refs expr acc))]))
+
+(define (expr-join-refs [e : Expression]) : (Set Var)
+  (collect-join-refs e (make-set var-cmp)))
+
+(define (collect-join-refs/list [es : (List Expression)] [acc : (Set Var)]) : (Set Var)
+  (case es
+    [(empty) acc]
+    [(cons e rest)
+     (collect-join-refs/list rest (collect-join-refs e acc))]))
+
+(define (collect-join-refs [e : Expression] [acc : (Set Var)]) : (Set Var)
+  (case e
+    [(int-literal _) acc]
+    [(boolean-literal _) acc]
+    [(local-var-expr _) acc]
+    [(global-var-expr _) acc]
+    [(if-expr c t f)
+     (collect-join-refs f (collect-join-refs t (collect-join-refs c acc)))]
+    [(begin-expr es last)
+     (collect-join-refs last (collect-join-refs/list es acc))]
+    [(create-closure-expr _ args) (collect-join-refs/list args acc)]
+    [(call-closure-expr _ op args)
+     (collect-join-refs/list args (collect-join-refs op acc))]
+    [(call-function-expr _ _ args) (collect-join-refs/list args acc)]
+    [(let-expr _ expr body)
+     (collect-join-refs body (collect-join-refs expr acc))]
+    [(int-case-expr expr (int-case-clause _ body) (default-case-clause de))
+     (collect-join-refs de (collect-join-refs body (collect-join-refs expr acc)))]
+    [(bytes-case-expr expr (bytes-case-clause _ body) (default-case-clause de))
+     (collect-join-refs de (collect-join-refs body (collect-join-refs expr acc)))]
+    [(variant-case-expr expr clauses default)
+     (match-define acc1 (collect-join-refs expr acc))
+     (match-define acc2
+       (foldl
+         (lambda ([c : VariantCaseClause] [a : (Set Var)])
+           (case c
+             [(variant-case-clause _ _ body) (collect-join-refs body a)]))
+         clauses
+         acc1))
+     (case default
+       [(nothing) acc2]
+       [(just (default-case-clause de)) (collect-join-refs de acc2)])]
+    [(bytes-length-expr b) (collect-join-refs b acc)]
+    [(bytes-ref-expr b off) (collect-join-refs off (collect-join-refs b acc))]
+    [(bytes-set!-expr b off val)
+     (collect-join-refs val (collect-join-refs off (collect-join-refs b acc)))]
+    [(prim-numeric-bin-op _ l r) (collect-join-refs r (collect-join-refs l acc))]
+    [(prim-comparison-bin-op _ l r) (collect-join-refs r (collect-join-refs l acc))]
+    [(prim-logical-bin-op _ l r) (collect-join-refs r (collect-join-refs l acc))]
+    [(prim-logical-unary-op _ inner) (collect-join-refs inner acc)]
+    [(make-variant-expr _ fields) (collect-join-refs/list fields acc)]
+    [(variant-field-ref-expr target _ _) (collect-join-refs target acc)]
+    [(no-op-cast-op _ _ inner) (collect-join-refs inner acc)]
+    [(halt-expr) acc]
+    [(join-expr v) (set-add acc v)]
+    [(join-point-expr _ expr body)
+     (collect-join-refs body (collect-join-refs expr acc))]))
 
 (define (expr->abstract-value [expr : Expression] [env : OptimizeEnvironment]) : AbstractValue
   (case expr
-    [(global-var-expr v) (av-symbol v)]
+    [(int-literal v) (av-int v)]
+    [(boolean-literal v) (av-bool v)]
+    [(global-var-expr v)
+     (case (dict-ref (optimize-environment-trivial-variants env) v)
+       [(just (lifted-u8 tag)) (av-trivial-variant tag)]
+       [(nothing) (av-symbol v)])]
     [(local-var-expr v)
      (case (dict-ref (optimize-environment-locals env) v)
        [(nothing) (panic (bytes-append (varargs list #"Unbound local: " (var->bytes v))))]
+       [(just (av-unknown)) (av-local v)]
        [(just av) av])]
+    [(make-variant-expr (variant-construction-info tag _ _) fields)
+     (if (all-atomic-pure? fields)
+         (av-variant tag fields)
+         (av-unknown))]
+    [(no-op-cast-op _ _ inner)
+     (case (expr->abstract-value inner env)
+       [(av-symbol s) (av-symbol s)]
+       [(av-trivial-variant tag) (av-trivial-variant tag)]
+       [(av-variant tag fields) (av-variant tag fields)]
+       [_ (av-unknown)])]
     [_ (av-unknown)]))
 
 (define (abstract-value->known-function [av : AbstractValue] [env : OptimizeEnvironment])
@@ -220,3 +766,1035 @@
     [(av-symbol s)
      (dict-ref (optimize-environment-known-functions env) s)]
     [_ (nothing)]))
+
+(define (unwrap-no-op-casts [e : Expression]) : Expression
+  (case e
+    [(no-op-cast-op _ _ inner) (unwrap-no-op-casts inner)]
+    [_ e]))
+
+;; Constant-fold strictly in-range literal narrow integer casts while leaving
+;; out-of-range and non-constant calls intact so runtime panic semantics hold.
+(define (try-fold-narrow-cast
+          [tail-position : Boolean]
+          [fun-name : TopLevelName]
+          [opt-args : (List Expression)]) : Expression
+  (match-define fallback (lambda () (call-function-expr tail-position fun-name opt-args)))
+  (case opt-args
+    [(cons arg (empty))
+     (case (unwrap-no-op-casts arg)
+       [(int-literal v)
+        (if (and (top-level-name=? fun-name (prim-name #"u8"))
+                 (and (>= v 0) (<= v #xFF)))
+            (no-op-cast-op (int-type) (u8-type) (int-literal v))
+            (if (and (top-level-name=? fun-name (prim-name #"s8"))
+                     (and (>= v (- 0 #x80)) (<= v #x7F)))
+                (no-op-cast-op (int-type) (s8-type) (int-literal v))
+                (if (and (top-level-name=? fun-name (prim-name #"u16"))
+                         (and (>= v 0) (<= v #xFFFF)))
+                    (no-op-cast-op (int-type) (u16-type) (int-literal v))
+                    (if (and (top-level-name=? fun-name (prim-name #"s16"))
+                             (and (>= v (- 0 #x8000)) (<= v #x7FFF)))
+                        (no-op-cast-op (int-type) (s16-type) (int-literal v))
+                        (if (and (top-level-name=? fun-name (prim-name #"u32"))
+                                 (and (>= v 0) (<= v #xFFFFFFFF)))
+                            (no-op-cast-op (int-type) (u32-type) (int-literal v))
+                            (if (and (top-level-name=? fun-name (prim-name #"s32"))
+                                     (and (>= v (- 0 #x80000000)) (<= v #x7FFFFFFF)))
+                                (no-op-cast-op (int-type) (s32-type) (int-literal v))
+                                (if (and (top-level-name=? fun-name (prim-name #"u64"))
+                                         (>= v 0))
+                                    (no-op-cast-op (int-type) (u64-type) (int-literal v))
+                                    (if (and (top-level-name=? fun-name (prim-name #"u64_s64"))
+                                             (>= v 0))
+                                        (int-literal v)
+                                        (fallback)))))))))]
+       [_ (fallback)])]
+    [_ (fallback)]))
+
+;; Bottom-up hoisting of immutable constant `make-variant-expr` trees into module-private
+;; `.rodata` constants (`variant-constant` / `trivial-variant-constant`), with deduplication.
+;; Runs after core IR simplification and scalar replacement so eliminated temporaries do
+;; not bloat `.rodata`.
+(define (hoist-module-constants
+          [mod-name : ModName]
+          [existing-consts : (List ConstantDefinition)]
+          [defs : (List FunctionDefinition)])
+  : (Tuple2 (List FunctionDefinition) (List ConstantDefinition))
+  (match-define const-names
+    (foldl
+      (lambda ([c : ConstantDefinition] [acc : (Set TopLevelName)])
+        (set-add acc (hoist-constant-def-name c)))
+      existing-consts
+      (ann (Set TopLevelName) (make-set top-level-name-cmp))))
+  (match-define existing-names
+    (foldl
+      (lambda ([f : FunctionDefinition] [acc : (Set TopLevelName)])
+        (set-add acc (function-definition-name f)))
+      defs
+      const-names))
+  (match-define st0
+    (hoist-state
+      mod-name
+      existing-names
+      (ann (Dict Bytes TopLevelName) (make-dict bytes-cmp))
+      (ann (List ConstantDefinition) (empty))
+      0))
+  (match-define (tuple2 hoisted-defs st1) (hoist-function-defs defs st0))
+  (case st1
+    [(hoist-state _ _ _ rev-consts _)
+     (tuple2 hoisted-defs (reverse rev-consts))]))
+
+(define (hoist-constant-def-name [c : ConstantDefinition]) : TopLevelName
+  (case c
+    [(closure-constant name _) name]
+    [(bytes-constant name _) name]
+    [(variant-descriptor-constant name _ _ _) name]
+    [(trivial-variant-constant name _ _) name]
+    [(variant-constant name _ _ _) name]))
+
+(define (hoist-function-defs
+          [defs : (List FunctionDefinition)]
+          [st : HoistState]) : (Tuple2 (List FunctionDefinition) HoistState)
+  (case defs
+    [(empty) (tuple2 (empty) st)]
+    [(cons f rest)
+     (case f
+       [(function-definition name ftype args free-vars next-var body)
+        (match-define (tuple2 h-body st1)
+          (hoist-expr body (ann (Dict Var TopLevelName) (make-dict var-cmp)) st))
+        (match-define (tuple2 h-rest st2) (hoist-function-defs rest st1))
+        (tuple2
+          (cons (function-definition name ftype args free-vars next-var h-body) h-rest)
+          st2)])]))
+
+(define (hoist-exprs
+          [es : (List Expression)]
+          [const-locals : (Dict Var TopLevelName)]
+          [st : HoistState]) : (Tuple2 (List Expression) HoistState)
+  (case es
+    [(empty) (tuple2 (empty) st)]
+    [(cons e rest)
+     (match-define (tuple2 he st1) (hoist-expr e const-locals st))
+     (match-define (tuple2 hrest st2) (hoist-exprs rest const-locals st1))
+     (tuple2 (cons he hrest) st2)]))
+
+(define (hoist-variant-clauses
+          [clauses : (List VariantCaseClause)]
+          [const-locals : (Dict Var TopLevelName)]
+          [st : HoistState]) : (Tuple2 (List VariantCaseClause) HoistState)
+  (case clauses
+    [(empty) (tuple2 (empty) st)]
+    [(cons (variant-case-clause tag vars body) rest)
+     (match-define (tuple2 h-body st1) (hoist-expr body const-locals st))
+     (match-define (tuple2 h-rest st2) (hoist-variant-clauses rest const-locals st1))
+     (tuple2 (cons (variant-case-clause tag vars h-body) h-rest) st2)]))
+
+(define (hoist-expr
+          [expr : Expression]
+          [const-locals : (Dict Var TopLevelName)]
+          [st : HoistState]) : (Tuple2 Expression HoistState)
+  (case expr
+    [(int-literal _) (tuple2 expr st)]
+    [(boolean-literal _) (tuple2 expr st)]
+    [(local-var-expr _) (tuple2 expr st)]
+    [(global-var-expr _) (tuple2 expr st)]
+    [(if-expr c t f)
+     (match-define (tuple2 hc st1) (hoist-expr c const-locals st))
+     (match-define (tuple2 ht st2) (hoist-expr t const-locals st1))
+     (match-define (tuple2 hf st3) (hoist-expr f const-locals st2))
+     (tuple2 (if-expr hc ht hf) st3)]
+    [(begin-expr es last)
+     (match-define (tuple2 hes st1) (hoist-exprs es const-locals st))
+     (match-define (tuple2 hlast st2) (hoist-expr last const-locals st1))
+     (tuple2 (begin-expr hes hlast) st2)]
+    [(create-closure-expr fun-name args)
+     (match-define (tuple2 hargs st1) (hoist-exprs args const-locals st))
+     (tuple2 (create-closure-expr fun-name hargs) st1)]
+    [(call-closure-expr tail op args)
+     (match-define (tuple2 hop st1) (hoist-expr op const-locals st))
+     (match-define (tuple2 hargs st2) (hoist-exprs args const-locals st1))
+     (tuple2 (call-closure-expr tail hop hargs) st2)]
+    [(call-function-expr tail fun-name args)
+     (match-define (tuple2 hargs st1) (hoist-exprs args const-locals st))
+     (tuple2 (call-function-expr tail fun-name hargs) st1)]
+    [(let-expr name e body)
+     (match-define (tuple2 he st1) (hoist-expr e const-locals st))
+     (case (unwrap-no-op-casts he)
+       [(global-var-expr sym)
+        (match-define inner-locals (dict-set const-locals name sym))
+        (match-define (tuple2 hbody st2) (hoist-expr body inner-locals st1))
+        (if (set-member? (expr-local-refs hbody) name)
+            (tuple2 (let-expr name he hbody) st2)
+            (tuple2 hbody st2))]
+       [_
+        (match-define (tuple2 hbody st2) (hoist-expr body const-locals st1))
+        (tuple2 (let-expr name he hbody) st2)])]
+    [(int-case-expr scrut (int-case-clause val body) (default-case-clause def))
+     (match-define (tuple2 hscrut st1) (hoist-expr scrut const-locals st))
+     (match-define (tuple2 hbody st2) (hoist-expr body const-locals st1))
+     (match-define (tuple2 hdef st3) (hoist-expr def const-locals st2))
+     (tuple2
+       (int-case-expr hscrut (int-case-clause val hbody) (default-case-clause hdef))
+       st3)]
+    [(bytes-case-expr scrut (bytes-case-clause val body) (default-case-clause def))
+     (match-define (tuple2 hscrut st1) (hoist-expr scrut const-locals st))
+     (match-define (tuple2 hbody st2) (hoist-expr body const-locals st1))
+     (match-define (tuple2 hdef st3) (hoist-expr def const-locals st2))
+     (tuple2
+       (bytes-case-expr hscrut (bytes-case-clause val hbody) (default-case-clause hdef))
+       st3)]
+    [(variant-case-expr scrut clauses def)
+     (match-define (tuple2 hscrut st1) (hoist-expr scrut const-locals st))
+     (match-define (tuple2 hclauses st2) (hoist-variant-clauses clauses const-locals st1))
+     (case def
+       [(nothing)
+        (tuple2 (variant-case-expr hscrut hclauses (nothing)) st2)]
+       [(just (default-case-clause d))
+        (match-define (tuple2 hd st3) (hoist-expr d const-locals st2))
+        (tuple2 (variant-case-expr hscrut hclauses (just (default-case-clause hd))) st3)])]
+    [(bytes-length-expr b)
+     (match-define (tuple2 hb st1) (hoist-expr b const-locals st))
+     (tuple2 (bytes-length-expr hb) st1)]
+    [(bytes-ref-expr b off)
+     (match-define (tuple2 hb st1) (hoist-expr b const-locals st))
+     (match-define (tuple2 hoff st2) (hoist-expr off const-locals st1))
+     (tuple2 (bytes-ref-expr hb hoff) st2)]
+    [(bytes-set!-expr b off val)
+     (match-define (tuple2 hb st1) (hoist-expr b const-locals st))
+     (match-define (tuple2 hoff st2) (hoist-expr off const-locals st1))
+     (match-define (tuple2 hval st3) (hoist-expr val const-locals st2))
+     (tuple2 (bytes-set!-expr hb hoff hval) st3)]
+    [(prim-numeric-bin-op op l r)
+     (match-define (tuple2 hl st1) (hoist-expr l const-locals st))
+     (match-define (tuple2 hr st2) (hoist-expr r const-locals st1))
+     (tuple2 (prim-numeric-bin-op op hl hr) st2)]
+    [(prim-comparison-bin-op op l r)
+     (match-define (tuple2 hl st1) (hoist-expr l const-locals st))
+     (match-define (tuple2 hr st2) (hoist-expr r const-locals st1))
+     (tuple2 (prim-comparison-bin-op op hl hr) st2)]
+    [(prim-logical-bin-op op l r)
+     (match-define (tuple2 hl st1) (hoist-expr l const-locals st))
+     (match-define (tuple2 hr st2) (hoist-expr r const-locals st1))
+     (tuple2 (prim-logical-bin-op op hl hr) st2)]
+    [(prim-logical-unary-op op inner)
+     (match-define (tuple2 hi st1) (hoist-expr inner const-locals st))
+     (tuple2 (prim-logical-unary-op op hi) st1)]
+    [(make-variant-expr info fields)
+     (match-define (tuple2 hfields st1) (hoist-exprs fields const-locals st))
+     (case (extract-constant-variant-fields hfields const-locals)
+       [(nothing)
+        (tuple2 (make-variant-expr info hfields) st1)]
+       [(just const-fields)
+        (case info
+          [(variant-construction-info tag desc-name indices)
+           (case const-fields
+             [(empty)
+              (match-define (tuple2 sym st2) (intern-trivial-variant desc-name tag st1))
+              (tuple2 (global-var-expr sym) st2)]
+             [_
+              (case (permute-fields-to-runtime const-fields indices)
+                [(nothing)
+                 (tuple2 (make-variant-expr info hfields) st1)]
+                [(just runtime-fields)
+                 (match-define (tuple2 sym st2)
+                   (intern-variant-constant desc-name tag runtime-fields st1))
+                 (tuple2 (global-var-expr sym) st2)])])])])]
+    [(variant-field-ref-expr target idx info)
+     (match-define (tuple2 ht st1) (hoist-expr target const-locals st))
+     (tuple2 (variant-field-ref-expr ht idx info) st1)]
+    [(no-op-cast-op src dest inner)
+     (match-define (tuple2 hi st1) (hoist-expr inner const-locals st))
+     (tuple2 (no-op-cast-op src dest hi) st1)]
+    [(halt-expr) (tuple2 expr st)]
+    [(join-expr _) (tuple2 expr st)]
+    [(join-point-expr v e body)
+     (match-define (tuple2 he st1) (hoist-expr e const-locals st))
+     (match-define (tuple2 hbody st2) (hoist-expr body const-locals st1))
+     (tuple2 (join-point-expr v he hbody) st2)]))
+
+(define (extract-constant-variant-fields
+          [fields : (List Expression)]
+          [const-locals : (Dict Var TopLevelName)]) : (Maybe (List ConstantVariantField))
+  (case fields
+    [(empty) (just (empty))]
+    [(cons f rest)
+     (case (extract-constant-variant-field f const-locals)
+       [(nothing) (nothing)]
+       [(just cf)
+        (case (extract-constant-variant-fields rest const-locals)
+          [(nothing) (nothing)]
+          [(just crest) (just (cons cf crest))])])]))
+
+(define (extract-constant-variant-field
+          [f : Expression]
+          [const-locals : (Dict Var TopLevelName)]) : (Maybe ConstantVariantField)
+  (case (unwrap-no-op-casts f)
+    [(int-literal v) (just (cvf-int v))]
+    [(boolean-literal b) (just (cvf-int (if b 1 0)))]
+    [(global-var-expr sym) (just (cvf-symbol sym))]
+    [(local-var-expr v)
+     (case (dict-ref const-locals v)
+       [(just sym) (just (cvf-symbol sym))]
+       [(nothing) (nothing)])]
+    [_ (nothing)]))
+
+(define (find-source-index-for-runtime
+          [indices : (List LiftedInt)]
+          [target-runtime : Int]
+          [source-idx : Int]) : (Maybe LiftedInt)
+  (case indices
+    [(empty) (nothing)]
+    [(cons (lifted-int ridx) rest)
+     (if (= ridx target-runtime)
+         (just (lifted-int source-idx))
+         (find-source-index-for-runtime rest target-runtime (+ source-idx 1)))]))
+
+(define (permute-fields-to-runtime/loop
+          [fields : (List ConstantVariantField)]
+          [indices : (List LiftedInt)]
+          [runtime-idx : Int]
+          [total : Int]) : (Maybe (List ConstantVariantField))
+  (if (>= runtime-idx total)
+      (just (empty))
+      (case (find-source-index-for-runtime indices runtime-idx 0)
+        [(nothing) (nothing)]
+        [(just (lifted-int src-idx))
+         (case (list-ref fields src-idx)
+           [(nothing) (nothing)]
+           [(just cf)
+            (case (permute-fields-to-runtime/loop fields indices (+ runtime-idx 1) total)
+              [(nothing) (nothing)]
+              [(just rest) (just (cons cf rest))])])])))
+
+(define (permute-fields-to-runtime
+          [fields : (List ConstantVariantField)]
+          [indices : (List LiftedInt)]) : (Maybe (List ConstantVariantField))
+  (permute-fields-to-runtime/loop fields indices 0 (length fields)))
+
+(define (encode-variant-field-key [f : ConstantVariantField]) : Bytes
+  (case f
+    [(cvf-int v)
+     (bytes-append (varargs list #"I" (bytes/s64-le v)))]
+    [(cvf-symbol sym)
+     (match-define mangled (mangle-top-level-name sym))
+     (bytes-append
+       (varargs list
+         #"S"
+         (integer->decimal-bytes (bytes-length mangled))
+         #":"
+         mangled))]))
+
+(define (variant-hoist-key
+          [desc-name : TopLevelName]
+          [tag : U8]
+          [runtime-fields : (List ConstantVariantField)]) : Bytes
+  (match-define desc-bytes (mangle-top-level-name desc-name))
+  (bytes-append
+    (varargs list
+      #"V"
+      (integer->decimal-bytes (bytes-length desc-bytes))
+      #":"
+      desc-bytes
+      #":"
+      (integer->decimal-bytes (u8->s64 tag))
+      #":"
+      (bytes-append (map encode-variant-field-key runtime-fields)))))
+
+(define (fresh-hoisted-variant-name [st : HoistState]) : (Tuple2 TopLevelName HoistState)
+  (case st
+    [(hoist-state mod-name existing dedup rev-consts next-id)
+     (match-define candidate
+       (top-level-name
+         mod-name
+         (bytes-append (varargs list #"hoisted-variant-" (integer->decimal-bytes next-id)))))
+     (if (set-member? existing candidate)
+         (fresh-hoisted-variant-name
+           (hoist-state mod-name existing dedup rev-consts (+ next-id 1)))
+         (tuple2
+           candidate
+           (hoist-state mod-name (set-add existing candidate) dedup rev-consts (+ next-id 1))))]))
+
+(define (intern-trivial-variant
+          [desc-name : TopLevelName]
+          [tag : U8]
+          [st : HoistState]) : (Tuple2 TopLevelName HoistState)
+  (match-define desc-bytes (mangle-top-level-name desc-name))
+  (match-define key
+    (bytes-append
+      (varargs list
+        #"T"
+        (integer->decimal-bytes (bytes-length desc-bytes))
+        #":"
+        desc-bytes
+        #":"
+        (integer->decimal-bytes (u8->s64 tag)))))
+  (case st
+    [(hoist-state _ _ dedup _ _)
+     (case (dict-ref dedup key)
+       [(just sym) (tuple2 sym st)]
+       [(nothing)
+        (match-define (tuple2 name st1) (fresh-hoisted-variant-name st))
+        (case st1
+          [(hoist-state mod-name existing d rev-consts next-id)
+           (tuple2
+             name
+             (hoist-state
+               mod-name
+               existing
+               (dict-set d key name)
+               (cons (trivial-variant-constant name desc-name tag) rev-consts)
+               next-id))])])]))
+
+(define (intern-variant-constant
+          [desc-name : TopLevelName]
+          [tag : U8]
+          [runtime-fields : (List ConstantVariantField)]
+          [st : HoistState]) : (Tuple2 TopLevelName HoistState)
+  (match-define key (variant-hoist-key desc-name tag runtime-fields))
+  (case st
+    [(hoist-state _ _ dedup _ _)
+     (case (dict-ref dedup key)
+       [(just sym) (tuple2 sym st)]
+       [(nothing)
+        (match-define (tuple2 name st1) (fresh-hoisted-variant-name st))
+        (case st1
+          [(hoist-state mod-name existing d rev-consts next-id)
+           (tuple2
+             name
+             (hoist-state
+               mod-name
+               existing
+               (dict-set d key name)
+               (cons (variant-constant name desc-name tag runtime-fields) rev-consts)
+               next-id))])])]))
+
+;; Local closure devirtualization, beta-reduction, and bounded intra-module direct-call
+;; inlining. Preserves tail-position strictly (forces #f when inlining into non-tail
+;; call sites) and alpha-renames all bound locals and join-point variables.
+(define (build-inline-candidates
+          [defs : (List FunctionDefinition)]
+          [known-functions : (Dict TopLevelName TopLevelName)])
+  : (Dict TopLevelName FunctionDefinition)
+  (foldl
+    (lambda ([f : FunctionDefinition] [acc : (Dict TopLevelName FunctionDefinition)])
+      (case f
+        [(function-definition name _ _ _ _ body)
+         (if (expr-references-function? body name known-functions)
+             acc
+             (dict-set acc name f))]))
+    defs
+    (ann (Dict TopLevelName FunctionDefinition) (make-dict top-level-name-cmp))))
+
+(define (exprs-reference-function?
+          [es : (List Expression)]
+          [target : TopLevelName]
+          [known-functions : (Dict TopLevelName TopLevelName)]) : Boolean
+  (case es
+    [(empty) #f]
+    [(cons e rest)
+     (if (expr-references-function? e target known-functions)
+         #t
+         (exprs-reference-function? rest target known-functions))]))
+
+(define (variant-clauses-reference-function?
+          [clauses : (List VariantCaseClause)]
+          [target : TopLevelName]
+          [known-functions : (Dict TopLevelName TopLevelName)]) : Boolean
+  (case clauses
+    [(empty) #f]
+    [(cons (variant-case-clause _ _ body) rest)
+     (if (expr-references-function? body target known-functions)
+         #t
+         (variant-clauses-reference-function? rest target known-functions))]))
+
+(define (expr-references-function?
+          [e : Expression]
+          [target : TopLevelName]
+          [known-functions : (Dict TopLevelName TopLevelName)]) : Boolean
+  (case e
+    [(int-literal _) #f]
+    [(boolean-literal _) #f]
+    [(local-var-expr _) #f]
+    [(global-var-expr sym)
+     (if (top-level-name=? sym target)
+         #t
+         (case (dict-ref known-functions sym)
+           [(just fn) (top-level-name=? fn target)]
+           [(nothing) #f]))]
+    [(if-expr c t f)
+     (if (expr-references-function? c target known-functions)
+         #t
+         (if (expr-references-function? t target known-functions)
+             #t
+             (expr-references-function? f target known-functions)))]
+    [(begin-expr es last)
+     (if (exprs-reference-function? es target known-functions)
+         #t
+         (expr-references-function? last target known-functions))]
+    [(create-closure-expr fun-name args)
+     (if (top-level-name=? fun-name target)
+         #t
+         (exprs-reference-function? args target known-functions))]
+    [(call-closure-expr _ op args)
+     (if (expr-references-function? op target known-functions)
+         #t
+         (exprs-reference-function? args target known-functions))]
+    [(call-function-expr _ fun-name args)
+     (if (top-level-name=? fun-name target)
+         #t
+         (exprs-reference-function? args target known-functions))]
+    [(let-expr _ rhs body)
+     (if (expr-references-function? rhs target known-functions)
+         #t
+         (expr-references-function? body target known-functions))]
+    [(int-case-expr scrut (int-case-clause _ body) (default-case-clause def))
+     (if (expr-references-function? scrut target known-functions)
+         #t
+         (if (expr-references-function? body target known-functions)
+             #t
+             (expr-references-function? def target known-functions)))]
+    [(bytes-case-expr scrut (bytes-case-clause _ body) (default-case-clause def))
+     (if (expr-references-function? scrut target known-functions)
+         #t
+         (if (expr-references-function? body target known-functions)
+             #t
+             (expr-references-function? def target known-functions)))]
+    [(variant-case-expr scrut clauses def)
+     (if (expr-references-function? scrut target known-functions)
+         #t
+         (if (variant-clauses-reference-function? clauses target known-functions)
+             #t
+             (case def
+               [(nothing) #f]
+               [(just (default-case-clause d))
+                (expr-references-function? d target known-functions)])))]
+    [(bytes-length-expr b) (expr-references-function? b target known-functions)]
+    [(bytes-ref-expr b off)
+     (if (expr-references-function? b target known-functions)
+         #t
+         (expr-references-function? off target known-functions))]
+    [(bytes-set!-expr b off val)
+     (if (expr-references-function? b target known-functions)
+         #t
+         (if (expr-references-function? off target known-functions)
+             #t
+             (expr-references-function? val target known-functions)))]
+    [(prim-numeric-bin-op _ l r)
+     (if (expr-references-function? l target known-functions)
+         #t
+         (expr-references-function? r target known-functions))]
+    [(prim-comparison-bin-op _ l r)
+     (if (expr-references-function? l target known-functions)
+         #t
+         (expr-references-function? r target known-functions))]
+    [(prim-logical-bin-op _ l r)
+     (if (expr-references-function? l target known-functions)
+         #t
+         (expr-references-function? r target known-functions))]
+    [(prim-logical-unary-op _ inner) (expr-references-function? inner target known-functions)]
+    [(make-variant-expr _ fields) (exprs-reference-function? fields target known-functions)]
+    [(variant-field-ref-expr target-e _ _)
+     (expr-references-function? target-e target known-functions)]
+    [(no-op-cast-op _ _ inner) (expr-references-function? inner target known-functions)]
+    [(halt-expr) #f]
+    [(join-expr _) #f]
+    [(join-point-expr _ e body)
+     (if (expr-references-function? e target known-functions)
+         #t
+         (expr-references-function? body target known-functions))]))
+
+(define (exprs-ast-size [es : (List Expression)]) : Int
+  (case es
+    [(empty) 0]
+    [(cons e rest) (+ (expr-ast-size e) (exprs-ast-size rest))]))
+
+(define (variant-clauses-ast-size [clauses : (List VariantCaseClause)]) : Int
+  (case clauses
+    [(empty) 0]
+    [(cons (variant-case-clause _ _ body) rest)
+     (+ (+ 1 (expr-ast-size body)) (variant-clauses-ast-size rest))]))
+
+(define (expr-ast-size [e : Expression]) : Int
+  (case e
+    [(int-literal _) 1]
+    [(boolean-literal _) 1]
+    [(local-var-expr _) 1]
+    [(global-var-expr _) 1]
+    [(if-expr c t f) (+ 1 (+ (expr-ast-size c) (+ (expr-ast-size t) (expr-ast-size f))))]
+    [(begin-expr es last) (+ 1 (+ (exprs-ast-size es) (expr-ast-size last)))]
+    [(create-closure-expr _ args) (+ 1 (exprs-ast-size args))]
+    [(call-closure-expr _ op args) (+ 1 (+ (expr-ast-size op) (exprs-ast-size args)))]
+    [(call-function-expr _ _ args) (+ 1 (exprs-ast-size args))]
+    [(let-expr _ rhs body) (+ 1 (+ (expr-ast-size rhs) (expr-ast-size body)))]
+    [(int-case-expr scrut (int-case-clause _ body) (default-case-clause def))
+     (+ 1 (+ (expr-ast-size scrut) (+ (expr-ast-size body) (expr-ast-size def))))]
+    [(bytes-case-expr scrut (bytes-case-clause _ body) (default-case-clause def))
+     (+ 1 (+ (expr-ast-size scrut) (+ (expr-ast-size body) (expr-ast-size def))))]
+    [(variant-case-expr scrut clauses def)
+     (+ 1
+        (+ (expr-ast-size scrut)
+           (+ (variant-clauses-ast-size clauses)
+              (case def
+                [(nothing) 0]
+                [(just (default-case-clause d)) (expr-ast-size d)]))))]
+    [(bytes-length-expr b) (+ 1 (expr-ast-size b))]
+    [(bytes-ref-expr b off) (+ 1 (+ (expr-ast-size b) (expr-ast-size off)))]
+    [(bytes-set!-expr b off val)
+     (+ 1 (+ (expr-ast-size b) (+ (expr-ast-size off) (expr-ast-size val))))]
+    [(prim-numeric-bin-op _ l r) (+ 1 (+ (expr-ast-size l) (expr-ast-size r)))]
+    [(prim-comparison-bin-op _ l r) (+ 1 (+ (expr-ast-size l) (expr-ast-size r)))]
+    [(prim-logical-bin-op _ l r) (+ 1 (+ (expr-ast-size l) (expr-ast-size r)))]
+    [(prim-logical-unary-op _ inner) (+ 1 (expr-ast-size inner))]
+    [(make-variant-expr _ fields) (+ 1 (exprs-ast-size fields))]
+    [(variant-field-ref-expr target _ _) (+ 1 (expr-ast-size target))]
+    [(no-op-cast-op _ _ inner) (expr-ast-size inner)]
+    [(halt-expr) 1]
+    [(join-expr _) 1]
+    [(join-point-expr _ rhs body) (+ 1 (+ (expr-ast-size rhs) (expr-ast-size body)))]))
+
+(define (max-var-num [a : Int] [b : Int]) : Int
+  (if (>= a b) a b))
+
+(define (bump-next-var-from-var [v : Var] [cur : Int]) : Int
+  (case v
+    [(var _ (var-number n)) (max-var-num cur (+ n 1))]))
+
+(define (bump-next-var-from-vars [vs : (List Var)] [cur : Int]) : Int
+  (case vs
+    [(empty) cur]
+    [(cons v rest) (bump-next-var-from-vars rest (bump-next-var-from-var v cur))]))
+
+(define (max-next-var-exprs [es : (List Expression)] [cur : Int]) : Int
+  (case es
+    [(empty) cur]
+    [(cons e rest) (max-next-var-exprs rest (max-next-var-expr e cur))]))
+
+(define (max-next-var-clauses [clauses : (List VariantCaseClause)] [cur : Int]) : Int
+  (case clauses
+    [(empty) cur]
+    [(cons (variant-case-clause _ vars body) rest)
+     (max-next-var-clauses rest (max-next-var-expr body (bump-next-var-from-vars vars cur)))]))
+
+(define (max-next-var-expr [e : Expression] [cur : Int]) : Int
+  (case e
+    [(int-literal _) cur]
+    [(boolean-literal _) cur]
+    [(local-var-expr v) (bump-next-var-from-var v cur)]
+    [(global-var-expr _) cur]
+    [(if-expr c t f)
+     (max-next-var-expr f (max-next-var-expr t (max-next-var-expr c cur)))]
+    [(begin-expr es last)
+     (max-next-var-expr last (max-next-var-exprs es cur))]
+    [(create-closure-expr _ args) (max-next-var-exprs args cur)]
+    [(call-closure-expr _ op args) (max-next-var-exprs args (max-next-var-expr op cur))]
+    [(call-function-expr _ _ args) (max-next-var-exprs args cur)]
+    [(let-expr name rhs body)
+     (max-next-var-expr body (max-next-var-expr rhs (bump-next-var-from-var name cur)))]
+    [(int-case-expr scrut (int-case-clause _ body) (default-case-clause def))
+     (max-next-var-expr def (max-next-var-expr body (max-next-var-expr scrut cur)))]
+    [(bytes-case-expr scrut (bytes-case-clause _ body) (default-case-clause def))
+     (max-next-var-expr def (max-next-var-expr body (max-next-var-expr scrut cur)))]
+    [(variant-case-expr scrut clauses def)
+     (match-define c1 (max-next-var-clauses clauses (max-next-var-expr scrut cur)))
+     (case def
+       [(nothing) c1]
+       [(just (default-case-clause d)) (max-next-var-expr d c1)])]
+    [(bytes-length-expr b) (max-next-var-expr b cur)]
+    [(bytes-ref-expr b off) (max-next-var-expr off (max-next-var-expr b cur))]
+    [(bytes-set!-expr b off val)
+     (max-next-var-expr val (max-next-var-expr off (max-next-var-expr b cur)))]
+    [(prim-numeric-bin-op _ l r) (max-next-var-expr r (max-next-var-expr l cur))]
+    [(prim-comparison-bin-op _ l r) (max-next-var-expr r (max-next-var-expr l cur))]
+    [(prim-logical-bin-op _ l r) (max-next-var-expr r (max-next-var-expr l cur))]
+    [(prim-logical-unary-op _ inner) (max-next-var-expr inner cur)]
+    [(make-variant-expr _ fields) (max-next-var-exprs fields cur)]
+    [(variant-field-ref-expr target _ _) (max-next-var-expr target cur)]
+    [(no-op-cast-op _ _ inner) (max-next-var-expr inner cur)]
+    [(halt-expr) cur]
+    [(join-expr v) (bump-next-var-from-var v cur)]
+    [(join-point-expr v rhs body)
+     (max-next-var-expr body (max-next-var-expr rhs (bump-next-var-from-var v cur)))]))
+
+(define (ensure-fresh-var-number [nv : VarNumber] [body : Expression]) : VarNumber
+  (case nv
+    [(var-number n)
+     (var-number (max-next-var-expr body n))]))
+
+(define (fresh-var-from [orig : Var] [nv : VarNumber]) : (Tuple2 Var VarNumber)
+  (case orig
+    [(var base _)
+     (tuple2 (var base nv) (next-var-number nv))]))
+
+(define (freshen-var-list
+          [vs : (List Var)]
+          [var-map : (Dict Var Var)]
+          [nv : VarNumber]) : (Tuple3 (List Var) (Dict Var Var) VarNumber)
+  (case vs
+    [(empty) (tuple3 (empty) var-map nv)]
+    [(cons v rest)
+     (match-define (tuple2 fv nv1) (fresh-var-from v nv))
+     (match-define (tuple3 frest vm2 nv2) (freshen-var-list rest (dict-set var-map v fv) nv1))
+     (tuple3 (cons fv frest) vm2 nv2)]))
+
+(define (freshen-exprs
+          [es : (List Expression)]
+          [preserve-tail? : Boolean]
+          [var-map : (Dict Var Var)]
+          [join-map : (Dict Var Var)]
+          [nv : VarNumber]) : (Tuple2 (List Expression) VarNumber)
+  (case es
+    [(empty) (tuple2 (empty) nv)]
+    [(cons e rest)
+     (match-define (tuple2 fe nv1) (freshen-expr e preserve-tail? var-map join-map nv))
+     (match-define (tuple2 frest nv2) (freshen-exprs rest preserve-tail? var-map join-map nv1))
+     (tuple2 (cons fe frest) nv2)]))
+
+(define (freshen-variant-clauses
+          [clauses : (List VariantCaseClause)]
+          [preserve-tail? : Boolean]
+          [var-map : (Dict Var Var)]
+          [join-map : (Dict Var Var)]
+          [nv : VarNumber]) : (Tuple2 (List VariantCaseClause) VarNumber)
+  (case clauses
+    [(empty) (tuple2 (empty) nv)]
+    [(cons (variant-case-clause info vars body) rest)
+     (match-define (tuple3 fvars vm1 nv1) (freshen-var-list vars var-map nv))
+     (match-define (tuple2 fbody nv2) (freshen-expr body preserve-tail? vm1 join-map nv1))
+     (match-define (tuple2 frest nv3)
+       (freshen-variant-clauses rest preserve-tail? var-map join-map nv2))
+     (tuple2 (cons (variant-case-clause info fvars fbody) frest) nv3)]))
+
+(define (freshen-expr
+          [expr : Expression]
+          [preserve-tail? : Boolean]
+          [var-map : (Dict Var Var)]
+          [join-map : (Dict Var Var)]
+          [nv : VarNumber]) : (Tuple2 Expression VarNumber)
+  (case expr
+    [(int-literal _) (tuple2 expr nv)]
+    [(boolean-literal _) (tuple2 expr nv)]
+    [(local-var-expr v)
+     (case (dict-ref var-map v)
+       [(just fv) (tuple2 (local-var-expr fv) nv)]
+       [(nothing) (tuple2 expr nv)])]
+    [(global-var-expr _) (tuple2 expr nv)]
+    [(if-expr c t f)
+     (match-define (tuple2 fc nv1) (freshen-expr c #f var-map join-map nv))
+     (match-define (tuple2 ft nv2) (freshen-expr t preserve-tail? var-map join-map nv1))
+     (match-define (tuple2 ff nv3) (freshen-expr f preserve-tail? var-map join-map nv2))
+     (tuple2 (if-expr fc ft ff) nv3)]
+    [(begin-expr es last)
+     (match-define (tuple2 fes nv1) (freshen-exprs es #f var-map join-map nv))
+     (match-define (tuple2 flast nv2) (freshen-expr last preserve-tail? var-map join-map nv1))
+     (tuple2 (begin-expr fes flast) nv2)]
+    [(create-closure-expr fun-name args)
+     (match-define (tuple2 fargs nv1) (freshen-exprs args #f var-map join-map nv))
+     (tuple2 (create-closure-expr fun-name fargs) nv1)]
+    [(call-closure-expr tail op args)
+     (match-define (tuple2 fop nv1) (freshen-expr op #f var-map join-map nv))
+     (match-define (tuple2 fargs nv2) (freshen-exprs args #f var-map join-map nv1))
+     (tuple2 (call-closure-expr (and preserve-tail? tail) fop fargs) nv2)]
+    [(call-function-expr tail fun-name args)
+     (match-define (tuple2 fargs nv1) (freshen-exprs args #f var-map join-map nv))
+     (tuple2 (call-function-expr (and preserve-tail? tail) fun-name fargs) nv1)]
+    [(let-expr name rhs body)
+     (match-define (tuple2 frhs nv1) (freshen-expr rhs #f var-map join-map nv))
+     (match-define (tuple2 fname nv2) (fresh-var-from name nv1))
+     (match-define (tuple2 fbody nv3)
+       (freshen-expr body preserve-tail? (dict-set var-map name fname) join-map nv2))
+     (tuple2 (let-expr fname frhs fbody) nv3)]
+    [(int-case-expr scrut (int-case-clause val body) (default-case-clause def))
+     (match-define (tuple2 fscrut nv1) (freshen-expr scrut #f var-map join-map nv))
+     (match-define (tuple2 fbody nv2) (freshen-expr body preserve-tail? var-map join-map nv1))
+     (match-define (tuple2 fdef nv3) (freshen-expr def preserve-tail? var-map join-map nv2))
+     (tuple2
+       (int-case-expr fscrut (int-case-clause val fbody) (default-case-clause fdef))
+       nv3)]
+    [(bytes-case-expr scrut (bytes-case-clause val body) (default-case-clause def))
+     (match-define (tuple2 fscrut nv1) (freshen-expr scrut #f var-map join-map nv))
+     (match-define (tuple2 fbody nv2) (freshen-expr body preserve-tail? var-map join-map nv1))
+     (match-define (tuple2 fdef nv3) (freshen-expr def preserve-tail? var-map join-map nv2))
+     (tuple2
+       (bytes-case-expr fscrut (bytes-case-clause val fbody) (default-case-clause fdef))
+       nv3)]
+    [(variant-case-expr scrut clauses def)
+     (match-define (tuple2 fscrut nv1) (freshen-expr scrut #f var-map join-map nv))
+     (match-define (tuple2 fclauses nv2)
+       (freshen-variant-clauses clauses preserve-tail? var-map join-map nv1))
+     (case def
+       [(nothing)
+        (tuple2 (variant-case-expr fscrut fclauses (nothing)) nv2)]
+       [(just (default-case-clause d))
+        (match-define (tuple2 fd nv3) (freshen-expr d preserve-tail? var-map join-map nv2))
+        (tuple2 (variant-case-expr fscrut fclauses (just (default-case-clause fd))) nv3)])]
+    [(bytes-length-expr b)
+     (match-define (tuple2 fb nv1) (freshen-expr b #f var-map join-map nv))
+     (tuple2 (bytes-length-expr fb) nv1)]
+    [(bytes-ref-expr b off)
+     (match-define (tuple2 fb nv1) (freshen-expr b #f var-map join-map nv))
+     (match-define (tuple2 foff nv2) (freshen-expr off #f var-map join-map nv1))
+     (tuple2 (bytes-ref-expr fb foff) nv2)]
+    [(bytes-set!-expr b off val)
+     (match-define (tuple2 fb nv1) (freshen-expr b #f var-map join-map nv))
+     (match-define (tuple2 foff nv2) (freshen-expr off #f var-map join-map nv1))
+     (match-define (tuple2 fval nv3) (freshen-expr val #f var-map join-map nv2))
+     (tuple2 (bytes-set!-expr fb foff fval) nv3)]
+    [(prim-numeric-bin-op op l r)
+     (match-define (tuple2 fl nv1) (freshen-expr l #f var-map join-map nv))
+     (match-define (tuple2 fr nv2) (freshen-expr r #f var-map join-map nv1))
+     (tuple2 (prim-numeric-bin-op op fl fr) nv2)]
+    [(prim-comparison-bin-op op l r)
+     (match-define (tuple2 fl nv1) (freshen-expr l #f var-map join-map nv))
+     (match-define (tuple2 fr nv2) (freshen-expr r #f var-map join-map nv1))
+     (tuple2 (prim-comparison-bin-op op fl fr) nv2)]
+    [(prim-logical-bin-op op l r)
+     (match-define (tuple2 fl nv1) (freshen-expr l #f var-map join-map nv))
+     (match-define (tuple2 fr nv2) (freshen-expr r #f var-map join-map nv1))
+     (tuple2 (prim-logical-bin-op op fl fr) nv2)]
+    [(prim-logical-unary-op op inner)
+     (match-define (tuple2 fi nv1) (freshen-expr inner #f var-map join-map nv))
+     (tuple2 (prim-logical-unary-op op fi) nv1)]
+    [(make-variant-expr info fields)
+     (match-define (tuple2 ffields nv1) (freshen-exprs fields #f var-map join-map nv))
+     (tuple2 (make-variant-expr info ffields) nv1)]
+    [(variant-field-ref-expr target idx info)
+     (match-define (tuple2 ft nv1) (freshen-expr target #f var-map join-map nv))
+     (tuple2 (variant-field-ref-expr ft idx info) nv1)]
+    [(no-op-cast-op src dest inner)
+     (match-define (tuple2 fi nv1) (freshen-expr inner #f var-map join-map nv))
+     (tuple2 (no-op-cast-op src dest fi) nv1)]
+    [(halt-expr) (tuple2 expr nv)]
+    [(join-expr v)
+     (case (dict-ref join-map v)
+       [(just fv) (tuple2 (join-expr fv) nv)]
+       [(nothing) (panic #"Unbound join var during inlining alpha-rename")])]
+    [(join-point-expr v rhs body)
+     (match-define (tuple2 frhs nv1) (freshen-expr rhs preserve-tail? var-map join-map nv))
+     (match-define (tuple2 fv nv2) (fresh-var-from v nv1))
+     (match-define (tuple2 fbody nv3)
+       (freshen-expr body preserve-tail? var-map (dict-set join-map v fv) nv2))
+     (tuple2 (join-point-expr fv frhs fbody) nv3)]))
+
+(define (wrap-lets [vars : (List Var)] [exprs : (List Expression)] [body : Expression]) : Expression
+  (case (tuple2 vars exprs)
+    [(tuple2 (empty) (empty)) body]
+    [(tuple2 (cons v vrest) (cons e erest))
+     (let-expr v e (wrap-lets vrest erest body))]
+    [_ (panic #"Mismatched arity in wrap-lets")]))
+
+(define (instantiate-function-body
+          [fvars : (List Var)]
+          [captured : (List Expression)]
+          [args : (List Var)]
+          [call-args : (List Expression)]
+          [body : Expression]
+          [tail-pos : Boolean]
+          [st : InlineState]) : (Tuple2 Expression InlineState)
+  (case st
+    [(inline-state nv budget non-empty-fvs)
+     (match-define (tuple3 fresh-fvars vm1 nv1)
+       (freshen-var-list fvars (ann (Dict Var Var) (make-dict var-cmp)) nv))
+     (match-define (tuple3 fresh-args vm2 nv2)
+       (freshen-var-list args vm1 nv1))
+     (match-define (tuple2 fbody nv3)
+       (freshen-expr
+         body
+         tail-pos
+         vm2
+         (ann (Dict Var Var) (make-dict var-cmp))
+         nv2))
+     (tuple2
+       (wrap-lets fresh-fvars captured (wrap-lets fresh-args call-args fbody))
+       (inline-state nv3 (- budget 1) non-empty-fvs))]))
+
+(define (resolve-closure-info
+          [op : Expression]
+          [closures : (Dict Var ClosureInfo)]) : (Maybe ClosureInfo)
+  (case (unwrap-no-op-casts op)
+    [(create-closure-expr fun-name captured)
+     (if (all-atomic-pure? captured)
+         (just (closure-info fun-name captured))
+         (nothing))]
+    [(local-var-expr v)
+     (dict-ref closures v)]
+    [_ (nothing)]))
+
+(define (inline-exprs
+          [es : (List Expression)]
+          [candidates : (Dict TopLevelName FunctionDefinition)]
+          [inlineable : (Dict TopLevelName InlineableFunction)]
+          [closures : (Dict Var ClosureInfo)]
+          [st : InlineState]) : (Tuple2 (List Expression) InlineState)
+  (case es
+    [(empty) (tuple2 (empty) st)]
+    [(cons e rest)
+     (match-define (tuple2 ie st1) (inline-expr e candidates inlineable closures st))
+     (match-define (tuple2 irest st2) (inline-exprs rest candidates inlineable closures st1))
+     (tuple2 (cons ie irest) st2)]))
+
+(define (inline-variant-clauses
+          [clauses : (List VariantCaseClause)]
+          [candidates : (Dict TopLevelName FunctionDefinition)]
+          [inlineable : (Dict TopLevelName InlineableFunction)]
+          [closures : (Dict Var ClosureInfo)]
+          [st : InlineState]) : (Tuple2 (List VariantCaseClause) InlineState)
+  (case clauses
+    [(empty) (tuple2 (empty) st)]
+    [(cons (variant-case-clause info vars body) rest)
+     (match-define (tuple2 ibody st1) (inline-expr body candidates inlineable closures st))
+     (match-define (tuple2 irest st2)
+       (inline-variant-clauses rest candidates inlineable closures st1))
+     (tuple2 (cons (variant-case-clause info vars ibody) irest) st2)]))
+
+(define (inline-expr
+          [expr : Expression]
+          [candidates : (Dict TopLevelName FunctionDefinition)]
+          [inlineable : (Dict TopLevelName InlineableFunction)]
+          [closures : (Dict Var ClosureInfo)]
+          [st : InlineState]) : (Tuple2 Expression InlineState)
+  (case expr
+    [(int-literal _) (tuple2 expr st)]
+    [(boolean-literal _) (tuple2 expr st)]
+    [(local-var-expr _) (tuple2 expr st)]
+    [(global-var-expr _) (tuple2 expr st)]
+    [(if-expr c t f)
+     (match-define (tuple2 ic st1) (inline-expr c candidates inlineable closures st))
+     (match-define (tuple2 it st2) (inline-expr t candidates inlineable closures st1))
+     (match-define (tuple2 if-e st3) (inline-expr f candidates inlineable closures st2))
+     (tuple2 (if-expr ic it if-e) st3)]
+    [(begin-expr es last)
+     (match-define (tuple2 ies st1) (inline-exprs es candidates inlineable closures st))
+     (match-define (tuple2 ilast st2) (inline-expr last candidates inlineable closures st1))
+     (tuple2 (begin-expr ies ilast) st2)]
+    [(create-closure-expr fun-name args)
+     (match-define (tuple2 iargs st1) (inline-exprs args candidates inlineable closures st))
+     (tuple2 (create-closure-expr fun-name iargs) st1)]
+    [(call-closure-expr tail op args)
+     (match-define (tuple2 iop st1) (inline-expr op candidates inlineable closures st))
+     (match-define (tuple2 iargs st2) (inline-exprs args candidates inlineable closures st1))
+     (case (resolve-closure-info iop closures)
+       [(nothing)
+        (tuple2 (call-closure-expr tail iop iargs) st2)]
+       [(just (closure-info fun-name captured))
+        (case captured
+          [(empty)
+           (case st2
+             [(inline-state _ _ non-empty-fvs)
+              (if (set-member? non-empty-fvs fun-name)
+                  (tuple2 (call-closure-expr tail iop iargs) st2)
+                  (tuple2 (call-function-expr tail fun-name iargs) st2))])]
+          [_
+           (case st2
+             [(inline-state _ budget _)
+              (if (<= budget 0)
+                  (tuple2 (call-closure-expr tail iop iargs) st2)
+                  (case (dict-ref candidates fun-name)
+                    [(nothing)
+                     (tuple2 (call-closure-expr tail iop iargs) st2)]
+                    [(just (function-definition _ _ fargs ffvs _ fbody))
+                     (if (and (= (length fargs) (length iargs))
+                              (and (= (length ffvs) (length captured))
+                                   (<= (expr-ast-size fbody) 35)))
+                         (instantiate-function-body ffvs captured fargs iargs fbody tail st2)
+                         (tuple2 (call-closure-expr tail iop iargs) st2))]))])])])]
+    [(call-function-expr tail fun-name args)
+     (match-define (tuple2 iargs st1) (inline-exprs args candidates inlineable closures st))
+     (case (dict-ref inlineable fun-name)
+       [(just _)
+        (tuple2 (call-function-expr tail fun-name iargs) st1)]
+       [(nothing)
+        (case st1
+          [(inline-state _ budget _)
+           (if (<= budget 0)
+               (tuple2 (call-function-expr tail fun-name iargs) st1)
+               (case (dict-ref candidates fun-name)
+                 [(nothing)
+                  (tuple2 (call-function-expr tail fun-name iargs) st1)]
+                 [(just (function-definition _ _ fargs (empty) _ fbody))
+                  (if (and (= (length fargs) (length iargs))
+                           (<= (expr-ast-size fbody) 25))
+                      (instantiate-function-body (empty) (empty) fargs iargs fbody tail st1)
+                      (tuple2 (call-function-expr tail fun-name iargs) st1))]
+                 [(just _)
+                  (tuple2 (call-function-expr tail fun-name iargs) st1)]))])])]
+    [(let-expr name rhs body)
+     (match-define (tuple2 irhs st1) (inline-expr rhs candidates inlineable closures st))
+     (match-define inner-closures
+       (case (unwrap-no-op-casts irhs)
+         [(create-closure-expr fun-name captured)
+          (if (all-atomic-pure? captured)
+              (dict-set closures name (closure-info fun-name captured))
+              closures)]
+         [(local-var-expr src)
+          (case (dict-ref closures src)
+            [(just ci) (dict-set closures name ci)]
+            [(nothing) closures])]
+         [_ closures]))
+     (match-define (tuple2 ibody st2) (inline-expr body candidates inlineable inner-closures st1))
+     (tuple2 (let-expr name irhs ibody) st2)]
+    [(int-case-expr scrut (int-case-clause val body) (default-case-clause def))
+     (match-define (tuple2 iscrut st1) (inline-expr scrut candidates inlineable closures st))
+     (match-define (tuple2 ibody st2) (inline-expr body candidates inlineable closures st1))
+     (match-define (tuple2 idef st3) (inline-expr def candidates inlineable closures st2))
+     (tuple2
+       (int-case-expr iscrut (int-case-clause val ibody) (default-case-clause idef))
+       st3)]
+    [(bytes-case-expr scrut (bytes-case-clause val body) (default-case-clause def))
+     (match-define (tuple2 iscrut st1) (inline-expr scrut candidates inlineable closures st))
+     (match-define (tuple2 ibody st2) (inline-expr body candidates inlineable closures st1))
+     (match-define (tuple2 idef st3) (inline-expr def candidates inlineable closures st2))
+     (tuple2
+       (bytes-case-expr iscrut (bytes-case-clause val ibody) (default-case-clause idef))
+       st3)]
+    [(variant-case-expr scrut clauses def)
+     (match-define (tuple2 iscrut st1) (inline-expr scrut candidates inlineable closures st))
+     (match-define (tuple2 iclauses st2)
+       (inline-variant-clauses clauses candidates inlineable closures st1))
+     (case def
+       [(nothing)
+        (tuple2 (variant-case-expr iscrut iclauses (nothing)) st2)]
+       [(just (default-case-clause d))
+        (match-define (tuple2 id st3) (inline-expr d candidates inlineable closures st2))
+        (tuple2 (variant-case-expr iscrut iclauses (just (default-case-clause id))) st3)])]
+    [(bytes-length-expr b)
+     (match-define (tuple2 ib st1) (inline-expr b candidates inlineable closures st))
+     (tuple2 (bytes-length-expr ib) st1)]
+    [(bytes-ref-expr b off)
+     (match-define (tuple2 ib st1) (inline-expr b candidates inlineable closures st))
+     (match-define (tuple2 ioff st2) (inline-expr off candidates inlineable closures st1))
+     (tuple2 (bytes-ref-expr ib ioff) st2)]
+    [(bytes-set!-expr b off val)
+     (match-define (tuple2 ib st1) (inline-expr b candidates inlineable closures st))
+     (match-define (tuple2 ioff st2) (inline-expr off candidates inlineable closures st1))
+     (match-define (tuple2 ival st3) (inline-expr val candidates inlineable closures st2))
+     (tuple2 (bytes-set!-expr ib ioff ival) st3)]
+    [(prim-numeric-bin-op op l r)
+     (match-define (tuple2 il st1) (inline-expr l candidates inlineable closures st))
+     (match-define (tuple2 ir st2) (inline-expr r candidates inlineable closures st1))
+     (tuple2 (prim-numeric-bin-op op il ir) st2)]
+    [(prim-comparison-bin-op op l r)
+     (match-define (tuple2 il st1) (inline-expr l candidates inlineable closures st))
+     (match-define (tuple2 ir st2) (inline-expr r candidates inlineable closures st1))
+     (tuple2 (prim-comparison-bin-op op il ir) st2)]
+    [(prim-logical-bin-op op l r)
+     (match-define (tuple2 il st1) (inline-expr l candidates inlineable closures st))
+     (match-define (tuple2 ir st2) (inline-expr r candidates inlineable closures st1))
+     (tuple2 (prim-logical-bin-op op il ir) st2)]
+    [(prim-logical-unary-op op inner)
+     (match-define (tuple2 ii st1) (inline-expr inner candidates inlineable closures st))
+     (tuple2 (prim-logical-unary-op op ii) st1)]
+    [(make-variant-expr info fields)
+     (match-define (tuple2 ifields st1) (inline-exprs fields candidates inlineable closures st))
+     (tuple2 (make-variant-expr info ifields) st1)]
+    [(variant-field-ref-expr target idx info)
+     (match-define (tuple2 it st1) (inline-expr target candidates inlineable closures st))
+     (tuple2 (variant-field-ref-expr it idx info) st1)]
+    [(no-op-cast-op src dest inner)
+     (match-define (tuple2 ii st1) (inline-expr inner candidates inlineable closures st))
+     (tuple2 (no-op-cast-op src dest ii) st1)]
+    [(halt-expr) (tuple2 expr st)]
+    [(join-expr _) (tuple2 expr st)]
+    [(join-point-expr v rhs body)
+     (match-define (tuple2 irhs st1) (inline-expr rhs candidates inlineable closures st))
+     (match-define (tuple2 ibody st2) (inline-expr body candidates inlineable closures st1))
+     (tuple2 (join-point-expr v irhs ibody) st2)]))

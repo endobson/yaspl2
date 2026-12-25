@@ -45,15 +45,47 @@
   : FunctionDefinition
   (match-define (function-definition calling-convention blocks next-var-number next-block-number) f)
   (match-define abstract-values (compute-abstract-values static-info blocks))
-  (match-define new-blocks
-    (remove-dead-blocks calling-convention
-      (collapse-trivial-blocks
-        (delay-symbol-resolution
-          (remove-dead-instructions
-            (optimize-self-tail-calls name calling-convention
-              (optimize-constants abstract-values
-                (optimize-conditional-jumps abstract-values blocks))))))))
+  (match-define b1 (optimize-conditional-jumps abstract-values blocks))
+  (match-define b2 (optimize-constants abstract-values b1))
+  (match-define b3 (optimize-self-tail-calls name calling-convention b2))
+  (match-define b4 (remove-dead-blocks calling-convention b3))
+  (match-define b5 (collapse-trivial-blocks b4))
+  (match-define b6 (remove-dead-blocks calling-convention b5))
+  (match-define b7 (merge-single-predecessor-blocks calling-convention b6))
+  (match-define b8 (local-block-cse b7))
+  (match-define b9 (remove-dead-instructions/iters 3 b8))
+  (match-define new-blocks (delay-symbol-resolution b9))
   (function-definition calling-convention new-blocks next-var-number next-block-number))
+
+(define (var-list=? [xs : (List Var)] [ys : (List Var)]) : Boolean
+  (case (tuple2 xs ys)
+    [(tuple2 (empty) (empty)) #t]
+    [(tuple2 (cons x xs) (cons y ys))
+     (and (var=? x y) (var-list=? xs ys))]
+    [_ #f]))
+
+(define (jump-target=? [t : JumpTarget] [f : JumpTarget]) : Boolean
+  (case (tuple2 t f)
+    [(tuple2 (jump-target tn ta) (jump-target fn fa))
+     (and (block-number=? tn fn) (var-list=? ta fa))]))
+
+(define (eval-comparison-op [op : ComparisonBinOp] [lv : Int] [rv : Int]) : Boolean
+  (case op
+    [(less-than-op) (< lv rv)]
+    [(less-than-or-equal-op) (<= lv rv)]
+    [(equal-op) (= lv rv)]
+    [(greater-than-or-equal-op) (>= lv rv)]
+    [(greater-than-op) (> lv rv)]
+    [(not-equal-op) (not (= lv rv))]))
+
+(define (flip-comparison-bin-op [op : ComparisonBinOp]) : ComparisonBinOp
+  (case op
+    [(less-than-op) (greater-than-op)]
+    [(less-than-or-equal-op) (greater-than-or-equal-op)]
+    [(equal-op) (equal-op)]
+    [(greater-than-or-equal-op) (less-than-or-equal-op)]
+    [(greater-than-op) (less-than-op)]
+    [(not-equal-op) (not-equal-op)]))
 
 (define (optimize-conditional-jumps
           [abstract-values : (Dict Var AbstractValue)]
@@ -68,37 +100,60 @@
           [b : BasicBlock]) : BasicBlock
   (match-define (basic-block block-num args instructions terminal) b)
   (case terminal
-    [(cond-jump (negated-variant-tag-condition v tag) t f)
-     (case (abstract-value-resolve abstract-values v)
-       [(av-variant actual-tag)
-        (basic-block block-num args instructions
-                     (if (= (u8->s64 tag) (u8->s64 actual-tag))
-                         (jump f)
-                         (jump t)))]
-       [_ b])]
     [(cond-jump c t f)
-     (case
-       (ann (Maybe KnownVarCondition)
+     (if (jump-target=? t f)
+         (basic-block block-num args instructions (jump t))
          (case c
-           [(var-condition v) (just (known-var-condition v #f))]
-           [(negated-var-condition v) (just (known-var-condition v #t))]
-           [_ (nothing)]))
-       [(nothing) b]
-       [(just (known-var-condition v negated?))
-        (case (abstract-value-resolve abstract-values v)
-          [(av-comparison c l r)
-           (basic-block block-num args instructions
-             (cond-jump
-               (comparison-condition (if negated? (negate-comparison-bin-op c) c)
-                                     (compare-s64 (compare-mem-arg-val l) (var-or-s32-var r)))
-               t f))]
-          [(av-memory-comparison size v1 v2)
-           (basic-block block-num args instructions
-             (cond-jump
-               (memory-compare-condition negated? size v1 v2)
-               t f))]
-          [_ b])])]
+           [(negated-variant-tag-condition v tag)
+            (case (abstract-value-resolve abstract-values v)
+              [(av-variant actual-tag)
+               (basic-block block-num args instructions
+                            (if (= (u8->s64 tag) (u8->s64 actual-tag))
+                                (jump f)
+                                (jump t)))]
+              [_ b])]
+           [(comparison-condition op (compare-s64 (compare-mem-arg-val l) (var-or-s32-var r)))
+            (case (tuple2 (abstract-value-resolve abstract-values l)
+                          (abstract-value-resolve abstract-values r))
+              [(tuple2 (av-int lv) (av-int rv))
+               (basic-block block-num args instructions
+                            (jump (if (eval-comparison-op op lv rv) t f)))]
+              [_ b])]
+           [_
+            (case
+              (ann (Maybe KnownVarCondition)
+                (case c
+                  [(var-condition v) (just (known-var-condition v #f))]
+                  [(negated-var-condition v) (just (known-var-condition v #t))]
+                  [_ (nothing)]))
+              [(nothing) b]
+              [(just (known-var-condition v negated?))
+               (case (abstract-value-resolve abstract-values v)
+                 [(av-int val)
+                  (match-define truthy? (not (= val 0)))
+                  (match-define take-true? (if negated? (not truthy?) truthy?))
+                  (basic-block block-num args instructions (jump (if take-true? t f)))]
+                 [(av-comparison op l r)
+                  (basic-block block-num args instructions
+                    (cond-jump
+                      (comparison-condition (if negated? (negate-comparison-bin-op op) op)
+                                            (compare-s64 (compare-mem-arg-val l) (var-or-s32-var r)))
+                      t f))]
+                 [(av-memory-comparison size v1 v2)
+                  (basic-block block-num args instructions
+                    (cond-jump
+                      (memory-compare-condition negated? size v1 v2)
+                      t f))]
+                 [_ b])])]))]
     [_ b]))
+
+(define (remove-dead-instructions/iters
+          [iters : Int]
+          [blocks : (IndexedSet BasicBlock BlockNumber)])
+  : (IndexedSet BasicBlock BlockNumber)
+  (if (<= iters 0)
+      blocks
+      (remove-dead-instructions/iters (- iters 1) (remove-dead-instructions blocks))))
 
 (define (remove-dead-instructions [blocks : (IndexedSet BasicBlock BlockNumber)])
   : (IndexedSet BasicBlock BlockNumber)
@@ -220,12 +275,35 @@
               [(just v)
                (case (abstract-value-resolve abstract-values v)
                  [(av-int val)
-                  (int-literal v val)]
+                  (if (safe-folded-int? val)
+                      (int-literal v val)
+                      i)]
                  [_ i])])]))
       instructions)
     (case terminal
       [(cond-jump cond t f)
        (case cond
+         [(comparison-condition op (compare-s64 (compare-mem-arg-val l) (var-or-s32-var r)))
+          (case (abstract-value-resolve abstract-values r)
+            [(av-int rv)
+             (case (maybe-s32 rv)
+               [(just (lifted-s32 rv))
+                (cond-jump
+                  (comparison-condition op (compare-s64 (compare-mem-arg-val l) (var-or-s32-s32 rv)))
+                  t f)]
+               [_ terminal])]
+            [_
+             (case (abstract-value-resolve abstract-values l)
+               [(av-int lv)
+                (case (maybe-s32 lv)
+                  [(just (lifted-s32 lv))
+                   (cond-jump
+                     (comparison-condition
+                       (flip-comparison-bin-op op)
+                       (compare-s64 (compare-mem-arg-val r) (var-or-s32-s32 lv)))
+                     t f)]
+                  [_ terminal])]
+               [_ terminal])])]
          [(comparison-condition op (compare-s64 l (var-or-s32-var r)))
           (case (abstract-value-resolve abstract-values r)
             [(av-int rv)
@@ -236,6 +314,14 @@
             [_ terminal])]
          [_ terminal])]
       [_ terminal])))
+
+(define (safe-folded-int? [v : Int]) : Boolean
+  (and (>= v (- 0 #x80000000)) (<= v #x7FFFFFFFFFFFFFFF)))
+
+(define (safe-av-int [v : Int]) : AbstractValue
+  (if (safe-folded-int? v)
+      (av-int v)
+      (av-unknown)))
 
 ;; TODO Use better flow analysis across blocks
 (define (compute-abstract-values
@@ -257,18 +343,44 @@
                  [(int-literal var v)
                   (dict-set acc var (av-int v))]
                  [(bin-op-inst var (comparison-bin-op c) left right)
-                  (dict-set acc var (av-comparison c left right))]
+                  (dict-set acc var
+                    (case (tuple2 (dict-ref acc left) (dict-ref acc right))
+                      [(tuple2 (just (av-int lv)) (just (av-int rv)))
+                       (av-int (if (eval-comparison-op c lv rv) 1 0))]
+                      [_ (av-comparison c left right)]))]
+                 [(bin-op-inst var (logical-bin-op c) left right)
+                  (dict-set acc var
+                    (case (tuple2 (dict-ref acc left) (dict-ref acc right))
+                      [(tuple2 (just (av-int lv)) (just (av-int rv)))
+                       (case c
+                         [(and-op)
+                          (av-int (if (and (not (= lv 0)) (not (= rv 0))) 1 0))]
+                         [(ior-op)
+                          (av-int (if (= lv 0) (if (= rv 0) 0 1) 1))])]
+                      [_ (av-unknown)]))]
                  [(bin-op-inst var (numeric-bin-op c) left right)
                   (dict-set acc var
                     (case (tuple2 (dict-ref acc left) (dict-ref acc right))
                       [(tuple2 (just (av-int lv)) (just (av-int rv)))
                        (case c
                          [(add-op)
-                          (av-int (+ lv rv))]
+                          (safe-av-int (+ lv rv))]
                          [(sub-op)
-                          (av-int (- lv rv))]
+                          (safe-av-int (- lv rv))]
                          [(mult-op)
-                          (av-int (* lv rv))]
+                          (safe-av-int (* lv rv))]
+                         [(bitwise-and-op)
+                          (safe-av-int (bitwise-and lv rv))]
+                         [(bitwise-ior-op)
+                          (safe-av-int (bitwise-ior lv rv))]
+                         [(logical-shift-left-op)
+                          (if (and (>= rv 0) (< rv 64))
+                              (safe-av-int (logical-shift-left lv rv))
+                              (av-unknown))]
+                         [(logical-shift-right-op)
+                          (if (and (>= lv 0) (and (>= rv 0) (< rv 64)))
+                              (safe-av-int (logical-shift-right lv rv))
+                              (av-unknown))]
                          [_
                           (av-unknown)])]
                       [_
@@ -278,7 +390,17 @@
                  [(symbol-address-inst var v)
                   (dict-set acc var (av-symbol v))]
                  [(unary-op-inst var (boolean-not) v)
-                  (dict-set acc var (av-negated v))]
+                  (dict-set acc var
+                    (case (dict-ref acc v)
+                      [(just (av-int val))
+                       (av-int (if (= val 0) 1 0))]
+                      [_ (av-negated v)]))]
+                 [(unary-op-inst var (truncate-unsigned-int64->unsigned-int8) v)
+                  (dict-set acc var
+                    (case (dict-ref acc v)
+                      [(just (av-int val))
+                       (av-int (bitwise-and val #xFF))]
+                      [_ (av-unknown)]))]
                  [(variant-allocate-inst var (variant-info tag _) _tag-var _fields)
                   (dict-set acc var (av-variant tag))]
                  [(pointer-ref-inst var (eight-byte-mem-op) pointer (fixed-pointer-offset 8))
@@ -306,6 +428,8 @@
      (case (abstract-value-resolve abstract-values var)
        [(av-comparison op left right)
         (av-comparison (negate-comparison-bin-op op) left right)]
+       [(av-int val)
+        (av-int (if (= val 0) 1 0))]
        ;; TODO support negated memory comparison
        [_ (av-unknown)])]
     [val val]))
@@ -376,43 +500,366 @@
           [trivial-blocks : (Dict BlockNumber (Tuple2 (List Var) JumpTarget))])
   : BasicBlock
   (match-define (basic-block block-num args instructions terminal) b)
+  (match-define empty-seen (ann (Set BlockNumber) (make-set block-number-cmp)))
   (case terminal
     [(jump jt)
      (basic-block block-num args instructions
-                  (jump (collapse-trivial-blocks/jump-target jt trivial-blocks)))]
+                  (jump (collapse-trivial-blocks/jump-target jt trivial-blocks empty-seen)))]
     [(cond-jump c t f)
      (basic-block block-num args instructions
                   (cond-jump
                     c
-                    (collapse-trivial-blocks/jump-target t trivial-blocks)
-                    (collapse-trivial-blocks/jump-target f trivial-blocks)))]
+                    (collapse-trivial-blocks/jump-target t trivial-blocks empty-seen)
+                    (collapse-trivial-blocks/jump-target f trivial-blocks empty-seen)))]
     [_ b]))
 
 
 (define (collapse-trivial-blocks/jump-target
           [jt : JumpTarget]
-          [trivial-blocks : (Dict BlockNumber (Tuple2 (List Var) JumpTarget))])
+          [trivial-blocks : (Dict BlockNumber (Tuple2 (List Var) JumpTarget))]
+          [seen : (Set BlockNumber)])
   : JumpTarget
   (match-define (jump-target block-num args) jt)
-  (case (dict-ref trivial-blocks block-num)
-    [(nothing) jt]
-    [(just (tuple2 block-vars new-jt))
-     (case (zip block-vars args)
-       [(nothing) (panic #"Block vars don't line up.")]
-       [(just var-args)
-        (match-define subst
-          (ann
-            (Dict Var Var)
-            (dict-add-all (make-dict var-cmp) var-args)))
-        (collapse-trivial-blocks/jump-target
-          (case new-jt
-            [(jump-target block-num args)
-             (jump-target block-num
-               (map (lambda ([v : Var])
-                      (case (dict-ref subst v)
-                        [(nothing) v]
-                        [(just new) new])) args))])
-          trivial-blocks)])]))
+  (if (set-member? seen block-num)
+      jt
+      (case (dict-ref trivial-blocks block-num)
+        [(nothing) jt]
+        [(just (tuple2 block-vars new-jt))
+         (case (zip block-vars args)
+           [(nothing) (panic #"Block vars don't line up.")]
+           [(just var-args)
+            (match-define subst
+              (ann
+                (Dict Var Var)
+                (dict-add-all (make-dict var-cmp) var-args)))
+            (collapse-trivial-blocks/jump-target
+              (case new-jt
+                [(jump-target next-num next-args)
+                 (jump-target next-num
+                   (map (lambda ([v : Var])
+                          (case (dict-ref subst v)
+                            [(nothing) v]
+                            [(just new) new])) next-args))])
+              trivial-blocks
+              (set-add seen block-num))])])))
+
+;; Parallel variable substitution helpers (used by block merging and local CSE).
+(define (subst-var [subst : (Dict Var Var)] [v : Var]) : Var
+  (case (dict-ref subst v)
+    [(just new) new]
+    [(nothing) v]))
+
+(define (subst-vars [subst : (Dict Var Var)] [vs : (List Var)]) : (List Var)
+  (map (lambda ([v : Var]) (subst-var subst v)) vs))
+
+(define (subst-pointer-offset [subst : (Dict Var Var)] [off : PointerOffset]) : PointerOffset
+  (case off
+    [(fixed-pointer-offset _) off]
+    [(scaled-pointer-offset amount scale fixed)
+     (scaled-pointer-offset (subst-var subst amount) scale fixed)]))
+
+(define (subst-instruction [subst : (Dict Var Var)] [i : Instruction]) : Instruction
+  (case i
+    [(int-literal out v) (int-literal out v)]
+    [(bin-op-inst out op l r) (bin-op-inst out op (subst-var subst l) (subst-var subst r))]
+    [(unary-op-inst out op in) (unary-op-inst out op (subst-var subst in))]
+    [(pointer-set!-inst sz ptr off val)
+     (pointer-set!-inst sz (subst-var subst ptr) (subst-pointer-offset subst off) (subst-var subst val))]
+    [(pointer-ref-inst out sz ptr off)
+     (pointer-ref-inst out sz (subst-var subst ptr) (subst-pointer-offset subst off))]
+    [(variant-ref-inst out v idx) (variant-ref-inst out (subst-var subst v) idx)]
+    [(memory-compare-inst out sz v1 v2)
+     (memory-compare-inst out (subst-var subst sz) (subst-var subst v1) (subst-var subst v2))]
+    [(symbol-address-inst out sym) (symbol-address-inst out sym)]
+    [(function-allocate-inst out n) (function-allocate-inst out (subst-var subst n))]
+    [(closure-allocate-inst out fields) (closure-allocate-inst out (subst-vars subst fields))]
+    [(variant-allocate-inst out info tag fields)
+     (variant-allocate-inst out info (subst-var subst tag) (subst-vars subst fields))]))
+
+(define (subst-compare-mem-arg [subst : (Dict Var Var)] [arg : CompareMemArg]) : CompareMemArg
+  (case arg
+    [(compare-mem-arg-val v) (compare-mem-arg-val (subst-var subst v))]
+    [(compare-mem-arg-ptr v) (compare-mem-arg-ptr (subst-var subst v))]))
+
+(define (subst-var-or-s32 [subst : (Dict Var Var)] [r : VarOrS32]) : VarOrS32
+  (case r
+    [(var-or-s32-var v) (var-or-s32-var (subst-var subst v))]
+    [(var-or-s32-s32 _) r]))
+
+(define (subst-var-or-s8 [subst : (Dict Var Var)] [r : VarOrS8]) : VarOrS8
+  (case r
+    [(var-or-s8-var v) (var-or-s8-var (subst-var subst v))]
+    [(var-or-s8-s8 _) r]))
+
+(define (subst-condition [subst : (Dict Var Var)] [c : Condition]) : Condition
+  (case c
+    [(var-condition v) (var-condition (subst-var subst v))]
+    [(negated-var-condition v) (negated-var-condition (subst-var subst v))]
+    [(negated-variant-tag-condition v tag) (negated-variant-tag-condition (subst-var subst v) tag)]
+    [(comparison-condition op (compare-s64 l r))
+     (comparison-condition op (compare-s64 (subst-compare-mem-arg subst l) (subst-var-or-s32 subst r)))]
+    [(comparison-condition op (compare-s8 l r))
+     (comparison-condition op (compare-s8 (subst-compare-mem-arg subst l) (subst-var-or-s8 subst r)))]
+    [(memory-compare-condition neg? sz v1 v2)
+     (memory-compare-condition neg? (subst-var subst sz) (subst-var subst v1) (subst-var subst v2))]))
+
+(define (subst-jump-target [subst : (Dict Var Var)] [jt : JumpTarget]) : JumpTarget
+  (case jt
+    [(jump-target num args) (jump-target num (subst-vars subst args))]))
+
+(define (subst-function-kind [subst : (Dict Var Var)] [fk : FunctionKind]) : FunctionKind
+  (case fk
+    [(direct-call _) fk]
+    [(indirect-function-call v) (indirect-function-call (subst-var subst v))]
+    [(closure-call v) (closure-call (subst-var subst v))]
+    [(syscall _) fk]))
+
+(define (subst-terminal [subst : (Dict Var Var)] [term : Terminal]) : Terminal
+  (case term
+    [(return v) (return (subst-var subst v))]
+    [(halt) term]
+    [(cond-jump c t f)
+     (cond-jump (subst-condition subst c) (subst-jump-target subst t) (subst-jump-target subst f))]
+    [(block-call fk args next-block)
+     (block-call (subst-function-kind subst fk) (subst-vars subst args) next-block)]
+    [(tail-call fk args)
+     (tail-call (subst-function-kind subst fk) (subst-vars subst args))]
+    [(jump jt) (jump (subst-jump-target subst jt))]))
+
+;; Single-predecessor block merging: when block A ends with `(jump B args)`,
+;; B != A, B != entry, and B has predecessor count 1, inline B into A.
+(define (compute-predecessor-counts [blocks : (IndexedSet BasicBlock BlockNumber)])
+  : (Dict BlockNumber LiftedInt)
+  (indexed-set-fold
+    blocks
+    (lambda ([b : BasicBlock] [acc : (Dict BlockNumber LiftedInt)])
+      (foldl
+        (lambda ([succ : BlockNumber] [a : (Dict BlockNumber LiftedInt)])
+          (match-define cur
+            (case (dict-ref a succ)
+              [(just (lifted-int n)) n]
+              [(nothing) 0]))
+          (dict-set a succ (lifted-int (+ cur 1))))
+        (terminal-next-blocks (basic-block-terminal b))
+        acc))
+    (ann (Dict BlockNumber LiftedInt) (make-dict block-number-cmp))))
+
+(define (subst-block [subst : (Dict Var Var)] [b : BasicBlock]) : BasicBlock
+  (match-define (basic-block num args insts term) b)
+  (basic-block
+    num
+    args
+    (map (lambda ([i : Instruction]) (subst-instruction subst i)) insts)
+    (subst-terminal subst term)))
+
+(define (subst-block-map
+          [subst : (Dict Var Var)]
+          [block-map : (Dict BlockNumber BasicBlock)])
+  : (Dict BlockNumber BasicBlock)
+  (dict-fold
+    block-map
+    (lambda ([k : BlockNumber] [b : BasicBlock] [acc : (Dict BlockNumber BasicBlock)])
+      (dict-set acc k (subst-block subst b)))
+    (ann (Dict BlockNumber BasicBlock) (make-dict block-number-cmp))))
+
+(define (merge-chain
+          [block : BasicBlock]
+          [entry : BlockNumber]
+          [pred-counts : (Dict BlockNumber LiftedInt)]
+          [block-map : (Dict BlockNumber BasicBlock)]
+          [merged-away : (Set BlockNumber)])
+  : (Tuple3 BasicBlock (Dict BlockNumber BasicBlock) (Set BlockNumber))
+  (match-define (basic-block a-num a-args a-insts a-term) block)
+  (case a-term
+    [(jump (jump-target b-num j-args))
+     (if (or-bool (block-number=? b-num a-num)
+                  (or-bool (block-number=? b-num entry)
+                           (set-member? merged-away b-num)))
+         (tuple3 block block-map merged-away)
+         (case (dict-ref pred-counts b-num)
+           [(just (lifted-int 1))
+            (case (dict-ref block-map b-num)
+              [(nothing) (tuple3 block block-map merged-away)]
+              [(just (basic-block _ b-args b-insts b-term))
+               (case (zip b-args j-args)
+                 [(nothing) (panic #"Block args mismatch in merge-single-predecessor-blocks")]
+                 [(just pairs)
+                  (match-define (tuple2 next-block next-map)
+                    (case pairs
+                      [(empty)
+                       (tuple2
+                         (basic-block a-num a-args (append a-insts b-insts) b-term)
+                         block-map)]
+                      [_
+                       (match-define subst
+                         (ann (Dict Var Var) (dict-add-all (make-dict var-cmp) pairs)))
+                       (match-define b-insts*
+                         (map (lambda ([i : Instruction]) (subst-instruction subst i)) b-insts))
+                       (match-define b-term* (subst-terminal subst b-term))
+                       (match-define a-insts*
+                         (map (lambda ([i : Instruction]) (subst-instruction subst i)) a-insts))
+                       (tuple2
+                         (basic-block a-num a-args (append a-insts* b-insts*) b-term*)
+                         (subst-block-map subst block-map))]))
+                  (merge-chain
+                    next-block
+                    entry
+                    pred-counts
+                    (dict-set next-map a-num next-block)
+                    (set-add merged-away b-num))])])]
+           [_ (tuple3 block block-map merged-away)]))]
+    [_ (tuple3 block block-map merged-away)]))
+
+(define (or-bool [a : Boolean] [b : Boolean]) : Boolean
+  (if a #t b))
+
+(define (merge-blocks-loop
+          [nums : (List BlockNumber)]
+          [entry : BlockNumber]
+          [pred-counts : (Dict BlockNumber LiftedInt)]
+          [block-map : (Dict BlockNumber BasicBlock)]
+          [merged-away : (Set BlockNumber)])
+  : (List BasicBlock)
+  (case nums
+    [(empty)
+     (filter
+       (lambda ([b : BasicBlock]) (not (set-member? merged-away (basic-block-number b))))
+       (dict-values block-map))]
+    [(cons num rest)
+     (if (set-member? merged-away num)
+         (merge-blocks-loop rest entry pred-counts block-map merged-away)
+         (case (dict-ref block-map num)
+           [(nothing)
+            (merge-blocks-loop rest entry pred-counts block-map merged-away)]
+           [(just b)
+            (match-define (tuple3 merged-b new-map new-merged)
+              (merge-chain b entry pred-counts block-map merged-away))
+            (merge-blocks-loop
+              rest
+              entry
+              pred-counts
+              (dict-set new-map num merged-b)
+              new-merged)]))]))
+
+(define (merge-single-predecessor-blocks
+          [calling-convention : CallingConvention]
+          [blocks : (IndexedSet BasicBlock BlockNumber)])
+  : (IndexedSet BasicBlock BlockNumber)
+  (match-define entry (calling-convention-entry-block calling-convention))
+  (match-define pred-counts (compute-predecessor-counts blocks))
+  (match-define block-map
+    (indexed-set-fold
+      blocks
+      (lambda ([b : BasicBlock] [acc : (Dict BlockNumber BasicBlock)])
+        (dict-set acc (basic-block-number b) b))
+      (ann (Dict BlockNumber BasicBlock) (make-dict block-number-cmp))))
+  (match-define block-nums
+    (map basic-block-number (indexed-set->list blocks)))
+  (match-define merged-list
+    (merge-blocks-loop
+      block-nums
+      entry
+      pred-counts
+      block-map
+      (ann (Set BlockNumber) (make-set block-number-cmp))))
+  (indexed-set-add-all (make-indexed-set basic-block-number block-number-cmp) merged-list))
+
+;; Local block-level CSE for symbol-address-inst, int-literal, immutable variant-ref-inst,
+;; and offset-8 pointer-ref-inst (bytes length, invalidated on pointer-set!-inst).
+;; Rewrites redundant outputs strictly within the current block to avoid extending live
+;; ranges across calls/blocks; remove-dead-instructions then drops any dead duplicates.
+(define (local-block-cse [blocks : (IndexedSet BasicBlock BlockNumber)])
+  : (IndexedSet BasicBlock BlockNumber)
+  (indexed-set-value-map blocks local-block-cse/block))
+
+(define (cse-key-for-instruction [i : Instruction]) : (Maybe Bytes)
+  (case i
+    [(int-literal _ v)
+     (just (bytes-append (varargs list #"I" (bytes/s64-le v))))]
+    [(symbol-address-inst _ sym)
+     (just (bytes-append (varargs list #"S" (integer->decimal-bytes (bytes-length sym)) #":" sym)))]
+    [(variant-ref-inst _ v idx)
+     (match-define vb (var->bytes v))
+     (just (bytes-append
+             (varargs list
+               #"V" (integer->decimal-bytes (bytes-length vb)) #":" vb
+               #":" (integer->decimal-bytes idx))))]
+    [_ (nothing)]))
+
+(define (local-block-cse/block [b : BasicBlock]) : BasicBlock
+  (match-define (basic-block num args insts term) b)
+  (match-define (tuple2 new-insts final-subst)
+    (local-block-cse/insts
+      insts
+      (ann (Dict Bytes Var) (make-dict bytes-cmp))
+      (ann (Dict Var Var) (make-dict var-cmp))
+      (ann (Dict Var Var) (make-dict var-cmp))
+      (empty)))
+  (basic-block num args new-insts (subst-terminal final-subst term)))
+
+(define (local-block-cse/insts
+          [insts : (List Instruction)]
+          [seen : (Dict Bytes Var)]
+          [len-loads : (Dict Var Var)]
+          [subst : (Dict Var Var)]
+          [rev-out : (List Instruction)])
+  : (Tuple2 (List Instruction) (Dict Var Var))
+  (case insts
+    [(empty) (tuple2 (reverse rev-out) subst)]
+    [(cons raw-i rest)
+     (match-define i (subst-instruction subst raw-i))
+     (case i
+       [(pointer-set!-inst _ _ _ _)
+        (local-block-cse/insts
+          rest
+          seen
+          (ann (Dict Var Var) (make-dict var-cmp))
+          subst
+          (cons i rev-out))]
+       [(pointer-ref-inst out (eight-byte-mem-op) ptr (fixed-pointer-offset 8))
+        (case (dict-ref len-loads ptr)
+          [(just existing)
+           (local-block-cse/insts
+             rest
+             seen
+             len-loads
+             (dict-set subst out existing)
+             (cons i rev-out))]
+          [(nothing)
+           (local-block-cse/insts
+             rest
+             seen
+             (dict-set len-loads ptr out)
+             subst
+             (cons i rev-out))])]
+       [_
+        (case (cse-key-for-instruction i)
+          [(nothing)
+           (local-block-cse/insts rest seen len-loads subst (cons i rev-out))]
+          [(just key)
+           (case (dict-ref seen key)
+             [(just existing)
+              (case (output-var i)
+                [(just out)
+                 (local-block-cse/insts
+                   rest
+                   seen
+                   len-loads
+                   (dict-set subst out existing)
+                   (cons i rev-out))]
+                [(nothing)
+                 (local-block-cse/insts rest seen len-loads subst (cons i rev-out))])]
+             [(nothing)
+              (case (output-var i)
+                [(just out)
+                 (local-block-cse/insts
+                   rest
+                   (dict-set seen key out)
+                   len-loads
+                   subst
+                   (cons i rev-out))]
+                [(nothing)
+                 (local-block-cse/insts rest seen len-loads subst (cons i rev-out))])])])])]))
 
 (define (remove-dead-blocks
           [calling-convention : CallingConvention]

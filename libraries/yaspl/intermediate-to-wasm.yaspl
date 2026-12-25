@@ -10,6 +10,7 @@
   {(intermediate-language)
     {#:types
       [ConstantDefinition i:ConstantDefinition]
+      ConstantVariantField
       [FunctionDefinition i:FunctionDefinition]
       [Module i:Module]}
     {#:values
@@ -18,8 +19,11 @@
     {#:patterns
       bytes-constant
       closure-constant
+      cvf-int
+      cvf-symbol
       function-definition
       trivial-variant-constant
+      variant-constant
       variant-descriptor-constant}}
   (join-list)
   (list)
@@ -89,7 +93,12 @@
     (local-env
       [vars : (Dict Var LiftedInt)]
       [join-vars : (Dict Var LiftedInt)]
-      [block-depth : Int])))
+      [block-depth : Int]))
+
+  (define-type FieldSource
+    (field-local [idx : Int])
+    (field-i64 [val : Int])
+    (field-global [sym : Int])))
 
 ;; Compiles a single intermediate `Module` into a standalone relocatable `WasmObject`.
 (define (compile-module->wasm-object [mod : i:Module]) : (Either Bytes WasmObject)
@@ -111,6 +120,7 @@
     [(bytes-constant name _) name]
     [(variant-descriptor-constant name _ _ _) name]
     [(trivial-variant-constant name _ _) name]
+    [(variant-constant name _ _ _) name]
     [(closure-constant name _) name]))
 
 (define (collect-defined-func-set
@@ -209,12 +219,25 @@
      (right (scan-add-const-ref vname-name def-consts rs))]
     [(trivial-variant-constant _ desc-name _)
      (right (scan-add-const-ref desc-name def-consts rs))]
+    [(variant-constant _ desc-name _ fields)
+     (right (scan-variant-fields fields def-consts (scan-add-const-ref desc-name def-consts rs)))]
     [(closure-constant _ fun-name)
      (scan-add-func-ref
        fun-name
        (nothing)
        def-funcs
        (scan-add-const-ref (trivial-closure-variant-descriptor-name) def-consts rs))]))
+
+(define (scan-variant-fields
+          [fields : (List ConstantVariantField)]
+          [def-consts : (Set TopLevelName)]
+          [rs : RefScan]) : RefScan
+  (case fields
+    [(empty) rs]
+    [(cons (cvf-int _) rest)
+     (scan-variant-fields rest def-consts rs)]
+    [(cons (cvf-symbol sym) rest)
+     (scan-variant-fields rest def-consts (scan-add-const-ref sym def-consts rs))]))
 
 (define (scan-constants
           [consts : (List i:ConstantDefinition)]
@@ -457,6 +480,7 @@
     [(bytes-constant _ val) (+ 16 (bytes-length val))]
     [(variant-descriptor-constant _ _ _ _) 24]
     [(trivial-variant-constant _ _ _) 8]
+    [(variant-constant _ _ _ fields) (* 8 (+ 1 (length fields)))]
     [(closure-constant _ _) 16]))
 
 (define (emit-defined-const-syms
@@ -492,6 +516,33 @@
     [(just v) (right v)]
     [(nothing)
      (left (bytes-append (varargs list #"Unknown " kind #": " (format-top-level-name name))))]))
+
+(define (build-variant-constant-fields
+          [fields : (List ConstantVariantField)]
+          [offset : Int]
+          [const-syms : (Dict TopLevelName LiftedInt)]
+          [rev-chunks : (List Bytes)]
+          [rev-relocs : (List WasmRelocation)])
+  : (Either Bytes (Tuple2 (List Bytes) (List WasmRelocation)))
+  (case fields
+    [(empty) (right (tuple2 (reverse rev-chunks) (reverse rev-relocs)))]
+    [(cons (cvf-int v) rest)
+     (build-variant-constant-fields
+       rest
+       (+ offset 8)
+       const-syms
+       (cons (bytes/s64-le v) rev-chunks)
+       rev-relocs)]
+    [(cons (cvf-symbol sym) rest)
+     (case (lookup-top-level-int const-syms #"constant" sym)
+       [(left err) (left err)]
+       [(right (lifted-int field-sym))
+        (build-variant-constant-fields
+          rest
+          (+ offset 8)
+          const-syms
+          (cons (make-bytes 8) rev-chunks)
+          (cons (wasm-relocation (r-wasm-memory-addr-i64) offset field-sym 0) rev-relocs))])]))
 
 (define (build-constant-segment
           [c : i:ConstantDefinition]
@@ -531,6 +582,26 @@
             0
             (make-bytes 8)
             (varargs list (wasm-relocation (r-wasm-memory-addr-i64) 0 desc-sym (u8->s64 tag)))))])]
+    [(variant-constant name desc-name tag fields)
+     (match-define mangled (mangle-top-level-name name))
+     (case (lookup-top-level-int const-syms #"constant" desc-name)
+       [(left err) (left err)]
+       [(right (lifted-int desc-sym))
+        (case (build-variant-constant-fields
+                fields
+                8
+                const-syms
+                (varargs list (make-bytes 8))
+                (varargs list (wasm-relocation (r-wasm-memory-addr-i64) 0 desc-sym (u8->s64 tag))))
+          [(left err) (left err)]
+          [(right (tuple2 chunks relocs))
+           (right
+             (wasm-object-data-segment
+               (bytes-append (varargs list #".rodata." mangled))
+               3
+               0
+               (bytes-append chunks)
+               relocs))])])]
     [(closure-constant name fun-name)
      (match-define mangled (mangle-top-level-name name))
      (case (lookup-top-level-int const-syms #"constant" (trivial-closure-variant-descriptor-name))
@@ -746,19 +817,18 @@
        [(right (lifted-int sym-idx))
         (right (emit-inst st (reloc-const-i64-memory-addr-inst sym-idx 0)))])]
     [(if-expr cond then-e else-e)
-     (case (compile-expr cond lenv cenv st)
+     (case (compile-cond cond lenv cenv st)
        [(left err) (left err)]
        [(right st1)
-        (match-define st2 (emit-inst st1 (wrap-i64-i32-inst)))
         (match-define inner-lenv (lenv-inc-depth lenv 1))
-        (case (compile-sub-expr then-e inner-lenv cenv st2)
+        (case (compile-sub-expr then-e inner-lenv cenv st1)
           [(left err) (left err)]
-          [(right (tuple2 then-jl st3))
-           (case (compile-sub-expr else-e inner-lenv cenv st3)
+          [(right (tuple2 then-jl st2))
+           (case (compile-sub-expr else-e inner-lenv cenv st2)
              [(left err) (left err)]
-             [(right (tuple2 else-jl st4))
+             [(right (tuple2 else-jl st3))
               (right
-                (emit-inst st4
+                (emit-inst st3
                   (if-inst (value-block-type (i64)) (jl->list then-jl) (jl->list else-jl))))])])])]
     [(begin-expr exprs last-e)
      (case (compile-begin-effects exprs lenv cenv st)
@@ -795,9 +865,9 @@
        [(nothing)
         (left (bytes-append (varargs list #"Unbound join var: " (var->bytes join-var))))])]
     [(create-closure-expr fun-name args)
-     (case (eval-exprs-to-locals args (empty) lenv cenv st)
+     (case (eval-exprs-to-sources args (empty) lenv cenv st)
        [(left err) (left err)]
-       [(right (tuple2 arg-locals st1))
+       [(right (tuple2 arg-sources st1))
         (case (lookup-top-level-int (compile-env-func-syms cenv) #"table function" fun-name)
           [(left err) (left err)]
           [(right (lifted-int fn-sym))
@@ -825,7 +895,7 @@
                        (wrap-i64-i32-inst)
                        (reloc-const-i64-table-index-inst fn-sym)
                        (store-i64-inst 3 8))))
-                 (match-define st4 (store-closure-locals arg-locals 0 clos-local st3))
+                 (match-define st4 (store-closure-sources arg-sources 0 clos-local st3))
                  (right (emit-inst st4 (local-get-inst clos-local)))])])])])]
     [(call-function-expr tail-pos fun-name args)
      (case (compile-exprs args lenv cenv st)
@@ -857,9 +927,9 @@
                 (emit-insts st4
                   (closure-indirect-call-insts clos-local type-idx tail-pos)))])])])]
     [(make-variant-expr (variant-construction-info tag desc-name indices) fields)
-     (case (eval-exprs-to-locals fields (empty) lenv cenv st)
+     (case (eval-exprs-to-sources fields (empty) lenv cenv st)
        [(left err) (left err)]
-       [(right (tuple2 field-locals st1))
+       [(right (tuple2 field-sources st1))
         (case (lookup-top-level-int (compile-env-const-syms cenv) #"constant" desc-name)
           [(left err) (left err)]
           [(right (lifted-int desc-sym))
@@ -877,7 +947,7 @@
                     (wrap-i64-i32-inst)
                     (reloc-const-i64-memory-addr-inst desc-sym (u8->s64 tag))
                     (store-i64-inst 3 0))))
-              (case (store-variant-fields field-locals indices var-local st3)
+              (case (store-variant-sources field-sources indices var-local st3)
                 [(left err) (left err)]
                 [(right st4) (right (emit-inst st4 (local-get-inst var-local)))])])])])]
     [(variant-field-ref-expr expr source-idx (variant-destruction-info _ _ indices))
@@ -949,18 +1019,14 @@
        [(right st1)
         (right (emit-insts st1 (varargs list (wrap-i64-i32-inst) (load-i64-inst 3 (yaspl-bytes-len-offset)))))])]
     [(bytes-ref-expr b off)
-     (match-define (tuple2 (lifted-int b-local) st1) (alloc-local st))
-     (match-define (tuple2 (lifted-int off-local) st2) (alloc-local st1))
-     (case (compile-expr b lenv cenv st2)
+     (case (eval-expr-to-local b lenv cenv st)
        [(left err) (left err)]
-       [(right st3)
-        (match-define st4 (emit-inst st3 (local-set-inst b-local)))
-        (case (compile-expr off lenv cenv st4)
+       [(right (tuple2 (lifted-int b-local) st1))
+        (case (eval-expr-to-local off lenv cenv st1)
           [(left err) (left err)]
-          [(right st5)
-           (match-define st6 (emit-inst st5 (local-set-inst off-local)))
+          [(right (tuple2 (lifted-int off-local) st2))
            (right
-             (emit-insts st6
+             (emit-insts st2
                (varargs list
                  (local-get-inst off-local)
                  (local-get-inst b-local)
@@ -975,38 +1041,10 @@
                  (add-i32-inst)
                  (load8-u-i64-inst 0 (yaspl-bytes-data-offset)))))])])]
     [(bytes-set!-expr b off val)
-     (match-define (tuple2 (lifted-int b-local) st1) (alloc-local st))
-     (match-define (tuple2 (lifted-int off-local) st2) (alloc-local st1))
-     (match-define (tuple2 (lifted-int val-local) st3) (alloc-local st2))
-     (case (compile-expr b lenv cenv st3)
+     (case (compile-bytes-set-effect b off val lenv cenv st)
        [(left err) (left err)]
-       [(right st4)
-        (match-define st5 (emit-inst st4 (local-set-inst b-local)))
-        (case (compile-expr off lenv cenv st5)
-          [(left err) (left err)]
-          [(right st6)
-           (match-define st7 (emit-inst st6 (local-set-inst off-local)))
-           (case (compile-expr val lenv cenv st7)
-             [(left err) (left err)]
-             [(right st8)
-              (match-define st9 (emit-inst st8 (local-set-inst val-local)))
-              (right
-                (emit-insts st9
-                  (varargs list
-                    (local-get-inst off-local)
-                    (local-get-inst b-local)
-                    (wrap-i64-i32-inst)
-                    (load-i64-inst 3 (yaspl-bytes-len-offset))
-                    (ge-u-i64-inst)
-                    (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
-                    (local-get-inst b-local)
-                    (wrap-i64-i32-inst)
-                    (local-get-inst off-local)
-                    (wrap-i64-i32-inst)
-                    (add-i32-inst)
-                    (local-get-inst val-local)
-                    (store8-i64-inst 0 (yaspl-bytes-data-offset))
-                    (const-i64-inst 0))))])])])]
+       [(right st1)
+        (right (emit-inst st1 (const-i64-inst 0)))])]
     [(prim-numeric-bin-op op lhs rhs)
      (case (compile-expr lhs lenv cenv st)
        [(left err) (left err)]
@@ -1040,6 +1078,114 @@
     [(halt-expr)
      (right (emit-inst st (unreachable-inst)))]))
 
+(define (compile-cond
+          [e : Expression]
+          [lenv : LocalEnv]
+          [cenv : CompileEnv]
+          [st : EmitState]) : (Either Bytes EmitState)
+  (case e
+    [(boolean-literal v)
+     (right (emit-inst st (const-i32-inst (if v 1 0))))]
+    [(prim-comparison-bin-op op lhs rhs)
+     (case (compile-expr lhs lenv cenv st)
+       [(left err) (left err)]
+       [(right st1)
+        (case (compile-expr rhs lenv cenv st1)
+          [(left err) (left err)]
+          [(right st2)
+           (right (emit-inst st2 (comparison-bin-op->wasm-inst op #f)))])])]
+    [(prim-logical-unary-op (not-op) inner)
+     (case (compile-cond inner lenv cenv st)
+       [(left err) (left err)]
+       [(right st1)
+        (right (emit-inst st1 (eqz-i32-inst)))])]
+    [(prim-logical-bin-op (and-op) lhs rhs)
+     (case (compile-cond lhs lenv cenv st)
+       [(left err) (left err)]
+       [(right st1)
+        (case (compile-cond rhs lenv cenv st1)
+          [(left err) (left err)]
+          [(right st2)
+           (right (emit-inst st2 (and-i32-inst)))])])]
+    [(prim-logical-bin-op (ior-op) lhs rhs)
+     (case (compile-cond lhs lenv cenv st)
+       [(left err) (left err)]
+       [(right st1)
+        (case (compile-cond rhs lenv cenv st1)
+          [(left err) (left err)]
+          [(right st2)
+           (right (emit-inst st2 (or-i32-inst)))])])]
+    [(no-op-cast-op _src _dest inner)
+     (compile-cond inner lenv cenv st)]
+    [_
+     (case (compile-expr e lenv cenv st)
+       [(left err) (left err)]
+       [(right st1)
+        (right (emit-inst st1 (wrap-i64-i32-inst)))])]))
+
+(define (compile-bytes-set-effect
+          [b : Expression]
+          [off : Expression]
+          [val : Expression]
+          [lenv : LocalEnv]
+          [cenv : CompileEnv]
+          [st : EmitState]) : (Either Bytes EmitState)
+  (case (eval-expr-to-local b lenv cenv st)
+    [(left err) (left err)]
+    [(right (tuple2 (lifted-int b-local) st1))
+     (case (eval-expr-to-local off lenv cenv st1)
+       [(left err) (left err)]
+       [(right (tuple2 (lifted-int off-local) st2))
+        (case (eval-expr-to-local val lenv cenv st2)
+          [(left err) (left err)]
+          [(right (tuple2 (lifted-int val-local) st3))
+           (right
+             (emit-insts st3
+               (varargs list
+                 (local-get-inst off-local)
+                 (local-get-inst b-local)
+                 (wrap-i64-i32-inst)
+                 (load-i64-inst 3 (yaspl-bytes-len-offset))
+                 (ge-u-i64-inst)
+                 (if-inst (empty-block-type) (varargs list (unreachable-inst)) (empty))
+                 (local-get-inst b-local)
+                 (wrap-i64-i32-inst)
+                 (local-get-inst off-local)
+                 (wrap-i64-i32-inst)
+                 (add-i32-inst)
+                 (local-get-inst val-local)
+                 (store8-i64-inst 0 (yaspl-bytes-data-offset)))))])])]))
+
+(define (compile-effect-expr
+          [e : Expression]
+          [lenv : LocalEnv]
+          [cenv : CompileEnv]
+          [st : EmitState]) : (Either Bytes EmitState)
+  (case e
+    [(bytes-set!-expr b off val)
+     (compile-bytes-set-effect b off val lenv cenv st)]
+    [(begin-expr exprs last-e)
+     (case (compile-begin-effects exprs lenv cenv st)
+       [(left err) (left err)]
+       [(right st1) (compile-effect-expr last-e lenv cenv st1)])]
+    [(let-expr name expr body)
+     (case (compile-expr expr lenv cenv st)
+       [(left err) (left err)]
+       [(right st1)
+        (match-define (tuple2 (lifted-int idx) st2) (alloc-local st1))
+        (match-define st3 (emit-inst st2 (local-set-inst idx)))
+        (compile-effect-expr body (lenv-set-var lenv name idx) cenv st3)])]
+    [(no-op-cast-op _src _dest inner)
+     (compile-effect-expr inner lenv cenv st)]
+    [(int-literal _) (right st)]
+    [(boolean-literal _) (right st)]
+    [(local-var-expr _) (right st)]
+    [(global-var-expr _) (right st)]
+    [_
+     (case (compile-expr e lenv cenv st)
+       [(left err) (left err)]
+       [(right st1) (right (emit-inst st1 (drop-inst)))])]))
+
 (define (compile-begin-effects
           [exprs : (List Expression)]
           [lenv : LocalEnv]
@@ -1048,10 +1194,10 @@
   (case exprs
     [(empty) (right st)]
     [(cons sub rest)
-     (case (compile-expr sub lenv cenv st)
+     (case (compile-effect-expr sub lenv cenv st)
        [(left err) (left err)]
        [(right st1)
-        (compile-begin-effects rest lenv cenv (emit-inst st1 (drop-inst)))])]))
+        (compile-begin-effects rest lenv cenv st1)])]))
 
 (define (compile-sub-expr
           [e : Expression]
@@ -1076,55 +1222,102 @@
        [(left err) (left err)]
        [(right st1) (compile-exprs rest lenv cenv st1)])]))
 
-(define (eval-exprs-to-locals
-          [exprs : (List Expression)]
-          [rev-locs : (List LiftedInt)]
+(define (unwrap-wasm-no-op-casts [e : Expression]) : Expression
+  (case e
+    [(no-op-cast-op _ _ inner) (unwrap-wasm-no-op-casts inner)]
+    [_ e]))
+
+(define (eval-expr-to-local
+          [e : Expression]
           [lenv : LocalEnv]
           [cenv : CompileEnv]
-          [st : EmitState]) : (Either Bytes (Tuple2 (List LiftedInt) EmitState))
-  (case exprs
-    [(empty) (right (tuple2 (reverse rev-locs) st))]
-    [(cons e rest)
+          [st : EmitState]) : (Either Bytes (Tuple2 LiftedInt EmitState))
+  (case (unwrap-wasm-no-op-casts e)
+    [(local-var-expr v)
+     (case (dict-ref (local-env-vars lenv) v)
+       [(just idx) (right (tuple2 idx st))]
+       [(nothing)
+        (left (bytes-append (varargs list #"Unbound local var: " (var->bytes v))))])]
+    [_
      (case (compile-expr e lenv cenv st)
        [(left err) (left err)]
        [(right st1)
         (match-define (tuple2 (lifted-int idx) st2) (alloc-local st1))
         (match-define st3 (emit-inst st2 (local-set-inst idx)))
-        (eval-exprs-to-locals rest (cons (lifted-int idx) rev-locs) lenv cenv st3)])]))
+        (right (tuple2 (lifted-int idx) st3))])]))
 
-(define (store-closure-locals
-          [arg-locals : (List LiftedInt)]
+(define (eval-exprs-to-sources
+          [exprs : (List Expression)]
+          [rev-srcs : (List FieldSource)]
+          [lenv : LocalEnv]
+          [cenv : CompileEnv]
+          [st : EmitState]) : (Either Bytes (Tuple2 (List FieldSource) EmitState))
+  (case exprs
+    [(empty) (right (tuple2 (reverse rev-srcs) st))]
+    [(cons e rest)
+     (case (unwrap-wasm-no-op-casts e)
+       [(int-literal v)
+        (eval-exprs-to-sources rest (cons (field-i64 v) rev-srcs) lenv cenv st)]
+       [(boolean-literal v)
+        (eval-exprs-to-sources rest (cons (field-i64 (if v 1 0)) rev-srcs) lenv cenv st)]
+       [(local-var-expr v)
+        (case (dict-ref (local-env-vars lenv) v)
+          [(just (lifted-int idx))
+           (eval-exprs-to-sources rest (cons (field-local idx) rev-srcs) lenv cenv st)]
+          [(nothing)
+           (left (bytes-append (varargs list #"Unbound local var: " (var->bytes v))))])]
+       [(global-var-expr name)
+        (case (lookup-top-level-int (compile-env-const-syms cenv) #"constant" name)
+          [(left err) (left err)]
+          [(right (lifted-int sym-idx))
+           (eval-exprs-to-sources rest (cons (field-global sym-idx) rev-srcs) lenv cenv st)])]
+       [_
+        (case (compile-expr e lenv cenv st)
+          [(left err) (left err)]
+          [(right st1)
+           (match-define (tuple2 (lifted-int idx) st2) (alloc-local st1))
+           (match-define st3 (emit-inst st2 (local-set-inst idx)))
+           (eval-exprs-to-sources rest (cons (field-local idx) rev-srcs) lenv cenv st3)])])]))
+
+(define (field-source->inst [src : FieldSource]) : Instruction
+  (case src
+    [(field-local idx) (local-get-inst idx)]
+    [(field-i64 val) (const-i64-inst val)]
+    [(field-global sym) (reloc-const-i64-memory-addr-inst sym 0)]))
+
+(define (store-closure-sources
+          [arg-sources : (List FieldSource)]
           [idx : Int]
           [clos-local : Int]
           [st : EmitState]) : EmitState
-  (case arg-locals
+  (case arg-sources
     [(empty) st]
-    [(cons (lifted-int arg-loc) rest)
+    [(cons src rest)
      (match-define st1
        (emit-insts st
          (varargs list
            (local-get-inst clos-local)
            (wrap-i64-i32-inst)
-           (local-get-inst arg-loc)
+           (field-source->inst src)
            (store-i64-inst 3 (+ 16 (* 8 idx))))))
-     (store-closure-locals rest (+ idx 1) clos-local st1)]))
+     (store-closure-sources rest (+ idx 1) clos-local st1)]))
 
-(define (store-variant-fields
-          [field-locals : (List LiftedInt)]
+(define (store-variant-sources
+          [field-sources : (List FieldSource)]
           [indices : (List LiftedInt)]
           [var-local : Int]
           [st : EmitState]) : (Either Bytes EmitState)
-  (case (tuple2 field-locals indices)
+  (case (tuple2 field-sources indices)
     [(tuple2 (empty) (empty)) (right st)]
-    [(tuple2 (cons (lifted-int floc) rest-locs) (cons (lifted-int runtime-idx) rest-idxs))
+    [(tuple2 (cons src rest-srcs) (cons (lifted-int runtime-idx) rest-idxs))
      (match-define st1
        (emit-insts st
          (varargs list
            (local-get-inst var-local)
            (wrap-i64-i32-inst)
-           (local-get-inst floc)
+           (field-source->inst src)
            (store-i64-inst 3 (+ 8 (* 8 runtime-idx))))))
-     (store-variant-fields rest-locs rest-idxs var-local st1)]
+     (store-variant-sources rest-srcs rest-idxs var-local st1)]
     [_ (left #"Mismatched variant field count")]))
 
 (define (compile-variant-case
@@ -1140,7 +1333,7 @@
     [(tuple2 (nothing) (empty))
      (right (emit-inst st (unreachable-inst)))]
     [(tuple2 (nothing) (cons (variant-case-clause (variant-destruction-info _ _ indices) fields body) (empty)))
-     (case (bind-variant-fields val-local indices fields lenv st)
+     (case (bind-variant-fields val-local indices fields (expr-local-var-refs body) lenv st)
        [(left err) (left err)]
        [(right (tuple2 body-lenv st1))
         (compile-expr body body-lenv cenv st1)])]
@@ -1156,7 +1349,7 @@
            (eq-i32-inst))))
      (match-define inner-lenv (lenv-inc-depth lenv 1))
      (match-define (emit-state nl saved-insts) st1)
-     (case (bind-variant-fields val-local indices fields inner-lenv (empty-emit-state nl))
+     (case (bind-variant-fields val-local indices fields (expr-local-var-refs body) inner-lenv (empty-emit-state nl))
        [(left err) (left err)]
        [(right (tuple2 body-lenv body-st))
         (case (compile-expr body body-lenv cenv body-st)
@@ -1199,7 +1392,7 @@
     [(tuple2 (nothing) (empty))
      (right (emit-inst st (unreachable-inst)))]
     [(tuple2 (nothing) (cons (variant-case-clause (variant-destruction-info _ _ indices) fields body) (empty)))
-     (case (bind-variant-fields val-local indices fields lenv st)
+     (case (bind-variant-fields val-local indices fields (expr-local-var-refs body) lenv st)
        [(left err) (left err)]
        [(right (tuple2 body-lenv st1))
         (compile-expr body body-lenv cenv st1)])]
@@ -1213,7 +1406,7 @@
            (eq-i64-inst))))
      (match-define inner-lenv (lenv-inc-depth lenv 1))
      (match-define (emit-state nl saved-insts) st1)
-     (case (bind-variant-fields val-local indices fields inner-lenv (empty-emit-state nl))
+     (case (bind-variant-fields val-local indices fields (expr-local-var-refs body) inner-lenv (empty-emit-state nl))
        [(left err) (left err)]
        [(right (tuple2 body-lenv body-st))
         (case (compile-expr body body-lenv cenv body-st)
@@ -1286,7 +1479,7 @@
      (match-define arm-depth (- (+ num-clauses 1) clause-idx))
      (match-define br-depth (- num-clauses clause-idx))
      (match-define arm-lenv (lenv-inc-depth lenv arm-depth))
-     (case (bind-variant-fields val-local indices fields arm-lenv (empty-emit-state next-local))
+      (case (bind-variant-fields val-local indices fields (expr-local-var-refs body) arm-lenv (empty-emit-state next-local))
        [(left err) (left err)]
        [(right (tuple2 body-lenv body-st))
         (case (compile-expr body body-lenv cenv body-st)
@@ -1356,10 +1549,72 @@
             (snoc-jl saved-insts
               (block-inst (value-block-type (i64)) outer-body))))])]))
 
+(define (expr-local-var-refs [e : Expression]) : (Set Var)
+  (collect-expr-local-vars e (make-set var-cmp)))
+
+(define (collect-exprs-local-vars [es : (List Expression)] [acc : (Set Var)]) : (Set Var)
+  (case es
+    [(empty) acc]
+    [(cons e rest)
+     (collect-exprs-local-vars rest (collect-expr-local-vars e acc))]))
+
+(define (collect-expr-local-vars [e : Expression] [acc : (Set Var)]) : (Set Var)
+  (case e
+    [(int-literal _) acc]
+    [(boolean-literal _) acc]
+    [(local-var-expr v) (set-add acc v)]
+    [(global-var-expr _) acc]
+    [(if-expr c t f)
+     (collect-expr-local-vars f (collect-expr-local-vars t (collect-expr-local-vars c acc)))]
+    [(begin-expr es last)
+     (collect-expr-local-vars last (collect-exprs-local-vars es acc))]
+    [(let-expr _ expr body)
+     (collect-expr-local-vars body (collect-expr-local-vars expr acc))]
+    [(join-point-expr _ expr body)
+     (collect-expr-local-vars body (collect-expr-local-vars expr acc))]
+    [(join-expr _) acc]
+    [(create-closure-expr _ args) (collect-exprs-local-vars args acc)]
+    [(call-function-expr _ _ args) (collect-exprs-local-vars args acc)]
+    [(call-closure-expr _ op args)
+     (collect-exprs-local-vars args (collect-expr-local-vars op acc))]
+    [(make-variant-expr _ fields) (collect-exprs-local-vars fields acc)]
+    [(variant-field-ref-expr expr _ _) (collect-expr-local-vars expr acc)]
+    [(variant-case-expr expr clauses default)
+     (match-define acc1 (collect-expr-local-vars expr acc))
+     (match-define acc2
+       (foldl
+         (lambda ([c : VariantCaseClause] [a : (Set Var)])
+           (case c
+             [(variant-case-clause _ _ body) (collect-expr-local-vars body a)]))
+         clauses
+         acc1))
+     (case default
+       [(nothing) acc2]
+       [(just (default-case-clause de)) (collect-expr-local-vars de acc2)])]
+    [(int-case-expr expr (int-case-clause _ body) (default-case-clause de))
+     (collect-expr-local-vars de (collect-expr-local-vars body (collect-expr-local-vars expr acc)))]
+    [(bytes-case-expr expr (bytes-case-clause _ body) (default-case-clause de))
+     (collect-expr-local-vars de (collect-expr-local-vars body (collect-expr-local-vars expr acc)))]
+    [(bytes-length-expr b) (collect-expr-local-vars b acc)]
+    [(bytes-ref-expr b off)
+     (collect-expr-local-vars off (collect-expr-local-vars b acc))]
+    [(bytes-set!-expr b off val)
+     (collect-expr-local-vars val (collect-expr-local-vars off (collect-expr-local-vars b acc)))]
+    [(prim-numeric-bin-op _ l r)
+     (collect-expr-local-vars r (collect-expr-local-vars l acc))]
+    [(prim-comparison-bin-op _ l r)
+     (collect-expr-local-vars r (collect-expr-local-vars l acc))]
+    [(prim-logical-bin-op _ l r)
+     (collect-expr-local-vars r (collect-expr-local-vars l acc))]
+    [(prim-logical-unary-op _ inner) (collect-expr-local-vars inner acc)]
+    [(no-op-cast-op _ _ inner) (collect-expr-local-vars inner acc)]
+    [(halt-expr) acc]))
+
 (define (bind-variant-fields
           [val-local : Int]
           [indices : (List LiftedInt)]
           [fields : (List Var)]
+          [used-vars : (Set Var)]
           [lenv : LocalEnv]
           [st : EmitState]) : (Either Bytes (Tuple2 LocalEnv EmitState))
   (case fields
@@ -1368,13 +1623,18 @@
      (case indices
        [(empty) (left #"Variant field index out of bounds")]
        [(cons (lifted-int runtime-idx) rest-indices)
-        (match-define (tuple2 (lifted-int floc) st1) (alloc-local st))
-        (match-define st2
-          (emit-insts st1
-            (varargs list
-              (local-get-inst val-local)
-              (wrap-i64-i32-inst)
-              (load-i64-inst 3 (+ 8 (* 8 runtime-idx)))
-              (local-set-inst floc))))
-        (bind-variant-fields
-          val-local rest-indices rest-fields (lenv-set-var lenv fvar floc) st2)])]))
+        (if (not (set-member? used-vars fvar))
+            (bind-variant-fields val-local rest-indices rest-fields used-vars lenv st)
+            (let ([alloc-res (alloc-local st)])
+              (case alloc-res
+                [(tuple2 (lifted-int floc) st1)
+                 (match-define st2
+                   (emit-insts st1
+                     (varargs list
+                       (local-get-inst val-local)
+                       (wrap-i64-i32-inst)
+                       (load-i64-inst 3 (+ 8 (* 8 runtime-idx)))
+                       (local-set-inst floc))))
+                 (bind-variant-fields
+                   val-local rest-indices rest-fields used-vars
+                   (lenv-set-var lenv fvar floc) st2)])))])]))
