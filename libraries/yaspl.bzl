@@ -429,7 +429,7 @@ wasm_transition = transition(
 
 def _yaspl_wasm_artifact_impl(ctx):
   binary_target = ctx.attr.binary[0]
-  wasm_files = binary_target[OutputGroupInfo].wasm.to_list()
+  wasm_files = getattr(binary_target[OutputGroupInfo], "wasm", depset()).to_list()
   if len(wasm_files) != 1:
     fail("Expected exactly 1 wasm output file, got %d" % len(wasm_files))
   src_wasm = wasm_files[0]

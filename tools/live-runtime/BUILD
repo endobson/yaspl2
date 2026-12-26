@@ -37,6 +37,7 @@ yaspl_library(
         "//libraries/data:lifted-primitives",
         "//libraries/data:list",
         "//libraries/data:maybe",
+        "//libraries/data:set",
         "//libraries/data:tuples",
     ],
 )

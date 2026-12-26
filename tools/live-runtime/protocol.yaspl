@@ -7,6 +7,7 @@
   (list)
   (maybe)
   (prim)
+  (set)
   (tuples)
 }
 (export
@@ -132,15 +133,23 @@
 (define (encode-dep-indices-jl*
           [deps : (List LiftedInt)]
           [current-mod-idx : Int]
+          [seen : (Set LiftedInt)]
           [acc : (JoinList Bytes)]) : (Either Bytes (JoinList Bytes))
   (case deps
     [(empty) (right acc)]
     [(cons (lifted-int dep-idx) rest)
      (if (and (>= dep-idx 0) (< dep-idx current-mod-idx))
-         (case (encode-u32-le dep-idx)
-           [(nothing) (left #"Dependency index exceeds u32_le range")]
-           [(just dep-bytes)
-            (encode-dep-indices-jl* rest current-mod-idx (snoc-jl acc dep-bytes))])
+         (let ([key (lifted-int dep-idx)])
+           (if (set-member? seen key)
+               (left #"Malformed stdlib bundle: duplicate dependency index")
+               (case (encode-u32-le dep-idx)
+                 [(nothing) (left #"Dependency index exceeds u32_le range")]
+                 [(just dep-bytes)
+                  (encode-dep-indices-jl*
+                    rest
+                    current-mod-idx
+                    (set-add seen key)
+                    (snoc-jl acc dep-bytes))])))
          (left #"Malformed stdlib bundle: dependency index violates topological order"))]))
 
 (define (encode-stdlib-modules-jl*
@@ -162,7 +171,11 @@
               (case (encode-u32-le (length deps))
                 [(nothing) (left #"Dependency count exceeds u32_le range")]
                 [(just num-deps-bytes)
-                 (case (encode-dep-indices-jl* deps mod-idx (empty-jl))
+                 (case (encode-dep-indices-jl*
+                         deps
+                         mod-idx
+                         (ann (Set LiftedInt) (make-set lifted-int-cmp))
+                         (empty-jl))
                    [(left err) (left err)]
                    [(right deps-jl)
                     (encode-stdlib-modules-jl*
@@ -198,6 +211,7 @@
           [offset : Int]
           [remaining : Int]
           [current-mod-idx : Int]
+          [seen : (Set LiftedInt)]
           [acc : (List LiftedInt)])
   : (Either Bytes (Tuple2 (List LiftedInt) LiftedInt))
   (if (= remaining 0)
@@ -206,12 +220,16 @@
         [(left err) (left err)]
         [(right (lifted-int dep-idx))
          (if (and (>= dep-idx 0) (< dep-idx current-mod-idx))
-             (decode-dep-indices
-               input
-               (+ offset 4)
-               (- remaining 1)
-               current-mod-idx
-               (cons (lifted-int dep-idx) acc))
+             (let ([key (lifted-int dep-idx)])
+               (if (set-member? seen key)
+                   (left #"Malformed stdlib bundle: duplicate dependency index")
+                   (decode-dep-indices
+                     input
+                     (+ offset 4)
+                     (- remaining 1)
+                     current-mod-idx
+                     (set-add seen key)
+                     (cons key acc))))
              (left #"Malformed stdlib bundle: dependency index out of range"))])))
 
 (define (decode-stdlib-modules-spans
@@ -237,7 +255,13 @@
                (case (decode-u32-le input o3)
                  [(left err) (left err)]
                  [(right (lifted-int num-deps))
-                  (case (decode-dep-indices input (+ o3 4) num-deps mod-idx (empty))
+                  (case (decode-dep-indices
+                          input
+                          (+ o3 4)
+                          num-deps
+                          mod-idx
+                          (ann (Set LiftedInt) (make-set lifted-int-cmp))
+                          (empty))
                     [(left err) (left err)]
                     [(right (tuple2 deps (lifted-int o4)))
                      (decode-stdlib-modules-spans
