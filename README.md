@@ -8,7 +8,7 @@ YASPL2 is a self-hosted programming language, compiler, linker, and toolchain ta
 - [`docs/`](docs/) — Architecture and design documentation (see [`docs/execution-model.md`](docs/execution-model.md) for the runtime value representation, calling conventions, memory management, and backend semantics, and [`docs/yaspl-style-guide.md`](docs/yaspl-style-guide.md) for YASPL module structure, API conventions, and syntax/type gotchas).
 - `libraries/` — Self-hosted compiler, linker, assembler, type checker, data structures (`libraries/data/`), `core-language/`, `prim-language/`, `yaspl/` backend/runtime, networking/protocols, and OS code (`libraries/os/`).
 - `prebuilt/` — Aliases (`prebuilt/BUILD`) resolving compiler and tool binaries to `prebuilt/saved/` by default, or to `//bootstrap:*` when `--define yaspl_bootstrap=true` is set.
-- `tools/` — Bazel aspect tooling (linter, missing/unused dependency analysis, import cleanup, IR validation, module index) and applications (`doc-server`, `gcs-server`, `web-calculator`, `objdump`, `shell`).
+- `tools/` — Bazel aspect tooling (linter, missing/unused dependency analysis, import cleanup, IR validation, module index) and applications (`doc-server`, `gcs-server`, [`live-runtime`](tools/live-runtime/README.md), `web-calculator`, `objdump`, `shell`).
 - `meta/` — Repository-wide verification tests (`//meta:lint-test`, `//meta:validate-ir-test`).
 - `examples/` — Example YASPL programs (`hello-world`, `wc`, `http-echo-server`, `snake`, etc.).
 - `scripts/` — Development and maintenance scripts.

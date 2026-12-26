@@ -1,6 +1,6 @@
-# Live-Runtime Protocol & Precompiled Stdlib Bundle
+# YASPL2 Live-Runtime Browser Playground & Static Server
 
-`tools/live-runtime/` provides the binary framing protocol, precompiled standard-library packer, and Bazel bundling rule for YASPL2's browser-hosted WebAssembly compiler (`compiler.wasm`).
+`tools/live-runtime/` implements YASPL2's in-browser WebAssembly playground and deployment stack: the `YSB1` framing protocol and precompiled standard-library packer, the WASI `compiler.wasm` compiler, the browser WASI Preview 1 sandbox and Web Worker runtime, the static playground UI, and the directory-backed HTTP server and OCI image.
 
 In the browser live-runtime architecture, the host (JavaScript/WASI runner) loads a single precompiled standard-library archive (`stdlib.bin`, built for `wasm32_wasi`) alongside `compiler.wasm`. On each user edit, the host sends a framed `CompileRequest` containing the `YSB1` stdlib bundle and the user's YASPL source over `stdin`, and reads a framed `CompileResponse` (diagnostics, module metadata, IR, and linked `.wasm`) from `stdout`. Shipping precompiled `.sig` + `.o` artifacts in a single indexed bundle avoids recompiling ~40 stdlib modules in the browser and lets `compiler.wasm` slice only the transitive dependencies actually imported by the user's program.
 
