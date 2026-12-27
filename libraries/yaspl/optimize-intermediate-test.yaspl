@@ -9,6 +9,9 @@
   (module-name)
   (module-signature)
   (prim)
+  (prim-implementation)
+  (prim-names)
+  (prim-types)
   (top-level-name)
   (types)
   (variant-info)
@@ -22,7 +25,8 @@
 
 ;; Unit tests for `(yaspl optimize-intermediate)` covering closure
 ;; devirtualization, let-bound symbol propagation, all four inlineable
-;; function forms, and preservation of unknown closure calls.
+;; function forms, preservation of unknown closure calls, narrow-cast
+;; constant folding, `no-op-cast-op` recursion, and `void`/LE-byte inlining.
 (types)
 
 (define (tln [m : Bytes] [n : Bytes]) : TopLevelName
@@ -30,6 +34,9 @@
 
 (define (v [name : Bytes] [n : Int]) : Var
   (var name (var-number n)))
+
+(define (empty-sigs) : (Dict TopLevelName TopLevelSignature)
+  (make-dict top-level-name-cmp))
 
 (define (make-mod
           [fn : FunctionDefinition]
@@ -50,6 +57,27 @@
     [(cons (function-definition _ _ _ _ _ body) (empty)) (just body)]
     [_ (nothing)]))
 
+(define (expect-folds-to-cast [prim-op : Bytes] [val : Int] [tail? : Boolean]) : (Maybe FailedAssertion)
+  (match-define body
+    (call-function-expr tail? (prim-name prim-op) (varargs list (int-literal val))))
+  (case (single-fn-body (optimize-intermediate-module (make-mod (make-fn (empty) body) (empty-sigs))))
+    [(just (no-op-cast-op _ _ (int-literal got)))
+     (expect-equal/int got val)]
+    [_ (just (failure #"Expected narrow cast to fold to no-op-cast-op of int-literal"))]))
+
+(define (expect-does-not-fold [prim-op : Bytes] [val : Int] [tail? : Boolean]) : (Maybe FailedAssertion)
+  (match-define target-name (prim-name prim-op))
+  (match-define body
+    (call-function-expr tail? target-name (varargs list (int-literal val))))
+  (case (single-fn-body (optimize-intermediate-module (make-mod (make-fn (empty) body) (empty-sigs))))
+    [(just (call-function-expr got-tail? got-name (cons (int-literal got-val) (empty))))
+     ((and-check
+        (varargs list
+          (lambda () (expect-equal/boolean got-tail? tail?))
+          (lambda () (expect-equal/boolean (top-level-name=? got-name target-name) #t))
+          (lambda () (expect-equal/int got-val val)))))]
+    [_ (just (failure #"Expected out-of-range narrow cast to remain call-function-expr"))]))
+
 (define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
   (yunit/main stderr
     (varargs list
@@ -58,9 +86,7 @@
           (match-define g (tln #"m" #"g"))
           (match-define g-impl (tln #"m" #"g_impl"))
           (match-define sigs
-            (dict-set
-              (ann (Dict TopLevelName TopLevelSignature) (make-dict top-level-name-cmp))
-              g (top-level-signature (just g-impl) (nothing))))
+            (dict-set (empty-sigs) g (top-level-signature (just g-impl) (nothing))))
           (match-define body
             (call-closure-expr #t (global-var-expr g) (varargs list (int-literal 7))))
           (case (single-fn-body (optimize-intermediate-module (make-mod (make-fn (empty) body) sigs)))
@@ -77,9 +103,7 @@
           (match-define x (v #"x" 0))
           (match-define y (v #"y" 1))
           (match-define sigs
-            (dict-set
-              (ann (Dict TopLevelName TopLevelSignature) (make-dict top-level-name-cmp))
-              g (top-level-signature (just g-impl) (nothing))))
+            (dict-set (empty-sigs) g (top-level-signature (just g-impl) (nothing))))
           (match-define body
             (let-expr x (global-var-expr g)
               (let-expr y (local-var-expr x)
@@ -101,9 +125,7 @@
                   [(cons a (empty)) (prim-numeric-bin-op (add-op) a (int-literal 1))]
                   [_ (halt-expr)]))))
           (match-define sigs
-            (dict-set
-              (ann (Dict TopLevelName TopLevelSignature) (make-dict top-level-name-cmp))
-              h (top-level-signature (nothing) (just inliner))))
+            (dict-set (empty-sigs) h (top-level-signature (nothing) (just inliner))))
           (match-define body (call-function-expr #f h (varargs list (int-literal 5))))
           (case (single-fn-body (optimize-intermediate-module (make-mod (make-fn (empty) body) sigs)))
             [(just (prim-numeric-bin-op (add-op) (int-literal 5) (int-literal 1))) (nothing)]
@@ -115,8 +137,7 @@
             (variant-destruction-info (u8 0) (varargs list (lifted-u8 (u8 0)))
                                       (varargs list (lifted-int 0) (lifted-int 1))))
           (match-define sigs
-            (dict-set
-              (ann (Dict TopLevelName TopLevelSignature) (make-dict top-level-name-cmp))
+            (dict-set (empty-sigs)
               acc (top-level-signature (nothing) (just (variant-accessor-inlineable-function 1 dinfo)))))
           (match-define x (v #"x" 0))
           (match-define body (call-function-expr #f acc (varargs list (local-var-expr x))))
@@ -135,8 +156,7 @@
           (match-define z (tln #"m" #"z"))
           (match-define c (tln #"m" #"z_const"))
           (match-define sigs
-            (dict-set
-              (ann (Dict TopLevelName TopLevelSignature) (make-dict top-level-name-cmp))
+            (dict-set (empty-sigs)
               z (top-level-signature (nothing) (just (zero-arg-constant-inlineable-function c)))))
           (match-define body (call-function-expr #f z (empty)))
           (case (single-fn-body (optimize-intermediate-module (make-mod (make-fn (empty) body) sigs)))
@@ -151,8 +171,7 @@
             (variant-construction-info (u8 2) desc
                                        (varargs list (lifted-int 0))))
           (match-define sigs
-            (dict-set
-              (ann (Dict TopLevelName TopLevelSignature) (make-dict top-level-name-cmp))
+            (dict-set (empty-sigs)
               ctor (top-level-signature (nothing) (just (variant-constructor-inlineable-function cinfo)))))
           (match-define body (call-function-expr #f ctor (varargs list (int-literal 9))))
           (case (single-fn-body (optimize-intermediate-module (make-mod (make-fn (empty) body) sigs)))
@@ -170,9 +189,7 @@
           (match-define g-impl (tln #"m" #"g_impl"))
           (match-define c (tln #"m" #"g_const"))
           (match-define sigs0
-            (dict-set
-              (ann (Dict TopLevelName TopLevelSignature) (make-dict top-level-name-cmp))
-              g (top-level-signature (just g-impl) (nothing))))
+            (dict-set (empty-sigs) g (top-level-signature (just g-impl) (nothing))))
           (match-define sigs
             (dict-set sigs0 g-impl
               (top-level-signature (nothing) (just (zero-arg-constant-inlineable-function c)))))
@@ -186,8 +203,7 @@
           (match-define z (tln #"other" #"z"))
           (match-define c (tln #"other" #"z_const"))
           (match-define imp-sigs
-            (dict-set
-              (ann (Dict TopLevelName TopLevelSignature) (make-dict top-level-name-cmp))
+            (dict-set (empty-sigs)
               z (top-level-signature (nothing) (just (zero-arg-constant-inlineable-function c)))))
           (match-define mod
             (module
@@ -196,7 +212,7 @@
               (exports (empty) (empty) (empty) (empty))
               (varargs list (make-fn (empty) (call-function-expr #f z (empty))))
               (empty)
-              (ann (Dict TopLevelName TopLevelSignature) (make-dict top-level-name-cmp))))
+              (empty-sigs)))
           (case (single-fn-body (optimize-intermediate-module mod))
             [(just (global-var-expr target))
              (expect-equal/boolean (top-level-name=? target c) #t)]
@@ -204,9 +220,115 @@
       (test-case #"preserves call-closure-expr for unknown closure parameter"
         (lambda ()
           (match-define f (v #"f" 0))
-          (match-define sigs (ann (Dict TopLevelName TopLevelSignature) (make-dict top-level-name-cmp)))
           (match-define body (call-closure-expr #t (local-var-expr f) (empty)))
-          (case (single-fn-body (optimize-intermediate-module (make-mod (make-fn (varargs list f) body) sigs)))
+          (case (single-fn-body (optimize-intermediate-module (make-mod (make-fn (varargs list f) body) (empty-sigs))))
             [(just (call-closure-expr tail? (local-var-expr _) (empty)))
              (expect-equal/boolean tail? #t)]
-            [_ (just (failure #"Expected call-closure-expr to be preserved"))]))))))
+            [_ (just (failure #"Expected call-closure-expr to be preserved"))])))
+      (test-case #"folds in-range boundary narrow casts"
+        (lambda ()
+          ((and-check
+             (varargs list
+               (lambda () (expect-folds-to-cast #"u8" 0 #f))
+               (lambda () (expect-folds-to-cast #"u8" #xFF #t))
+               (lambda () (expect-folds-to-cast #"s8" (- 0 #x80) #f))
+               (lambda () (expect-folds-to-cast #"s8" #x7F #t))
+               (lambda () (expect-folds-to-cast #"u16" 0 #f))
+               (lambda () (expect-folds-to-cast #"u16" #xFFFF #t))
+               (lambda () (expect-folds-to-cast #"s16" (- 0 #x8000) #f))
+               (lambda () (expect-folds-to-cast #"s16" #x7FFF #t))
+               (lambda () (expect-folds-to-cast #"u32" 0 #f))
+               (lambda () (expect-folds-to-cast #"u32" #xFFFFFFFF #t))
+               (lambda () (expect-folds-to-cast #"s32" (- 0 #x80000000) #f))
+               (lambda () (expect-folds-to-cast #"s32" #x7FFFFFFF #t))
+               (lambda () (expect-folds-to-cast #"u64" 0 #f))
+               (lambda () (expect-folds-to-cast #"u64" #x7FFFFFFFFFFFFFFF #t)))))))
+      (test-case #"folds in-range u64_s64 including wrapped u64 cast"
+        (lambda ()
+          (match-define nested
+            (call-function-expr #t (prim-name #"u64_s64")
+              (varargs list (call-function-expr #f (prim-name #"u64") (varargs list (int-literal 42))))))
+          (match-define max-call
+            (call-function-expr #f (prim-name #"u64_s64")
+              (varargs list (no-op-cast-op (int-type) (u64-type) (int-literal #x7FFFFFFFFFFFFFFF)))))
+          ((and-check
+             (varargs list
+               (lambda ()
+                 (case (single-fn-body (optimize-intermediate-module (make-mod (make-fn (empty) nested) (empty-sigs))))
+                   [(just (int-literal 42)) (nothing)]
+                   [_ (just (failure #"Expected (u64_s64 (u64 42)) to fold to (int-literal 42)"))]))
+               (lambda ()
+                 (case (single-fn-body (optimize-intermediate-module (make-mod (make-fn (empty) max-call) (empty-sigs))))
+                   [(just (int-literal got)) (expect-equal/int got #x7FFFFFFFFFFFFFFF)]
+                   [_ (just (failure #"Expected max-s64 u64_s64 to fold to int-literal"))])))))))
+      (test-case #"preserves out-of-range and non-constant narrow casts"
+        (lambda ()
+          (match-define x (v #"x" 0))
+          (match-define min-s64 (- (- 0 #x7FFFFFFFFFFFFFFF) 1))
+          (match-define non-const-body
+            (call-function-expr #t (prim-name #"u8") (varargs list (local-var-expr x))))
+          ((and-check
+             (varargs list
+               (lambda () (expect-does-not-fold #"u8" (- 0 1) #f))
+               (lambda () (expect-does-not-fold #"u8" #x100 #t))
+               (lambda () (expect-does-not-fold #"s8" (- 0 #x81) #f))
+               (lambda () (expect-does-not-fold #"s8" #x80 #t))
+               (lambda () (expect-does-not-fold #"u16" (- 0 1) #f))
+               (lambda () (expect-does-not-fold #"u16" #x10000 #t))
+               (lambda () (expect-does-not-fold #"s16" (- 0 #x8001) #f))
+               (lambda () (expect-does-not-fold #"s16" #x8000 #t))
+               (lambda () (expect-does-not-fold #"u32" (- 0 1) #f))
+               (lambda () (expect-does-not-fold #"u32" #x100000000 #t))
+               (lambda () (expect-does-not-fold #"s32" (- 0 #x80000001) #f))
+               (lambda () (expect-does-not-fold #"s32" #x80000000 #t))
+               (lambda () (expect-does-not-fold #"u64" (- 0 1) #f))
+               (lambda () (expect-does-not-fold #"u64" min-s64 #t))
+               (lambda () (expect-does-not-fold #"u64_s64" (- 0 1) #f))
+               (lambda () (expect-does-not-fold #"u64_s64" min-s64 #t))
+               (lambda ()
+                 (case (single-fn-body (optimize-intermediate-module (make-mod (make-fn (varargs list x) non-const-body) (empty-sigs))))
+                   [(just (call-function-expr tail? target (cons (local-var-expr got-x) (empty))))
+                    ((and-check
+                       (varargs list
+                         (lambda () (expect-equal/boolean tail? #t))
+                         (lambda () (expect-equal/boolean (top-level-name=? target (prim-name #"u8")) #t))
+                         (lambda () (expect-equal/boolean (var=? got-x x) #t)))))]
+                   [_ (just (failure #"Expected non-constant narrow cast to remain call-function-expr"))])))))))
+      (test-case #"recurses into no-op-cast-op inner expression"
+        (lambda ()
+          (match-define body
+            (no-op-cast-op (u8-type) (int-type)
+              (call-function-expr #f (prim-name #"u8") (varargs list (int-literal 7)))))
+          (case (single-fn-body (optimize-intermediate-module (make-mod (make-fn (empty) body) (empty-sigs))))
+            [(just (no-op-cast-op _ _ (no-op-cast-op _ _ (int-literal 7)))) (nothing)]
+            [_ (just (failure #"Expected optimizer to recurse into no-op-cast-op"))])))
+      (test-case #"inlines prim void and LE byte extractions via prim-signature"
+        (lambda ()
+          (match-define psigs (module-signature-static-info (prim-signature)))
+          (match-define x (v #"x" 0))
+          (match-define void-body (call-function-expr #f (prim-name #"void") (empty)))
+          (match-define byte0-body
+            (call-function-expr #f (prim-name #"double_le_byte0") (varargs list (local-var-expr x))))
+          (match-define byte3-body
+            (call-function-expr #f (prim-name #"quad_le_byte3") (varargs list (local-var-expr x))))
+          ((and-check
+             (varargs list
+               (lambda ()
+                 (case (single-fn-body (optimize-intermediate-module (make-mod (make-fn (empty) void-body) psigs)))
+                   [(just (int-literal 0)) (nothing)]
+                   [_ (just (failure #"Expected prim void to inline to (int-literal 0)"))]))
+               (lambda ()
+                 (case (single-fn-body (optimize-intermediate-module (make-mod (make-fn (varargs list x) byte0-body) psigs)))
+                   [(just (no-op-cast-op _ _ (prim-numeric-bin-op (bitwise-and-op) (no-op-cast-op _ _ (local-var-expr _)) (int-literal #xFF))))
+                    (nothing)]
+                   [_ (just (failure #"Expected double_le_byte0 to inline to mask without shift"))]))
+               (lambda ()
+                 (case (single-fn-body (optimize-intermediate-module (make-mod (make-fn (varargs list x) byte3-body) psigs)))
+                   [(just (no-op-cast-op _ _
+                            (prim-numeric-bin-op (bitwise-and-op)
+                              (prim-numeric-bin-op (logical-shift-right-op)
+                                (no-op-cast-op _ _ (local-var-expr _))
+                                (int-literal 24))
+                              (int-literal #xFF))))
+                    (nothing)]
+                   [_ (just (failure #"Expected quad_le_byte3 to inline to logical-shift-right 24 + mask"))]))))))))))
