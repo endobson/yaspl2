@@ -15,6 +15,7 @@
       limits-min-max
       memory-import
       parse-wasm-sections
+      print-wasm-instructions
       type=?}
     {#:patterns
       function-import
@@ -32,6 +33,7 @@
   (prim-names)
   (prim-types)
   (top-level-name)
+  (tuples)
   (variant-info)
   (yaspl intermediate-to-wasm)
   (yaspl math-operations)
@@ -1642,6 +1644,170 @@
            (just (failure #"Wasm output too short"))
            (expect-equal/bytes (subbytes bs 0 8) #"\x00asm\x01\x00\x00\x00"))])))
 
+(define (trace-first-fn-body [mod : Module]) : (Either Bytes (Tuple2 LiftedInt Bytes))
+  (case (compile-module->wasm-trace mod)
+    [(left err) (left err)]
+    [(right (wasm-module-trace sym-names func-names fns))
+     (case fns
+       [(cons (wasm-function-trace _name _num-params locals insts _encoded-bytes) _)
+        (match-define text
+          (print-wasm-instructions
+            insts
+            (lambda ([idx : Int]) : (Maybe Bytes) (dict-ref sym-names (lifted-int idx)))
+            (lambda ([idx : Int]) : (Maybe Bytes) (dict-ref func-names (lifted-int idx)))))
+        (right (tuple2 (lifted-int (length locals)) text))]
+       [(empty) (left #"Expected at least one function in trace")])]))
+
+(define (check-compile-cond-direct-i32) : (Maybe FailedAssertion)
+  (match-define x (v #"x" 0))
+  (match-define body
+    (if-expr
+      (prim-logical-bin-op (ior-op)
+        (prim-logical-bin-op (and-op)
+          (prim-comparison-bin-op (equal-op) (local-var-expr x) (int-literal 1))
+          (prim-logical-unary-op (not-op)
+            (prim-comparison-bin-op (less-than-op) (local-var-expr x) (int-literal 0))))
+        (no-op-cast-op (boolean-type) (boolean-type) (boolean-literal #f)))
+      (int-literal 10)
+      (int-literal 20)))
+  (match-define mod
+    (make-test-module
+      (varargs list
+        (function-definition (tname #"cond_fn") (void-type) (varargs list x) (empty) (var-number 1) body))
+      (empty)))
+  (case (trace-first-fn-body mod)
+    [(left err) (just (failure err))]
+    [(right (tuple2 _num-locals text))
+     ((and-check
+        (varargs list
+          (lambda () (expect-equal/boolean (bytes-contains? text #"i64.eq") #t))
+          (lambda () (expect-equal/boolean (bytes-contains? text #"i64.lt_s") #t))
+          (lambda () (expect-equal/boolean (bytes-contains? text #"i32.eqz") #t))
+          (lambda () (expect-equal/boolean (bytes-contains? text #"i32.and") #t))
+          (lambda () (expect-equal/boolean (bytes-contains? text #"i32.or") #t))
+          (lambda () (expect-equal/boolean (bytes-contains? text #"i32.const 0") #t))
+          (lambda () (expect-equal/boolean (bytes-contains? text #"i64.extend_i32_u") #f))
+          (lambda () (expect-equal/boolean (bytes-contains? text #"i32.wrap_i64") #f)))))]))
+
+(define (check-unused-variant-fields-skipped) : (Maybe FailedAssertion)
+  (match-define x (v #"x" 0))
+  (match-define f0 (v #"f0" 1))
+  (match-define f1 (v #"f1" 2))
+  (match-define f2 (v #"f2" 3))
+  (match-define tmp (v #"tmp" 4))
+  (match-define indices (varargs list (lifted-int 0) (lifted-int 1) (lifted-int 2)))
+  (match-define tags (varargs list (lifted-u8 (u8 0))))
+  (match-define mod-skip
+    (make-test-module
+      (varargs list
+        (function-definition (tname #"skip_fields") (void-type) (varargs list x) (empty) (var-number 4)
+          (variant-case-expr (local-var-expr x)
+            (varargs list
+              (variant-case-clause
+                (variant-destruction-info (u8 0) tags indices)
+                (varargs list f0 f1 f2)
+                (local-var-expr f1)))
+            (nothing))))
+      (empty)))
+  (match-define mod-nested
+    (make-test-module
+      (varargs list
+        (function-definition (tname #"nested_ref") (void-type) (varargs list x) (empty) (var-number 5)
+          (variant-case-expr (local-var-expr x)
+            (varargs list
+              (variant-case-clause
+                (variant-destruction-info (u8 0) tags indices)
+                (varargs list f0 f1 f2)
+                (let-expr tmp (int-literal 1)
+                  (if-expr (prim-comparison-bin-op (equal-op) (local-var-expr tmp) (int-literal 1))
+                    (local-var-expr f2)
+                    (int-literal 0)))))
+            (nothing))))
+      (empty)))
+  (case (trace-first-fn-body mod-skip)
+    [(left err) (just (failure err))]
+    [(right (tuple2 _n1 text-skip))
+     (case (trace-first-fn-body mod-nested)
+       [(left err) (just (failure err))]
+       [(right (tuple2 _n2 text-nested))
+        ((and-check
+           (varargs list
+             (lambda () (expect-equal/boolean (bytes-contains? text-skip #"i64.load offset=16 align=8") #t))
+             (lambda () (expect-equal/boolean (bytes-contains? text-skip #"offset=8") #f))
+             (lambda () (expect-equal/boolean (bytes-contains? text-skip #"offset=24") #f))
+             (lambda () (expect-equal/boolean (bytes-contains? text-nested #"i64.load offset=24 align=8") #t))
+             (lambda () (expect-equal/boolean (bytes-contains? text-nested #"offset=8") #f))
+             (lambda () (expect-equal/boolean (bytes-contains? text-nested #"offset=16") #f)))))])]))
+
+(define (check-field-source-atomic-operands) : (Maybe FailedAssertion)
+  (match-define x (v #"x" 0))
+  (match-define c0 (v #"c0" 1))
+  (match-define c1 (v #"c1" 2))
+  (match-define c-bytes (tname #"c_bytes"))
+  (match-define desc (tname #"v_desc"))
+  (match-define vname (tname #"v_name"))
+  (match-define target-fn (tname #"target_fn"))
+  (match-define mod-variant
+    (make-test-module
+      (varargs list
+        (function-definition (tname #"mk_var") (void-type) (varargs list x) (empty) (var-number 1)
+          (make-variant-expr
+            (variant-construction-info (u8 0) desc (varargs list (lifted-int 0) (lifted-int 1) (lifted-int 2)))
+            (varargs list
+              (int-literal 7)
+              (no-op-cast-op (int-type) (u64-type) (local-var-expr x))
+              (global-var-expr c-bytes)))))
+      (varargs list
+        (bytes-constant c-bytes #"abc")
+        (bytes-constant vname #"V")
+        (variant-descriptor-constant desc vname 0 3))))
+  (match-define mod-closure
+    (make-test-module
+      (varargs list
+        (function-definition (tname #"mk_clos") (void-type) (varargs list x) (empty) (var-number 1)
+          (create-closure-expr target-fn
+            (varargs list (boolean-literal #t) (local-var-expr x))))
+        (function-definition target-fn (void-type) (empty) (varargs list c0 c1) (var-number 3)
+          (local-var-expr c1)))
+      (empty)))
+  (case (trace-first-fn-body mod-variant)
+    [(left err) (just (failure err))]
+    [(right (tuple2 (lifted-int num-var-locals) _))
+     (case (trace-first-fn-body mod-closure)
+       [(left err) (just (failure err))]
+       [(right (tuple2 (lifted-int num-clos-locals) _))
+        ;; Only 1 local each (for the allocated variant/closure pointer), none for atomic fields.
+        ((and-check
+           (varargs list
+             (lambda () (expect-equal/int num-var-locals 1))
+             (lambda () (expect-equal/int num-clos-locals 1)))))])]))
+
+(define (check-begin-effect-bytes-set) : (Maybe FailedAssertion)
+  (match-define b (v #"b" 0))
+  (match-define off (v #"off" 1))
+  (match-define val (v #"val" 2))
+  (match-define mod
+    (make-test-module
+      (varargs list
+        (function-definition (tname #"set_eff") (void-type) (varargs list b off val) (empty) (var-number 3)
+          (begin-expr
+            (varargs list
+              (bytes-set!-expr (local-var-expr b) (local-var-expr off) (local-var-expr val))
+              (no-op-cast-op (int-type) (u64-type) (local-var-expr off))
+              (int-literal 99))
+            (local-var-expr val))))
+      (empty)))
+  (case (trace-first-fn-body mod)
+    [(left err) (just (failure err))]
+    [(right (tuple2 (lifted-int num-locals) text))
+     ((and-check
+        (varargs list
+          (lambda () (expect-equal/int num-locals 0))
+          (lambda () (expect-equal/boolean (bytes-contains? text #"i64.store8") #t))
+          (lambda () (expect-equal/boolean (bytes-contains? text #"drop") #f))
+          (lambda () (expect-equal/boolean (bytes-contains? text #"i64.const 0") #f))
+          (lambda () (expect-equal/boolean (bytes-contains? text #"i64.const 99") #f)))))]))
+
 (define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
   (case (args->list args)
     [(cons _ (cons case-name _))
@@ -1685,4 +1851,8 @@
            (test-case #"bytes_case imports __yaspl_bytes_eq without alloc" check-bytes-case-imports-bytes-eq)
            (test-case #"linked multi_module contains expected sections" check-multi-module-sections)
            (test-case #"non-FS binary strips filesystem WASI imports and preopen globals" check-non-fs-strips-fs-imports)
-           (test-case #"FS open_input_file retains only needed WASI imports" check-fs-open-retains-only-needed-imports))))]))
+           (test-case #"FS open_input_file retains only needed WASI imports" check-fs-open-retains-only-needed-imports)
+           (test-case #"compile-cond emits direct i32 for comparisons, not, and/or, bool literals" check-compile-cond-direct-i32)
+           (test-case #"bind-variant-fields skips unused fields and keeps nested refs" check-unused-variant-fields-skipped)
+           (test-case #"FieldSource avoids redundant locals for atomic variant/closure operands" check-field-source-atomic-operands)
+           (test-case #"begin-expr compiles bytes-set! and pure statements in effect context" check-begin-effect-bytes-set))))]))
