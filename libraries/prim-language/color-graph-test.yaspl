@@ -1,6 +1,9 @@
 #:module (color-graph-test)
 #:import {
+  (bytes)
   (color-graph)
+  (dict)
+  (either)
   (list)
   (lower-x86-64)
   (lowered-live-variables)
@@ -8,9 +11,11 @@
   (prim)
   (prim-language)
   (prim-to-register)
+  (set)
   (system-abi)
   (tuples)
   (yaspl math-operations)
+  (yaspl var)
   (yunit)
 }
 (export
@@ -27,7 +32,6 @@
     (varargs list
       (return (bin-op-expr (numeric-bin-op (add-op)) (int-literal 1) (int-literal 2))))))
 
-
 (define (color-function [fun : FunctionDefinition]) : (Maybe FailedAssertion)
   (match-define (tuple2 _name reg-f) (convert-function fun (osx-syscall-abi)))
   (case (color-graph
@@ -36,7 +40,195 @@
               (live-variables
                 (lower-function reg-f)
                 reg-cmp))))
-    [_ (nothing)]))
+    [(left _) (just (failure #"Unexpected spill"))]
+    [(right _) (nothing)]))
+
+(define (check-caller-saved-preference [fun : FunctionDefinition]) : (Maybe FailedAssertion)
+  (match-define (tuple2 _name reg-f) (convert-function fun (osx-syscall-abi)))
+  (case (color-graph
+          (initial-state
+            (blocks->live-out-states
+              (live-variables
+                (lower-function reg-f)
+                reg-cmp))))
+    [(left _) (just (failure #"Unexpected spill"))]
+    [(right mapping)
+     (match-define callee-saved (callee-saved-temporary-x86-64-registers))
+     (match-define bad
+       (dict-filter
+         mapping
+         (lambda ([v : Var] [r : X8664Register])
+           (case v
+             [(var name _)
+              (and (not (bytes=? name #"saved"))
+                   (set-member? callee-saved r))]))))
+     (if (= 0 (dict-count bad))
+         (nothing)
+         (just (failure #"Non-saved variable assigned to callee-saved register in simple function")))]))
+
+(define (mk-var [name : Bytes] [n : Int]) : Var
+  (var name (var-number n)))
+
+(define (reg-set [regs : (List Reg)]) : (Set Reg)
+  (set-add-all (make-set reg-cmp) regs))
+
+(define (fixed-regs-except [excluded : (List X8664Register)]) : (List Reg)
+  (map fixed-reg
+    (set->list
+      (set-difference
+        (valid-temporary-x86-64-registers)
+        (set-add-all (make-set x86-64-register-cmp) excluded)))))
+
+(define (trace-contains? [traces : (List ColorTrace)] [expected : Bytes]) : Boolean
+  (ormap (lambda ([t : ColorTrace]) (bytes=? (color-trace->bytes t) expected)) traces))
+
+(define (expect-reg
+          [mapping : (Dict Var X8664Register)]
+          [v : Var]
+          [expected : X8664Register]) : (Maybe FailedAssertion)
+  (case (dict-ref mapping v)
+    [(nothing)
+     (just (failure (bytes-append (varargs list #"Missing register assignment for " (var->bytes v)))))]
+    [(just actual)
+     (if (x86-64-register=? actual expected)
+         (nothing)
+         (just
+           (failure
+             (bytes-append
+               (varargs list
+                 #"Expected " (var->bytes v)
+                 #" = " (x86-64-register->bytes expected)
+                 #", got " (x86-64-register->bytes actual))))))]))
+
+;; George positive case 1: v has degree >= k (10 fixed conflicts + 2 temp neighbors),
+;; and every interfering temp neighbor (t1, t2) has insignificant degree (< k).
+;; t1 and t2 are move-related to rsi (blocked by v having degree >= k without rsi),
+;; so they remain in the graph during coalescing. Pure George coalesces v into rdi.
+(define (test-george-coalesce-insignificant-neighbors) : (Maybe FailedAssertion)
+  (match-define v (mk-var #"v" 0))
+  (match-define t1 (mk-var #"t1" 1))
+  (match-define t2 (mk-var #"t2" 2))
+  (match-define live-outs
+    (varargs list
+      (def-live-out-state
+        (reg-set (cons (temporary-reg t1)
+                   (cons (temporary-reg t2)
+                     (fixed-regs-except (varargs list (rdi) (rsi))))))
+        (reg-set (varargs list (temporary-reg v))))
+      (move-live-out-state (reg-set (empty)) (fixed-reg (rdi)) (temporary-reg v))
+      (move-live-out-state (reg-set (empty)) (fixed-reg (rsi)) (temporary-reg t1))
+      (move-live-out-state (reg-set (empty)) (fixed-reg (rsi)) (temporary-reg t2))))
+  (match-define traces (determine-color-traces (initial-state live-outs)))
+  (if (not (trace-contains? traces #"v_0 = rdi"))
+      (just (failure #"Expected v_0 to coalesce into rdi via George criterion"))
+      (case (color-graph (initial-state live-outs))
+        [(left _) (just (failure #"Unexpected spill"))]
+        [(right mapping)
+         (expect-reg mapping v (rdi))])))
+
+;; George positive case 2: v interferes with significant-degree neighbor t (degree k = 12),
+;; and t already interferes with rdi. Pure George coalesces v into rdi, reducing t's degree
+;; to 11 so t simplifies cleanly to rsi without spilling.
+(define (test-george-coalesce-significant-neighbor-already-interferes) : (Maybe FailedAssertion)
+  (match-define v (mk-var #"v" 0))
+  (match-define t (mk-var #"t" 1))
+  (match-define live-outs
+    (varargs list
+      (def-live-out-state
+        (reg-set (cons (temporary-reg v) (fixed-regs-except (varargs list (rsi)))))
+        (reg-set (varargs list (temporary-reg t))))
+      (move-live-out-state (reg-set (empty)) (fixed-reg (rdi)) (temporary-reg v))))
+  (match-define traces (determine-color-traces (initial-state live-outs)))
+  (if (not (trace-contains? traces #"v_0 = rdi"))
+      (just (failure #"Expected v_0 to coalesce into rdi when significant neighbor already interferes with rdi"))
+      (case (color-graph (initial-state live-outs))
+        [(left _) (just (failure #"Unexpected spill"))]
+        [(right mapping)
+         (case (expect-reg mapping v (rdi))
+           [(just err) (just err)]
+           [(nothing) (expect-reg mapping t (rsi))])])))
+
+;; George negative (soundness) case: t interferes with v and all 11 fixed regs except rdi
+;; (degree 12, does NOT interfere with rdi), while v has 0 fixed conflicts and a move to rdi.
+;; Unsoundly coalescing v into rdi would make t interfere with all 12 regs and force a spill.
+;; Pure George refuses coalescing, freezes v, and colors t -> rdi, v -> rax with zero spills.
+(define (test-george-refuses-unsound-coalesce) : (Maybe FailedAssertion)
+  (match-define v (mk-var #"v" 0))
+  (match-define t (mk-var #"t" 1))
+  (match-define live-outs
+    (varargs list
+      (def-live-out-state
+        (reg-set (cons (temporary-reg v) (fixed-regs-except (varargs list (rdi)))))
+        (reg-set (varargs list (temporary-reg t))))
+      (move-live-out-state (reg-set (empty)) (fixed-reg (rdi)) (temporary-reg v))))
+  (match-define traces (determine-color-traces (initial-state live-outs)))
+  (if (trace-contains? traces #"v_0 = rdi")
+      (just (failure #"Unsoundly coalesced v_0 into rdi despite significant-degree neighbor t_1"))
+      (if (not (trace-contains? traces #"freeze: v_0"))
+          (just (failure #"Expected v_0 to be frozen when George criterion rejects coalescing"))
+          (case (color-graph (initial-state live-outs))
+            [(left _) (just (failure #"Unexpected spill after rejecting unsound George coalesce"))]
+            [(right mapping)
+             (case (expect-reg mapping t (rdi))
+               [(just err) (just err)]
+               [(nothing) (expect-reg mapping v (rax))])]))))
+
+;; George negative case: v directly interferes with rdi and also has a move to rdi.
+;; v must not be coalesced into or assigned rdi.
+(define (test-george-refuses-interfering-fixed-reg) : (Maybe FailedAssertion)
+  (match-define v (mk-var #"v" 0))
+  (match-define live-outs
+    (varargs list
+      (def-live-out-state
+        (reg-set (varargs list (fixed-reg (rdi))))
+        (reg-set (varargs list (temporary-reg v))))
+      (move-live-out-state (reg-set (empty)) (fixed-reg (rdi)) (temporary-reg v))))
+  (match-define traces (determine-color-traces (initial-state live-outs)))
+  (if (trace-contains? traces #"v_0 = rdi")
+      (just (failure #"Coalesced v_0 into rdi despite direct interference"))
+      (case (color-graph (initial-state live-outs))
+        [(left _) (just (failure #"Unexpected spill"))]
+        [(right mapping)
+         (expect-reg mapping v (rax))])))
+
+;; Caller-saved preference: when 8 of 9 caller-saved regs are unavailable,
+;; choose the remaining caller-saved register (r11) over callee-saved (rbx, r12, r13).
+(define (test-caller-saved-prefers-last-caller-saved) : (Maybe FailedAssertion)
+  (match-define v (mk-var #"v" 0))
+  (match-define live-outs
+    (varargs list
+      (def-live-out-state
+        (reg-set
+          (map fixed-reg
+            (varargs list (rax) (rcx) (rdx) (rsi) (rdi) (r8) (r9) (r10))))
+        (reg-set (varargs list (temporary-reg v))))))
+  (case (color-graph (initial-state live-outs))
+    [(left _) (just (failure #"Unexpected spill"))]
+    [(right mapping)
+     (expect-reg mapping v (r11))]))
+
+;; Caller-saved preference fallback: when all 9 caller-saved regs are unavailable,
+;; fall back to a callee-saved register (rbx) without spilling.
+(define (test-caller-saved-falls-back-to-callee-saved) : (Maybe FailedAssertion)
+  (match-define v (mk-var #"v" 0))
+  (match-define live-outs
+    (varargs list
+      (def-live-out-state
+        (reg-set
+          (map fixed-reg
+            (varargs list (rax) (rcx) (rdx) (rsi) (rdi) (r8) (r9) (r10) (r11))))
+        (reg-set (varargs list (temporary-reg v))))))
+  (case (color-graph (initial-state live-outs))
+    [(left _) (just (failure #"Unexpected spill"))]
+    [(right mapping)
+     (case (dict-ref mapping v)
+       [(nothing) (just (failure #"Missing register assignment for v_0"))]
+       [(just r)
+        (case r
+          [(rbx) (nothing)]
+          [_ (just (failure
+                     (bytes-append
+                       (varargs list #"Expected rbx fallback, got " (x86-64-register->bytes r)))))])])]))
 
 (define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
   (yunit/main stderr
@@ -48,4 +240,18 @@
       (test-case #"color-graph: fun1"
         (lambda () (color-function (function1))))
       (test-case #"color-graph: fun2"
-        (lambda () (color-function (function2)))))))
+        (lambda () (color-function (function2))))
+      (test-case #"color-graph: caller-saved preference"
+        (lambda () (check-caller-saved-preference (function2))))
+      (test-case #"color-graph: george coalesces insignificant-degree neighbors"
+        test-george-coalesce-insignificant-neighbors)
+      (test-case #"color-graph: george coalesces when significant neighbor already interferes"
+        test-george-coalesce-significant-neighbor-already-interferes)
+      (test-case #"color-graph: george refuses unsound coalesce with significant neighbor"
+        test-george-refuses-unsound-coalesce)
+      (test-case #"color-graph: george refuses coalesce with directly interfering fixed reg"
+        test-george-refuses-interfering-fixed-reg)
+      (test-case #"color-graph: prefers last remaining caller-saved register"
+        test-caller-saved-prefers-last-caller-saved)
+      (test-case #"color-graph: falls back to callee-saved register when all caller-saved unavailable"
+        test-caller-saved-falls-back-to-callee-saved))))
