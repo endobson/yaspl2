@@ -76,6 +76,7 @@ yaspl_test(
         ":lifted-primitives",
         ":list",
         ":maybe",
+        ":numbers",
         ":ordering",
         ":tuples",
         "//libraries:yunit",

@@ -450,6 +450,7 @@ yaspl_test(
         "//libraries/data:lifted-primitives",
         "//libraries/data:list",
         "//libraries/data:maybe",
+        "//libraries/data:numbers",
         "//libraries/data:source-location",
         "//libraries/data:tuples",
         "//libraries/formats:wasm-linker",
