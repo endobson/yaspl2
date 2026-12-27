@@ -4,12 +4,14 @@
   (join-list)
   (list)
   (maybe)
+  (numbers)
   (prim)
   (system-abi)
   (tuples)
   (x86-64-runtime)
   (yaspl assembly-function)
   (yaspl x86-64-assembly)
+  (yaspl x86-64-instruction-assembler)
   (yunit)
 }
 (export
@@ -33,7 +35,79 @@
          (nothing)]))
     text-fragments))
 
+(define (assemble-single-bytes [inst : Instruction]) : (Maybe Bytes)
+  (case (jl->list (instruction->mc-commands inst))
+    [(cons (mc-bytes bs) (empty)) (just bs)]
+    [_ (nothing)]))
+
+(define (expect-inst-bytes [inst : Instruction] [expected : Bytes]) : (Maybe FailedAssertion)
+  (case (assemble-single-bytes inst)
+    [(just actual) (expect-equal/bytes actual expected)]
+    [(nothing) (just (failure #"Expected single mc-bytes command"))]))
+
+(define (test-orq-imm-encoding) : (Maybe FailedAssertion)
+  ((and-check
+     (varargs list
+       ;; REX.W 83 /1 ib: orq $127, %rax -> 48 83 C8 7F
+       (lambda ()
+         (expect-inst-bytes (orq/imm (r64mi-imm-s32* (s32 127)) (rax))
+                            (bytes/4 (u8 #x48) (u8 #x83) (u8 #xC8) (u8 #x7F))))
+       ;; REX.W 83 /1 ib: orq $-128, %rax -> 48 83 C8 80
+       (lambda ()
+         (expect-inst-bytes (orq/imm (r64mi-imm-s32* (s32 (- 0 128))) (rax))
+                            (bytes/4 (u8 #x48) (u8 #x83) (u8 #xC8) (u8 #x80))))
+       ;; REX.W 81 /1 id: orq $128, %rax -> 48 81 C8 80 00 00 00
+       (lambda ()
+         (expect-inst-bytes (orq/imm (r64mi-imm-s32* (s32 128)) (rax))
+                            (bytes-append
+                              (varargs list
+                                (bytes/3 (u8 #x48) (u8 #x81) (u8 #xC8))
+                                (bytes/4 (u8 #x80) (u8 #x00) (u8 #x00) (u8 #x00))))))
+       ;; REX.W 81 /1 id: orq $-129, %rax -> 48 81 C8 7F FF FF FF
+       (lambda ()
+         (expect-inst-bytes (orq/imm (r64mi-imm-s32* (s32 (- 0 129))) (rax))
+                            (bytes-append
+                              (varargs list
+                                (bytes/3 (u8 #x48) (u8 #x81) (u8 #xC8))
+                                (bytes/4 (u8 #x7F) (u8 #xFF) (u8 #xFF) (u8 #xFF))))))
+       ;; REX.W 81 /1 id: orq $min-s32, %rax -> 48 81 C8 00 00 00 80
+       (lambda ()
+         (expect-inst-bytes (orq/imm (r64mi-imm-s32* (s32 (min-s32))) (rax))
+                            (bytes-append
+                              (varargs list
+                                (bytes/3 (u8 #x48) (u8 #x81) (u8 #xC8))
+                                (bytes/4 (u8 #x00) (u8 #x00) (u8 #x00) (u8 #x80))))))
+       ;; REX.W 81 /1 id: orq $max-s32, %rax -> 48 81 C8 FF FF FF 7F
+       (lambda ()
+         (expect-inst-bytes (orq/imm (r64mi-imm-s32* (s32 (max-s32))) (rax))
+                            (bytes-append
+                              (varargs list
+                                (bytes/3 (u8 #x48) (u8 #x81) (u8 #xC8))
+                                (bytes/4 (u8 #xFF) (u8 #xFF) (u8 #xFF) (u8 #x7F))))))))))
+
+(define (test-movb-imm8-encoding) : (Maybe FailedAssertion)
+  ((and-check
+     (varargs list
+       ;; C6 /0 ib: movb $0, (%rax) -> C6 00 00
+       (lambda ()
+         (expect-inst-bytes (movb (imm8 0) (mem (rax) 0))
+                            (bytes/3 (u8 #xC6) (u8 #x00) (u8 #x00))))
+       ;; C6 /0 ib: movb $127, (%rax) -> C6 00 7F
+       (lambda ()
+         (expect-inst-bytes (movb (imm8 127) (mem (rax) 0))
+                            (bytes/3 (u8 #xC6) (u8 #x00) (u8 #x7F))))
+       ;; C6 /0 ib: movb $-128 (u8 128), (%rax) -> C6 00 80
+       (lambda ()
+         (expect-inst-bytes (movb (imm8 (- 0 128)) (mem (rax) 0))
+                            (bytes/3 (u8 #xC6) (u8 #x00) (u8 #x80))))
+       ;; C6 /0 ib: movb $-1 (u8 255), (%rax) -> C6 00 FF
+       (lambda ()
+         (expect-inst-bytes (movb (imm8 (- 0 1)) (mem (rax) 0))
+                            (bytes/3 (u8 #xC6) (u8 #x00) (u8 #xFF))))))))
+
 (define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]): Int
   (yunit/main stderr
     (varargs list
-      (test-case #"primitives have correct entry" test-primitives-correct-entry))))
+      (test-case #"primitives have correct entry" test-primitives-correct-entry)
+      (test-case #"orq/imm encodes imm8 and imm32 boundaries" test-orq-imm-encoding)
+      (test-case #"movb imm8 encodes signed/unsigned byte boundaries" test-movb-imm8-encoding))))
