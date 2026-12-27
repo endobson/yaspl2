@@ -483,6 +483,7 @@ yaspl_test(
     deps = [
         ":assembly-function",
         ":x86-64-assembly",
+        ":x86-64-instruction-assembler",
         ":x86-64-runtime",
         "//libraries:system-abi",
         "//libraries:yunit",
@@ -490,6 +491,7 @@ yaspl_test(
         "//libraries/data:join-list",
         "//libraries/data:list",
         "//libraries/data:maybe",
+        "//libraries/data:numbers",
         "//libraries/data:tuples",
     ],
 )

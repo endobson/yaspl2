@@ -49,12 +49,17 @@
       [quotient-remainder-inst l:quotient-remainder-inst]
       [reg-or-s8-s8 l:reg-or-s8-s8]
       [store-8byte l:store-8byte]
+      [store-8byte/immediate l:store-8byte/immediate]
       [store-8byte/scaled l:store-8byte/scaled]
+      [store-least-significant-byte l:store-least-significant-byte]
+      [store-least-significant-byte/immediate l:store-least-significant-byte/immediate]
       [tail-call l:tail-call]
     }
   }
   (maybe)
+  (numbers)
   (prim)
+  (prim-language variant-info)
   {(register-language)
     {#:types
       BasicBlock
@@ -79,6 +84,7 @@
       int-literal
       jump-target
       negated-variant-tag-condition
+      one-byte-mem-op
       plain-function-convention
       pointer-ref-inst
       pointer-set!-inst
@@ -86,7 +92,9 @@
       scaled-pointer-offset
       tail-call
       unary-op-inst
+      var-condition
       var-or-s32-var
+      variant-allocate-inst
     }
   }
   (set)
@@ -125,6 +133,102 @@
   (if (ormap pred (all-lowered-insts lf))
       (nothing)
       (just (failure msg))))
+
+(define (block-instructions [b : (l:BasicBlock Reg)]) : (List (l:Instruction Reg))
+  (case b
+    [(l:basic-block insts _) insts]))
+
+(define (test-immediate-ops) : (Maybe FailedAssertion)
+  (match-define b0 (initial-block-number))
+  (match-define ptr (v #"p" 0))
+  (match-define c8 (v #"c8" 1))
+  (match-define cff (v #"cff" 2))
+  (match-define c0 (v #"c0" 3))
+  (match-define r1 (v #"r1" 4))
+  (match-define r2 (v #"r2" 5))
+  (match-define r3 (v #"r3" 6))
+  (match-define r4 (v #"r4" 7))
+  (match-define r5 (v #"r5" 8))
+  (match-define tag-v (v #"t" 9))
+  (match-define b1 (next-block-number b0))
+  (match-define b2 (next-block-number b1))
+  (match-define b3 (next-block-number b2))
+  (match-define blocks
+    (make-blocks
+      (varargs list
+        (basic-block b0 (varargs list ptr)
+          (varargs list
+            (int-literal c8 8)
+            (int-literal cff #xFF)
+            (int-literal c0 0)
+            (bin-op-inst r1 (numeric-bin-op (logical-shift-right-op)) ptr c8)
+            (bin-op-inst r2 (numeric-bin-op (logical-shift-left-op)) r1 c8)
+            (bin-op-inst r3 (numeric-bin-op (bitwise-and-op)) r2 cff)
+            (bin-op-inst r4 (numeric-bin-op (bitwise-ior-op)) r3 c8)
+            (pointer-set!-inst (eight-byte-mem-op) ptr (fixed-pointer-offset 0) c0)
+            (pointer-set!-inst (one-byte-mem-op) ptr (fixed-pointer-offset 1) cff)
+            (variant-allocate-inst r5 (variant-info (u8 0) #"desc") tag-v (empty)))
+          (cond-jump (var-condition r4) (jump-target b1 (empty)) (jump-target b2 (empty))))
+        (basic-block b1 (empty) (empty) (return r4))
+        (basic-block b2 (empty) (empty) (return r5)))))
+  (match-define lf
+    (lower-function
+      (function-definition
+        (plain-function-convention 1 b0)
+        blocks
+        (var-number 10)
+        b3)))
+  (match-define lowered-blocks
+    (case lf
+      [(l:function-definition _ bm) (block-map-blocks bm)]))
+  (match-define b0-lowered (dict-ref/panic lowered-blocks b0))
+  (match-define insts (block-instructions b0-lowered))
+  (match-define num-imm-ops
+    (length
+      (filter
+        (lambda ([i : (l:Instruction Reg)])
+          (case i
+            [(l:numeric-op-immediate _ (logical-shift-right-op) _) #t]
+            [(l:numeric-op-immediate _ (logical-shift-left-op) _) #t]
+            [(l:numeric-op-immediate _ (bitwise-and-op) _) #t]
+            [(l:numeric-op-immediate _ (bitwise-ior-op) _) #t]
+            [_ #f]))
+        insts)))
+  (match-define has-store8
+    (> (length
+         (filter
+           (lambda ([i : (l:Instruction Reg)])
+             (case i [(l:store-8byte/immediate _ _ _) #t] [_ #f]))
+           insts))
+       0))
+  (match-define has-store1
+    (> (length
+         (filter
+           (lambda ([i : (l:Instruction Reg)])
+             (case i [(l:store-least-significant-byte/immediate _ _ _) #t] [_ #f]))
+           insts))
+       0))
+  (match-define has-add0
+    (> (length
+         (filter
+           (lambda ([i : (l:Instruction Reg)])
+             (case i [(l:numeric-op-immediate _ (add-op) v) (= 0 (s32->s64 v))] [_ #f]))
+           insts))
+       0))
+  (match-define direct-cond-jump?
+    (case b0-lowered
+      [(l:basic-block _ (l:cond-jump _ t f))
+       (and (block-number=? t b1) (block-number=? f b2))]
+      [_ #f]))
+  (if (not (= num-imm-ops 4))
+      (just (failure #"Expected 4 immediate shift/bitwise ops"))
+      (if (not (and has-store8 has-store1))
+          (just (failure #"Expected immediate 8-byte and 1-byte stores"))
+          (if has-add0
+              (just (failure #"Did not expect addq $0 for tag-0 variant allocation"))
+              (if (not direct-cond-jump?)
+                  (just (failure #"Expected direct cond-jump without trampoline blocks"))
+                  (nothing))))))
 
 (define (main [args : Bytes] [stdin : InputPort] [stdout : OutputPort] [stderr : OutputPort]) : Int
   (yunit/main stderr
@@ -304,4 +408,156 @@
                            [_ #f]))
                        (dict-values (block-map-blocks bmap)))
                      (nothing)
-                     (just (failure #"Expected lowered tail-call targeting done"))))))))))))
+                     (just (failure #"Expected lowered tail-call targeting done")))))))))
+      (test-case #"lower-x86-64: immediate ops, tag-0 alloc, direct cond-jump"
+        test-immediate-ops)
+      (test-case #"lower-x86-64: immediate boundaries, commutativity, non-zero tag, partial trampoline"
+        (lambda ()
+          (match-define ptr (v #"p" 0))
+          (match-define c-min (v #"cmin" 1))
+          (match-define c-max (v #"cmax" 2))
+          (match-define c-over (v #"cover" 3))
+          (match-define c-0 (v #"c0" 4))
+          (match-define c-63 (v #"c63" 5))
+          (match-define c-64 (v #"c64" 6))
+          (match-define c-128 (v #"c128" 7))
+          (match-define c-256 (v #"c256" 8))
+          (match-define c-neg1 (v #"cneg1" 9))
+          (match-define r1 (v #"r1" 10))
+          (match-define r2 (v #"r2" 11))
+          (match-define r3 (v #"r3" 12))
+          (match-define r4 (v #"r4" 13))
+          (match-define r5 (v #"r5" 14))
+          (match-define r6 (v #"r6" 15))
+          (match-define r7 (v #"r7" 16))
+          (match-define tag-v (v #"t" 17))
+          (match-define b1-arg (v #"b1a" 18))
+          (match-define lf
+            (lower-function
+              (function-definition
+                (plain-function-convention 1 (bn 0))
+                (make-blocks
+                  (varargs list
+                    (basic-block (bn 0) (varargs list ptr)
+                      (varargs list
+                        (int-literal c-min (min-s32))
+                        (int-literal c-max (max-s32))
+                        (int-literal c-over (+ (max-s32) 1))
+                        (int-literal c-0 0)
+                        (int-literal c-63 63)
+                        (int-literal c-64 64)
+                        (int-literal c-128 128)
+                        (int-literal c-256 256)
+                        (int-literal c-neg1 (- 0 1))
+                        ;; Commutative: constant on LEFT
+                        (bin-op-inst r1 (numeric-bin-op (bitwise-and-op)) c-min ptr)
+                        (bin-op-inst r2 (numeric-bin-op (bitwise-ior-op)) c-max r1)
+                        ;; Out-of-s32-range constant must stay register op
+                        (bin-op-inst r3 (numeric-bin-op (bitwise-and-op)) r2 c-over)
+                        ;; Shift boundary values: 0 and 63 specialize, 64 does not
+                        (bin-op-inst r4 (numeric-bin-op (logical-shift-left-op)) r3 c-0)
+                        (bin-op-inst r5 (numeric-bin-op (logical-shift-right-op)) r4 c-63)
+                        (bin-op-inst r6 (numeric-bin-op (logical-shift-left-op)) r5 c-64)
+                        ;; 8-byte store: min-s32 specializes, max-s32+1 stays register store
+                        (pointer-set!-inst (eight-byte-mem-op) ptr (fixed-pointer-offset 0) c-min)
+                        (pointer-set!-inst (eight-byte-mem-op) ptr (fixed-pointer-offset 8) c-over)
+                        ;; 1-byte store: 128 specializes, 256 and -1 stay register store
+                        (pointer-set!-inst (one-byte-mem-op) ptr (fixed-pointer-offset 16) c-128)
+                        (pointer-set!-inst (one-byte-mem-op) ptr (fixed-pointer-offset 17) c-256)
+                        (pointer-set!-inst (one-byte-mem-op) ptr (fixed-pointer-offset 18) c-neg1)
+                        ;; Non-zero variant tag must keep add-op 2
+                        (variant-allocate-inst r7 (variant-info (u8 2) #"desc") tag-v (empty)))
+                      ;; True branch has arg (needs trampoline); false branch has no args (direct)
+                      (cond-jump (var-condition r6)
+                                 (jump-target (bn 1) (varargs list r6))
+                                 (jump-target (bn 2) (empty))))
+                    (basic-block (bn 1) (varargs list b1-arg) (empty) (return b1-arg))
+                    (basic-block (bn 2) (empty) (empty) (return r7))))
+                (var-number 19)
+                (bn 3))))
+          (match-define (l:function-definition _ bmap) lf)
+          (match-define b0-lowered (dict-ref/panic (block-map-blocks bmap) (bn 0)))
+          ((and-check
+             (varargs list
+               (lambda ()
+                 (has-inst lf
+                   (lambda ([i : (l:Instruction Reg)])
+                     (case i
+                       [(l:numeric-op-immediate _ (bitwise-and-op) imm) (= (s32->s64 imm) (min-s32))]
+                       [_ #f]))
+                   #"Expected left-constant bitwise-and immediate min-s32"))
+               (lambda ()
+                 (has-inst lf
+                   (lambda ([i : (l:Instruction Reg)])
+                     (case i
+                       [(l:numeric-op-immediate _ (bitwise-ior-op) imm) (= (s32->s64 imm) (max-s32))]
+                       [_ #f]))
+                   #"Expected left-constant bitwise-ior immediate max-s32"))
+               (lambda ()
+                 (has-inst lf
+                   (lambda ([i : (l:Instruction Reg)])
+                     (case i [(l:numeric-op-inst _ (bitwise-and-op) _) #t] [_ #f]))
+                   #"Expected out-of-range bitwise-and to remain numeric-op-inst"))
+               (lambda ()
+                 (has-inst lf
+                   (lambda ([i : (l:Instruction Reg)])
+                     (case i
+                       [(l:numeric-op-immediate _ (logical-shift-left-op) imm) (= (s32->s64 imm) 0)]
+                       [_ #f]))
+                   #"Expected shift-left immediate 0"))
+               (lambda ()
+                 (has-inst lf
+                   (lambda ([i : (l:Instruction Reg)])
+                     (case i
+                       [(l:numeric-op-immediate _ (logical-shift-right-op) imm) (= (s32->s64 imm) 63)]
+                       [_ #f]))
+                   #"Expected shift-right immediate 63"))
+               (lambda ()
+                 (has-inst lf
+                   (lambda ([i : (l:Instruction Reg)])
+                     (case i [(l:numeric-op-inst _ (logical-shift-left-op) _) #t] [_ #f]))
+                   #"Expected shift-left by 64 to remain numeric-op-inst"))
+               (lambda ()
+                 (has-inst lf
+                   (lambda ([i : (l:Instruction Reg)])
+                     (case i
+                       [(l:store-8byte/immediate _ 0 imm) (= (s32->s64 imm) (min-s32))]
+                       [_ #f]))
+                   #"Expected 8-byte immediate store of min-s32 at offset 0"))
+               (lambda ()
+                 (has-inst lf
+                   (lambda ([i : (l:Instruction Reg)])
+                     (case i [(l:store-8byte _ 8 _) #t] [_ #f]))
+                   #"Expected out-of-range 8-byte store at offset 8 to remain store-8byte"))
+               (lambda ()
+                 (has-inst lf
+                   (lambda ([i : (l:Instruction Reg)])
+                     (case i
+                       [(l:store-least-significant-byte/immediate _ 16 b) (= (u8->s64 b) 128)]
+                       [_ #f]))
+                   #"Expected 1-byte immediate store of u8 128 at offset 16"))
+               (lambda ()
+                 (has-inst lf
+                   (lambda ([i : (l:Instruction Reg)])
+                     (case i [(l:store-least-significant-byte _ 17 _) #t] [_ #f]))
+                   #"Expected 1-byte store of 256 at offset 17 to remain register store"))
+               (lambda ()
+                 (has-inst lf
+                   (lambda ([i : (l:Instruction Reg)])
+                     (case i [(l:store-least-significant-byte _ 18 _) #t] [_ #f]))
+                   #"Expected 1-byte store of -1 at offset 18 to remain register store"))
+               (lambda ()
+                 (has-inst lf
+                   (lambda ([i : (l:Instruction Reg)])
+                     (case i
+                       [(l:numeric-op-immediate _ (add-op) imm) (= (s32->s64 imm) 2)]
+                       [_ #f]))
+                   #"Expected non-zero variant tag 2 to keep add-op immediate 2"))
+               (lambda ()
+                 (case b0-lowered
+                   [(l:basic-block _ (l:cond-jump _ t f))
+                    (if (and (not (block-number=? t (bn 1)))
+                             (block-number=? f (bn 2)))
+                        (nothing)
+                        (just (failure #"Expected trampoline for true branch and direct jump for false branch")))]
+                   [_ (just (failure #"Expected cond-jump terminal in block 0"))]))))))))))
