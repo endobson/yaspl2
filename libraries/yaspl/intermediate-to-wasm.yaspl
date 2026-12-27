@@ -38,8 +38,15 @@
   (yaspl wasm-codegen)
 }
 (export
+  (#:types
+    WasmFunctionTrace
+    WasmModuleTrace)
   (#:values
-    compile-module->wasm-object))
+    compile-module->wasm-object
+    compile-module->wasm-trace)
+  (#:patterns
+    wasm-function-trace
+    wasm-module-trace))
 
 ;; Lowering from YASPL Intermediate Language to relocatable WebAssembly `.o` objects.
 ;;
@@ -89,11 +96,117 @@
     (local-env
       [vars : (Dict Var LiftedInt)]
       [join-vars : (Dict Var LiftedInt)]
-      [block-depth : Int])))
+      [block-depth : Int]))
+
+  ;; Per-function WebAssembly lowering trace with readable instructions and encoded body size.
+  (define-type WasmFunctionTrace
+    (wasm-function-trace
+      [name : Bytes]
+      [num-params : Int]
+      [locals : (List ValueType)]
+      [instructions : (List Instruction)]
+      [encoded-bytes : Int]))
+
+  ;; Module-level WebAssembly lowering trace with reverse symbol and function lookup dicts.
+  (define-type WasmModuleTrace
+    (wasm-module-trace
+      [symbol-names : (Dict LiftedInt Bytes)]
+      [func-names : (Dict LiftedInt Bytes)]
+      [functions : (List WasmFunctionTrace)]))
+
+  (define-type PreparedWasmModule
+    (prepared-wasm-module
+      [types : TypeTable]
+      [imports : (List Import)]
+      [syms : (List WasmSymbol)]
+      [cenv : CompileEnv]))
+
+  (define-type CompiledFunctionBody
+    (compiled-function-body
+      [name : Bytes]
+      [type-idx : Int]
+      [num-params : Int]
+      [locals : (List ValueType)]
+      [instructions : (List Instruction)])))
 
 ;; Compiles a single intermediate `Module` into a standalone relocatable `WasmObject`.
 (define (compile-module->wasm-object [mod : i:Module]) : (Either Bytes WasmObject)
   (compile-parts->wasm-object (module-constants mod) (module-definitions mod)))
+
+;; Compiles a single intermediate `Module` while returning per-function Wasm
+;; instruction ASTs, encoded body sizes, and reverse symbol/function name tables.
+(define (compile-module->wasm-trace [mod : i:Module]) : (Either Bytes WasmModuleTrace)
+  (match-define consts (module-constants mod))
+  (match-define funcs (module-definitions mod))
+  (case (prepare-wasm-compile-env consts funcs)
+    [(left err) (left err)]
+    [(right (prepared-wasm-module _ _ _ cenv))
+     (case (map/failure
+             (lambda ([f : i:FunctionDefinition]) : (Either Bytes WasmFunctionTrace)
+               (case (compile-function-instructions f cenv)
+                 [(left err) (left err)]
+                 [(right (compiled-function-body name _type-idx num-params locals insts))
+                  (match-define (tuple2 encoded-body _relocs)
+                    (encode-function-body/relocs locals insts))
+                  (right
+                    (wasm-function-trace
+                      name
+                      num-params
+                      locals
+                      insts
+                      (bytes-length encoded-body)))]))
+             funcs)
+       [(left err) (left err)]
+       [(right fn-traces)
+        (match-define sym-names-0
+          (add-reverse-names
+            (compile-env-const-syms cenv)
+            (add-reverse-names
+              (compile-env-func-syms cenv)
+              (ann (Dict LiftedInt Bytes) (make-dict lifted-int-cmp)))))
+        (match-define sym-names-1
+          (add-runtime-sym-name (compile-env-alloc-ref cenv) (wasm-runtime-alloc-symbol-name)
+                                sym-names-0))
+        (match-define sym-names
+          (add-runtime-sym-name (compile-env-bytes-eq-ref cenv) (wasm-runtime-bytes-eq-symbol-name)
+                                sym-names-1))
+        (match-define fn-names-0
+          (add-reverse-names
+            (compile-env-func-indices cenv)
+            (ann (Dict LiftedInt Bytes) (make-dict lifted-int-cmp))))
+        (match-define fn-names-1
+          (add-runtime-func-name (compile-env-alloc-ref cenv) (wasm-runtime-alloc-symbol-name)
+                                 fn-names-0))
+        (match-define fn-names
+          (add-runtime-func-name (compile-env-bytes-eq-ref cenv) (wasm-runtime-bytes-eq-symbol-name)
+                                 fn-names-1))
+        (right (wasm-module-trace sym-names fn-names fn-traces))])]))
+
+(define (add-reverse-names
+          [names : (Dict TopLevelName LiftedInt)]
+          [acc : (Dict LiftedInt Bytes)]) : (Dict LiftedInt Bytes)
+  (dict-fold
+    names
+    (lambda ([name : TopLevelName] [idx : LiftedInt] [d : (Dict LiftedInt Bytes)])
+      : (Dict LiftedInt Bytes)
+      (dict-set d idx (mangle-top-level-name name)))
+    acc))
+
+(define (add-runtime-sym-name
+          [mref : (Maybe FuncRef)]
+          [sym-name : Bytes]
+          [acc : (Dict LiftedInt Bytes)]) : (Dict LiftedInt Bytes)
+  (case mref
+    [(nothing) acc]
+    [(just ref) (dict-set acc (lifted-int (func-ref-sym-idx ref)) sym-name)]))
+
+(define (add-runtime-func-name
+          [mref : (Maybe FuncRef)]
+          [sym-name : Bytes]
+          [acc : (Dict LiftedInt Bytes)]) : (Dict LiftedInt Bytes)
+  (case mref
+    [(nothing) acc]
+    [(just ref) (dict-set acc (lifted-int (func-ref-func-idx ref)) sym-name)]))
 
 (define (require-func-ref [mref : (Maybe FuncRef)] [label : Bytes]) : (Either Bytes FuncRef)
   (case mref
@@ -562,9 +675,9 @@
                   fidxs fsyms (+ nf 1) (+ ns 1))))])])
       (right (tuple2 (nothing) st))))
 
-(define (compile-parts->wasm-object
+(define (prepare-wasm-compile-env
           [consts : (List i:ConstantDefinition)]
-          [funcs : (List i:FunctionDefinition)]) : (Either Bytes WasmObject)
+          [funcs : (List i:FunctionDefinition)]) : (Either Bytes PreparedWasmModule)
   (case (collect-defined-func-set funcs (ann (Set TopLevelName) (make-set top-level-name-cmp))
                                   (make-set top-level-name-cmp))
     [(left err) (left err)]
@@ -625,33 +738,47 @@
                            func-syms
                            alloc-ref
                            bytes-eq-ref))
-                       (case (map/failure
-                               (lambda ([f : i:FunctionDefinition]) : (Either Bytes WasmObjectFunction)
-                                 (compile-function-object f cenv))
-                               funcs)
-                         [(left err) (left err)]
-                         [(right obj-funcs)
-                          (case (map/failure
-                                  (lambda ([c : i:ConstantDefinition])
-                                    : (Either Bytes WasmObjectDataSegment)
-                                    (build-constant-segment c const-syms func-syms))
-                                  consts)
-                            [(left err) (left err)]
-                            [(right obj-segs)
-                             (right
-                               (wasm-object
-                                 (type-table->list types)
-                                 (reverse rev-imports)
-                                 obj-funcs
-                                 (ann (List Global) (empty))
-                                 obj-segs
-                                 (reverse rev-syms2)
-                                 (varargs list
-                                   (wasm-target-feature (feature-used) #"tail-call"))))])])])])])])])])]))
+                       (right
+                         (prepared-wasm-module
+                           types
+                           (reverse rev-imports)
+                           (reverse rev-syms2)
+                           cenv))])])])])])])]))
 
-(define (compile-function-object [f : i:FunctionDefinition] [cenv : CompileEnv])
-  : (Either Bytes WasmObjectFunction)
-  (match-define (function-definition _name _type args free-vars _next-var body) f)
+(define (compile-parts->wasm-object
+          [consts : (List i:ConstantDefinition)]
+          [funcs : (List i:FunctionDefinition)]) : (Either Bytes WasmObject)
+  (case (prepare-wasm-compile-env consts funcs)
+    [(left err) (left err)]
+    [(right (prepared-wasm-module types imports syms cenv))
+     (case (map/failure
+             (lambda ([f : i:FunctionDefinition]) : (Either Bytes WasmObjectFunction)
+               (compile-function-object f cenv))
+             funcs)
+       [(left err) (left err)]
+       [(right obj-funcs)
+        (case (map/failure
+                (lambda ([c : i:ConstantDefinition])
+                  : (Either Bytes WasmObjectDataSegment)
+                  (build-constant-segment c (compile-env-const-syms cenv)
+                                          (compile-env-func-syms cenv)))
+                consts)
+          [(left err) (left err)]
+          [(right obj-segs)
+           (right
+             (wasm-object
+               (type-table->list types)
+               imports
+               obj-funcs
+               (ann (List Global) (empty))
+               obj-segs
+               syms
+               (varargs list
+                 (wasm-target-feature (feature-used) #"tail-call"))))])])]))
+
+(define (compile-function-instructions [f : i:FunctionDefinition] [cenv : CompileEnv])
+  : (Either Bytes CompiledFunctionBody)
+  (match-define (function-definition name _type args free-vars _next-var body) f)
   (match-define num-args (length args))
   (case (lookup-arity-type-idx (compile-env-types cenv) num-args)
     [(left err) (left err)]
@@ -670,9 +797,22 @@
        [(left err) (left err)]
        [(right (emit-state final-next-local final-insts))
         (match-define locals (emit-i64-locals first-local final-next-local))
-        (match-define (tuple2 encoded-body relocs)
-          (encode-function-body/relocs locals (jl->list final-insts)))
-        (right (wasm-object-function type-idx encoded-body relocs))])]))
+        (right
+          (compiled-function-body
+            (mangle-top-level-name name)
+            type-idx
+            first-local
+            locals
+            (jl->list final-insts)))])]))
+
+(define (compile-function-object [f : i:FunctionDefinition] [cenv : CompileEnv])
+  : (Either Bytes WasmObjectFunction)
+  (case (compile-function-instructions f cenv)
+    [(left err) (left err)]
+    [(right (compiled-function-body _name type-idx _num-params locals insts))
+     (match-define (tuple2 encoded-body relocs)
+       (encode-function-body/relocs locals insts))
+     (right (wasm-object-function type-idx encoded-body relocs))]))
 
 (define (bind-indexed-vars
           [vars : (List Var)]
