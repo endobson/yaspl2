@@ -43,8 +43,19 @@
   (yaspl top-level-objects)
 }
 (export
-  (#:values compile-single-module compile-single-module->intermediate compile-modules))
-(types)
+  (#:types CompiledModuleStages)
+  (#:values compile-single-module compile-single-module->intermediate
+            compile-single-module/stages compile-modules)
+  (#:patterns compiled-module-stages))
+(types
+  ;; Snapshot of a single module across intermediate and register-language stages.
+  (define-type CompiledModuleStages
+    (compiled-module-stages
+      [unopt-intermediate : i:Module]
+      [opt-intermediate : i:Module]
+      [unopt-tlos : (List TopLevelObject)]
+      [opt-tlos : (List TopLevelObject)]
+      [signature : ModuleSignature])))
 
 (define (build-signature-set [sigs : (List ModuleSignature)])
   : (Either ModuleCompilationError (IndexedSet ModuleSignature ModName))
@@ -75,6 +86,24 @@
     [(right imod)
      (match-define (compiled-module tlos sig) (compile-module imod))
      (right (compiled-module (optimize-tlos tlos) sig))]))
+
+;; Compile a single module while retaining unoptimized and optimized snapshots
+;; of both intermediate-language and register-language top-level objects.
+(define (compile-single-module/stages
+          [main-module : Module]
+          [sigs : (List ModuleSignature)])
+  : (Either ModuleCompilationError CompiledModuleStages)
+  (case (build-signature-set sigs)
+    [(left err) (left err)]
+    [(right sig-set)
+     (case (compile-module->unopt-intermediate main-module sig-set)
+       [(left v) (left v)]
+       [(right unopt-imod)
+        (match-define opt-imod (optimize-intermediate-module unopt-imod))
+        (match-define unopt-tlos (r:module-to-top-level-objects opt-imod))
+        (match-define opt-tlos (optimize-tlos unopt-tlos))
+        (match-define sig (module->module-signature opt-imod))
+        (right (compiled-module-stages unopt-imod opt-imod unopt-tlos opt-tlos sig))])]))
 
 (define (compile-modules [mods : (List Module)])
   : (Either ModuleCompilationError (List TopLevelObject))
@@ -109,7 +138,7 @@
           [(just next-sigs)
            (compile-module-list* mods next-sigs (append new-tlos tlos))])])]))
 
-(define (compile-module->intermediate
+(define (compile-module->unopt-intermediate
           [mod : Module]
           [sigs : (IndexedSet ModuleSignature ModName)])
   : (Either ModuleCompilationError i:Module)
@@ -127,7 +156,16 @@
            (case (source->intermediate res-mod)
              [(left v) (left (mce-type-check-errors v))]
              [(right intermediate)
-              (right (optimize-intermediate-module intermediate))])])])]))
+              (right intermediate)])])])]))
+
+(define (compile-module->intermediate
+          [mod : Module]
+          [sigs : (IndexedSet ModuleSignature ModName)])
+  : (Either ModuleCompilationError i:Module)
+  (case (compile-module->unopt-intermediate mod sigs)
+    [(left v) (left v)]
+    [(right intermediate)
+     (right (optimize-intermediate-module intermediate))]))
 
 (define (compile-module*
           [mod : Module]

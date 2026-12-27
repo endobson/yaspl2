@@ -1,0 +1,129 @@
+#:module (formats json)
+#:import {
+  (bytes)
+  (join-list)
+  (list)
+  (maybe)
+  (numbers)
+  (prim)
+  (tuples)
+}
+(export
+  (#:types JsonValue)
+  (#:values json->bytes json->join-list
+            json-array json-bool json-int json-null json-object json-string)
+  (#:patterns json-array json-bool json-int json-null json-object json-string))
+
+;; Minimal RFC 8259 JSON serializer for tooling and structured compiler diagnostics.
+;;
+;; Emits compact JSON without trailing newlines into a `JoinList Bytes` or flat `Bytes`
+;; buffer. String serialization escapes `"`, `\`, `\b`, `\f`, `\n`, `\r`, `\t`, and all
+;; remaining control bytes `< #x20` as lowercase `\u00xx`. Non-control bytes `>= #x20`
+;; are emitted verbatim (preserving UTF-8 sequences).
+(types
+  ;; JSON value AST supporting null, boolean, 64-bit integer, UTF-8 string,
+  ;; array, and ordered key/value object entries.
+  (define-type JsonValue
+    (json-null)
+    (json-bool [v : Boolean])
+    (json-int [v : Int])
+    (json-string [v : Bytes])
+    (json-array [elems : (List JsonValue)])
+    (json-object [fields : (List (Tuple2 Bytes JsonValue))])))
+
+;; Serialize a `JsonValue` to a flat `Bytes` buffer.
+(define (json->bytes [v : JsonValue]) : Bytes
+  (bytes-append (jl->list (json->join-list v))))
+
+;; Serialize a `JsonValue` to a `JoinList Bytes` for efficient concatenation.
+(define (json->join-list [v : JsonValue]) : (JoinList Bytes)
+  (case v
+    [(json-null) (single-jl #"null")]
+    [(json-bool b) (single-jl (if b #"true" #"false"))]
+    [(json-int n) (single-jl (integer->decimal-bytes n))]
+    [(json-string s) (escape-json-string s)]
+    [(json-array elems)
+     (varargs append-jl*
+       (single-jl #"[")
+       (join-comma (map json->join-list elems))
+       (single-jl #"]"))]
+    [(json-object fields)
+     (varargs append-jl*
+       (single-jl #"{")
+       (join-comma
+         (map
+           (lambda ([entry : (Tuple2 Bytes JsonValue)]) : (JoinList Bytes)
+             (match-define (tuple2 k val) entry)
+             (varargs append-jl*
+               (escape-json-string k)
+               (single-jl #":")
+               (json->join-list val)))
+           fields))
+       (single-jl #"}"))]))
+
+(define (join-comma [parts : (List (JoinList Bytes))]) : (JoinList Bytes)
+  (case parts
+    [(empty) (empty-jl)]
+    [(cons p rest) (join-comma/loop rest p)]))
+
+(define (join-comma/loop [parts : (List (JoinList Bytes))] [acc : (JoinList Bytes)])
+  : (JoinList Bytes)
+  (case parts
+    [(empty) acc]
+    [(cons p rest)
+     (join-comma/loop rest (append-jl (snoc-jl acc #",") p))]))
+
+(define (escape-json-string [s : Bytes]) : (JoinList Bytes)
+  (varargs append-jl*
+    (single-jl #"\"")
+    (escape-json-bytes s 0 0 (bytes-length s) (empty-jl))
+    (single-jl #"\"")))
+
+;; Flush contiguous runs of unescaped bytes in bulk so large source/IR strings
+;; avoid allocating one single-byte chunk per character.
+(define (escape-json-bytes
+          [s : Bytes]
+          [run-start : Int]
+          [idx : Int]
+          [len : Int]
+          [acc : (JoinList Bytes)]) : (JoinList Bytes)
+  (if (= idx len)
+      (flush-run s run-start idx acc)
+      (let ([b (u8->s64 (bytes-ref s idx))])
+        (case (escaped-byte->bytes b)
+          [(just esc)
+           (escape-json-bytes
+             s
+             (+ idx 1)
+             (+ idx 1)
+             len
+             (snoc-jl (flush-run s run-start idx acc) esc))]
+          [(nothing)
+           (escape-json-bytes s run-start (+ idx 1) len acc)]))))
+
+(define (flush-run [s : Bytes] [start : Int] [end : Int] [acc : (JoinList Bytes)])
+  : (JoinList Bytes)
+  (if (= start end)
+      acc
+      (snoc-jl acc (subbytes s start end))))
+
+(define (escaped-byte->bytes [b : Int]) : (Maybe Bytes)
+  (cond
+    [(= b #x22) (just #"\\\"")]
+    [(= b #x5C) (just #"\\\\")]
+    [(= b #x08) (just #"\\b")]
+    [(= b #x0C) (just #"\\f")]
+    [(= b #x0A) (just #"\\n")]
+    [(= b #x0D) (just #"\\r")]
+    [(= b #x09) (just #"\\t")]
+    [(< b #x20)
+     (just
+       (bytes-append
+         (varargs list
+           #"\\u00"
+           (hex-digit (logical-shift-right b 4))
+           (hex-digit (bitwise-and b #x0F)))))]
+    [else (nothing)]))
+
+(define (hex-digit [n : Int]) : Bytes
+  (bytes/1 (u8 (if (< n 10) (+ n #x30) (+ (- n 10) #x61)))))
