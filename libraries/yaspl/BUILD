@@ -175,6 +175,7 @@ yaspl_test(
         "//libraries/data:lifted-primitives",
         "//libraries/data:list",
         "//libraries/data:maybe",
+        "//libraries/data:tuples",
         "//libraries/formats:wasm-linker",
         "//libraries/formats:wasm-object-test-helpers",
         "//libraries/formats:web-assembly",
