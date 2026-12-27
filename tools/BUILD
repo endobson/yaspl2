@@ -1,4 +1,5 @@
 load("//libraries:yaspl.bzl", "yaspl_binary", "yaspl_library", "yaspl_test")
+load(":yaspl-pipeline-metrics.bzl", "yaspl_pipeline_metrics_bundle")
 
 package(
     default_visibility = ["//visibility:public"],
@@ -429,6 +430,7 @@ yaspl_test(
 )
 
 exports_files([
+    "aggregate-pipeline-metrics.py",
     "pipeline-viewer-template.html",
     "render-pipeline-html.py",
 ])
@@ -444,6 +446,13 @@ sh_test(
     ],
     target_compatible_with = ["@platforms//cpu:x86_64"],
     testonly = 0,
+)
+
+yaspl_pipeline_metrics_bundle(
+    name = "compiler_pipeline_metrics",
+    deps = [
+        "//libraries:compiler",
+    ],
 )
 
 test_suite(
